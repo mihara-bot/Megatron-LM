@@ -13,9 +13,14 @@ SEQ_LEN=4096
 GBS=384                   # 384 x 4096 = 1.5M tokens per iteration
 MBS=${MBS:-12}            # per-GPU micro batch; GBS / (MBS * data-parallel size) = grad-accum steps
 NODES=4                   # 8-GPU nodes per job (ladder/sweep.sh), 32 GPUs: 1 micro-batch, no grad accumulation
-# MBS 12 (2026-11-29, 1 x 8 H200, 100 iters): max allocated 103.8 GB, reserved 126.7 GB of 141 GB.
-# Speed equals MBS 4 on one node (2780 vs 2788 ms/iter); on 32 GPUs the single micro-batch lets the
-# grad reduce-scatter overlap the whole backward pass.
+# Without expandable segments, MBS 12 and MBS 6 alternate between fast and slow 10-iteration windows.
+export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
+# Measured 2026-11-29 on the same 4 x 8 H200 nodes, iterations 100-400 (job 5673 unless noted), ms/iter and
+# max allocated / reserved per GPU:
+#   MBS 4:                          722 ms,  41 /  48 GB
+#   MBS 6:                          748 ms,  57 /  68 GB (alternating 713 / 785)
+#   MBS 12:                         782 ms, 104 / 128 GB (alternating 705 / 850, job 5658)
+#   MBS 12 + expandable_segments:   710 ms, 104 / 116 GB of 141 GB
 # GBS is near the DeepSeek-LLM B_opt(C) = 0.292 C^0.327 at TPP 50, the middle of the branch range.
 
 # Schedule (see train.sh): one stable WSD run to TPP_MAX, decay branches at BRANCH_TPPS.
