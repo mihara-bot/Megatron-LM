@@ -7,7 +7,8 @@
 #   FAMILY=llama3 sbatch --job-name=tok-llama3 data_mixing/tokenize_polaris.sbatch
 #   FAMILY=qwen3  sbatch --job-name=tok-qwen3  data_mixing/tokenize_polaris.sbatch
 #   FAMILY=deepseek TOK=/path/to/base/tokenizer sbatch --job-name=tok-deepseek data_mixing/tokenize_polaris.sbatch
-# STEP (default all = verify + tokenize + merge + inspect + report) selects another step, e.g. STEP=report.
+# STEP (default all = verify + tokenize + merge + inspect + report) selects another step, e.g. STEP=report;
+# STEP=v1groups splits the v1 (50B) val_all by topic group (seconds: add --cpus-per-task=8 --mem=32G --time=00:30:00).
 # tokenize is resumable: submitting the same job again skips the finished pieces.
 # Log: /fast/users/<user>/runs/<job name>-<jobid>.out (scontrol show job <jobid> | grep StdOut).
 #SBATCH --job-name=dm-tokenize

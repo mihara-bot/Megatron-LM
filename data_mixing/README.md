@@ -108,8 +108,43 @@ export VALID_NAMES="all science_nature consumer games_arts health education soci
   ordered by cluster, and Megatron's per-epoch document shuffle is what mixes it.
 - **Epoch check:** on the first run, check that the log says `total number of epochs: 1` for the training set.
 - **Validation tags:** with several validation sets, the TensorBoard tags are `lm loss validation-<name>`.
-  R1/R2 logged `lm loss validation`, so compare their curves with `-all`.
+  R1/R2 logged `lm loss validation`, so compare their curves with `-all`. `ladder/analysis/scaling.py` and
+  `lr_fit.py` read both as the main validation loss.
 - **Eval cost:** about 110M validation tokens per eval, roughly +3.5% (R4) or +4.7% (R3) at `EVAL_INTERVAL=500`.
+- **v1 groups too:** the m1_200b stream starts after the v1 validation documents, so the v1 group sets below are
+  held out for R3/R4 as well. A `VALID_SETS` file (`<name> <prefix>` per line, read by `ladder/train.sh` instead of
+  `VALID_DATA`/`VALID_NAMES`) can list the v1 `all_<group>` sets, for comparison with R1/R2, next to these.
+
+## The v1 data (50B): validation by topic group
+
+R1/R2 validate on the v1 `val_all` (16,228 documents, ~10M tokens). `v1_val_groups.py` splits it into the 8 groups
+of `configs/climbmix_groups_v1.json` without tokenizing anything: the v1 build also tokenized each cluster's
+validation documents on their own (`val/cluster_XX/val`), and a group's set is the merge of its clusters' prefixes.
+Before writing, it checks the cluster document counts against the reference and that `val_all` holds exactly the
+documents of the 20 cluster prefixes (compared by the hashes of their tokens).
+
+```bash
+# per family, seconds (done for llama3 and qwen3 on 2026-11-29; running it again rewrites the same files)
+FAMILY=llama3 STEP=v1groups sbatch --job-name=v1g-llama3 --cpus-per-task=8 --mem=32G --time=00:30:00 \
+    data_mixing/tokenize_polaris.sbatch
+# training: val_all plus the 8 groups
+VAL_GROUPS=1 CONFIG=llama3_r1 OPT=muon LR=2.8e-3 sbatch --nodes=1 ladder/launch/slurm.sbatch
+```
+
+- **Output:** `<v1 root>/val_groups/<group>/val.{bin,idx,json}` and `valid_sets.tsv`, which lists `all` (= `val_all`)
+  first, then `all_<group>`. With `VAL_GROUPS=1` the launchers pass it to `ladder/train.sh` as `VALID_SETS`.
+- **Tags:** `lm loss validation-all`, `lm loss validation-all_business`, ... The `all_` prefix marks the sets as
+  parts of `val_all`. The m1_200b `<group>` sets hold other documents (the tail of each cluster).
+- **Sizes (llama3):** science_nature, games_arts and education ~2.0M tokens each; health, society and computing
+  ~1.0M; consumer (cluster 12) and business (cluster 5) ~0.5M.
+- **Comparing:** the group sets hold exactly the tokens of `val_all`. Their token-weighted mean is close to the
+  `all` loss but not equal, because Megatron packs each set into its own 4096-token samples.
+- **Noise in the small groups:** full validation gives each data-parallel rank one sample per step. When a set's
+  sample count is not a multiple of the DP size, the ranks that run out repeat a sample, a different one at each
+  eval. For the 0.5M-token groups (~122 samples) this is up to 7 repeated samples, about 0.005–0.01 nats of
+  jitter between evals. It is negligible for `all`.
+- **Cost:** twice the validation tokens (~20M per eval), about +0.7% compute at 1M tokens per iteration and
+  `EVAL_INTERVAL=500`. Training batches do not change: the training dataset does not depend on the validation sets.
 
 ## Output layout (orion `OUT`, copied as is)
 
