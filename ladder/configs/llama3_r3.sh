@@ -11,8 +11,11 @@ N_EFF=933176832
 TOKENIZER_VOCAB=128256     # len(Llama-3.1 tokenizer); ladder/data/check_tokenizer.py checks it before launch
 SEQ_LEN=4096
 GBS=384                   # 384 x 4096 = 1.5M tokens per iteration
-MBS=${MBS:-4}             # per-GPU micro batch; GBS / (MBS * data-parallel size) = grad-accum steps
-NODES=4                   # 8-GPU nodes per job (ladder/sweep.sh), 32 GPUs: 3 grad-accum steps
+MBS=${MBS:-12}            # per-GPU micro batch; GBS / (MBS * data-parallel size) = grad-accum steps
+NODES=4                   # 8-GPU nodes per job (ladder/sweep.sh), 32 GPUs: 1 micro-batch, no grad accumulation
+# MBS 12 (2026-11-29, 1 x 8 H200, 100 iters): max allocated 103.8 GB, reserved 126.7 GB of 141 GB.
+# Speed equals MBS 4 on one node (2780 vs 2788 ms/iter); on 32 GPUs the single micro-batch lets the
+# grad reduce-scatter overlap the whole backward pass.
 # GBS is near the DeepSeek-LLM B_opt(C) = 0.292 C^0.327 at TPP 50, the middle of the branch range.
 
 # Schedule (see train.sh): one stable WSD run to TPP_MAX, decay branches at BRANCH_TPPS.
