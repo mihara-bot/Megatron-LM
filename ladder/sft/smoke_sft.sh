@@ -57,12 +57,14 @@ ITERS=all bash ladder/sft/export.sh
 
 if [ -n "${VLLM_PYTHON:-}" ]; then
     echo "== [4/5] eval (gsm8k + countdown, 20 problems, 2 samples)"
+    # results inside the smoke run (deleted with it), not in logs/sft_evals
     MODEL="$SFT_DIR/hf/iter_*" TASKS="gsm8k countdown" NUM_SAMPLES=2 MAX_PROBLEMS=20 DATA_ROOT=$DATA_ROOT \
-        bash ladder/sft/eval.sh
+        EVAL_ROOT="$SFT_DIR/eval" bash ladder/sft/eval.sh
 else
     echo "== [4/5] eval skipped (set VLLM_PYTHON)"
 fi
 
 echo "== [5/5] check"
 python ladder/sft/check_sft_smoke.py --sft-dir "$SFT_DIR" --stats "$SMOKE_DATA/stats.json" \
-    --head "$( [ "$HEAD" = sfn ] && echo nfn || echo "$HEAD" )" --expect-valid ${VLLM_PYTHON:+--expect-eval}
+    --head "$( [ "$HEAD" = sfn ] && echo nfn || echo "$HEAD" )" --expect-valid \
+    ${VLLM_PYTHON:+--expect-eval --eval-dir "$SFT_DIR/eval/$SFT_NAME"}

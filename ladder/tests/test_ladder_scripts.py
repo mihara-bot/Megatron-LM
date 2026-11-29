@@ -305,22 +305,28 @@ def true_loss(n, d, lr=None, lr_star=None):
     return loss
 
 
-def write_scalars(tb_dir, points):
+def write_tagged(tb_dir, items):
+    """(tag, step, value) scalars into one event file."""
     from tensorboard.compat.proto import event_pb2, summary_pb2
     from tensorboard.summary.writer.event_file_writer import EventFileWriter
     w = EventFileWriter(str(tb_dir))
-    for step, value in points:
-        summ = summary_pb2.Summary(value=[summary_pb2.Summary.Value(tag=VALID_TAG, simple_value=value)])
+    for tag_name, step, value in items:
+        summ = summary_pb2.Summary(value=[summary_pb2.Summary.Value(tag=tag_name, simple_value=value)])
         w.add_event(event_pb2.Event(step=step, wall_time=time.time(), summary=summ))
     w.close()
 
 
-def make_run(out_root, config, lr, tag, cmd, end, loss):
+def write_scalars(tb_dir, points, tag_name=VALID_TAG):
+    write_tagged(tb_dir, [(tag_name, step, value) for step, value in points])
+
+
+def make_run(out_root, config, lr, tag, cmd, end, loss, tag_name=VALID_TAG):
     """A finished (or not) run as train.sh + Megatron leave it: cmd_<tag>_*.sh and tb/<tag>/."""
     run_dir = out_root / "runs" / f"{config}_adamw_lr{lr}"
     (run_dir / "tb" / tag).mkdir(parents=True, exist_ok=True)
     (run_dir / f"cmd_{tag}_20261121-000000.sh").write_text(shlex.join(["pretrain_gpt.py", *cmd]))
-    write_scalars(run_dir / "tb" / tag, [(it, loss + 0.3 * (1 - it / end)) for it in range(500, end + 1, 500)])
+    write_scalars(run_dir / "tb" / tag, [(it, loss + 0.3 * (1 - it / end)) for it in range(500, end + 1, 500)],
+                  tag_name)
 
 
 @pytest.fixture(scope="module")
@@ -337,7 +343,10 @@ def fake_out_root(tmp_path_factory):
             for tag, cmd in runs:
                 end = arg(cmd, "--exit-interval") or arg(cmd, "--train-iters")
                 d = end * v["GBS"] * v["SEQ_LEN"]
-                make_run(out, config, lr, tag, cmd, end, true_loss(v["N_EFF"], d, float(lr), LR_STAR[config]))
+                # one LR validated on several sets (VAL_GROUPS=1): the main set is logged as '-all'
+                tag_name = VALID_TAG + ("-all" if (config, lr) == ("llama3_r2", "1.3e-3") else "")
+                make_run(out, config, lr, tag, cmd, end, true_loss(v["N_EFF"], d, float(lr), LR_STAR[config]),
+                         tag_name)
     # a screening run stopped at the TPP20 decay start (constant LR): must be skipped
     cmd = train_cmd("llama3_r1", out, LR="3e-3", STOP_TPP=20)
     make_run(out, "llama3_r1", "3e-3", "main", cmd, arg(cmd, "--exit-interval"), 2.0)
@@ -385,6 +394,67 @@ def test_fit_law_recovers_parameters():
     assert E == pytest.approx(TRUE["E"], abs=0.02)
     assert al == pytest.approx(TRUE["alpha"], abs=0.02) and be == pytest.approx(TRUE["beta"], abs=0.02)
     assert np.abs(sc.law((A, B, E, al, be), N, D) - true_loss(N, D)).max() < 1e-3
+
+
+def test_last_validation_reads_all_tag(tmp_path):
+    """A run resumed with VAL_GROUPS=1 logs the main set as '-all' from then on: both tags are read."""
+    pytest.importorskip("tensorboard")
+    write_tagged(tmp_path, [(VALID_TAG, 500, 3.0), (VALID_TAG, 1000, 2.9), (VALID_TAG + "-all", 1500, 2.8),
+                            (VALID_TAG + "-all_computing", 1500, 2.5)])
+    sc = load_scaling()
+    assert sc.last_validation(str(tmp_path), VALID_TAG) == pytest.approx({500: 3.0, 1000: 2.9, 1500: 2.8})
+    assert sc.last_validation(str(tmp_path), VALID_TAG + "-all_computing") == pytest.approx({1500: 2.5})
+
+
+def load_lr_fit():
+    spec = importlib.util.spec_from_file_location("ladder_lr_fit", REPO / "ladder/analysis/lr_fit.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_lr_fit_reads_only_the_main_validation_set(tmp_path):
+    log = tmp_path / "ladder-1.out"
+    v = " loss at iteration {} on validation set | lm loss value: {} | lm loss PPL: 1.0E+01 | "
+    log.write_text("\n".join([
+        "== llama3_r1 + muon: N_eff 376738816, 1048576 tokens/iter, warmup 100, LR 1e-3",
+        "== run /o/runs/llama3_r1_muon_lr1e-3, mode stable (main), target iteration 2000",
+        " validation" + v.format(500, "3.000000E+00"),                       # one validation set
+        " validation-all" + v.format(1000, "2.900000E+00"),                  # VAL_GROUPS=1 after a resume
+        " validation-all_science_nature" + v.format(1000, "2.500000E+00"),
+        " validation-all_business" + v.format(1500, "2.700000E+00"),
+        " validation-0" + v.format(2000, "2.800000E+00"),                    # several sets without names
+        " validation-1" + v.format(2000, "2.600000E+00"),
+    ]) + "\n")
+    info = load_lr_fit().parse_log(str(log))
+    assert info["valid"] == {500: 3.0, 1000: 2.9, 2000: 2.8}
+
+
+def test_train_valid_sets_file(tmp_path):
+    sets = tmp_path / "valid_sets.tsv"
+    sets.write_text("all\t/d/val_all/val\nall_science_nature\t/d/val_groups/science_nature/val\n"
+                    "all_computing\t/d/val_groups/computing/val\n")
+    env = {**os.environ, "TRAIN_DATA": "x", "TOKENIZER": "x", "OUT_ROOT": str(tmp_path), "CONFIG": "llama3_r1",
+           "DRY_RUN": "1", "VALID_SETS": str(sets)}
+    for k in ("VALID_DATA", "VALID_NAMES", "MODE", "TPP", "STOP_TPP", "LR", "OPT", *HEAD_VARS):
+        env.pop(k, None)
+
+    def run(**extra):
+        return subprocess.run(["bash", "ladder/train.sh"], cwd=REPO, env={**env, **extra},
+                              capture_output=True, text=True)
+
+    res = run()
+    assert res.returncode == 0, res.stderr
+    cmd = shlex.split(res.stdout.strip().splitlines()[-1])
+    i, j = cmd.index("--valid-data-path"), cmd.index("--validation-set-names")
+    assert cmd[i + 1:i + 4] == ["/d/val_all/val", "/d/val_groups/science_nature/val", "/d/val_groups/computing/val"]
+    assert cmd[j + 1:j + 4] == ["all", "all_science_nature", "all_computing"]
+    assert cmd[i + 4].startswith("--") and cmd[j + 4].startswith("--") and "--multiple-validation-sets" in cmd
+
+    res = run(VALID_DATA="x")
+    assert res.returncode != 0 and "not both" in res.stderr
+    res = run(VALID_SETS=str(tmp_path / "missing.tsv"))
+    assert res.returncode != 0 and "does not exist" in res.stderr
 
 
 def test_collect_lr_fit_end_to_end(fake_out_root, tmp_path):

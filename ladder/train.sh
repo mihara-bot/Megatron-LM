@@ -16,6 +16,8 @@
 #   CONFIG        ladder/configs/<CONFIG>.sh, e.g. llama3_r1 (model shape, batch, schedule, LR)
 #   TRAIN_DATA    Megatron prefix (without .bin/.idx)
 #   VALID_DATA    one or more prefixes, space-separated (VALID_NAMES: optional names, same order)
+#                 or VALID_SETS instead of both: a file with one "<name> <prefix>" line per set, e.g.
+#                 the valid_sets.tsv of data_mixing/v1_val_groups.py (the launchers set it with VAL_GROUPS=1)
 #   TOKENIZER     HF tokenizer directory
 #   OUT_ROOT      shared directory for runs and the dataset index cache
 # Optional:
@@ -44,6 +46,14 @@ source "ladder/configs/${CONFIG}.sh"
 OPT=${OPT:-adamw}
 source "ladder/configs/opt/${OPT}.sh"
 source ladder/configs/head.sh
+if [ -n "${VALID_SETS:-}" ]; then
+    if [ -n "${VALID_DATA:-}" ] || [ -n "${VALID_NAMES:-}" ]; then
+        echo "set VALID_SETS or VALID_DATA/VALID_NAMES, not both" >&2; exit 1
+    fi
+    if [ ! -f "$VALID_SETS" ]; then echo "VALID_SETS=$VALID_SETS does not exist" >&2; exit 1; fi
+    VALID_NAMES=$(awk 'NF { printf "%s ", $1 }' "$VALID_SETS")
+    VALID_DATA=$(awk 'NF { printf "%s ", $2 }' "$VALID_SETS")
+fi
 : "${TRAIN_DATA:?}" "${VALID_DATA:?}" "${TOKENIZER:?}" "${OUT_ROOT:?}"
 
 MODE=${MODE:-stable}

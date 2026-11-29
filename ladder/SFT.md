@@ -122,8 +122,10 @@ model as a reference). Globs expand inside the job and models run in iteration o
 SFT template; Countdown's own few-shot prompt and stop) and offline settings: 64 samples (T 0.6, top_p 0.95) +
 greedy, all problems, GSM8K 512 / others 1024 new tokens. Grading uses `math_grader.py`, copied unchanged from
 the pipeline. Prompts are tokenized without BOS and passed to vLLM as token ids.
-Results: `<X>/eval/<name>/{summary.json,<task>.jsonl}` for a model at `<X>/hf/<name>` (`EVAL_DIR` overrides for
-a single model), plus one line per model in `<X>/eval/summary.jsonl` (keys as the pipeline's: `gsm8k/pass@1`,
+Results: `logs/sft_evals/<run>/<name>/{summary.json,<task>.jsonl}` in the Megatron-LM checkout for a model at
+`<run dir>/hf/<name>` (`<run>`: the SFT run, or the pretraining run for the pre-SFT reference; `EVAL_ROOT` moves
+the root, `EVAL_DIR` sets the directory of a single model), plus one line per model in
+`logs/sft_evals/<run>/summary.jsonl` and in `logs/sft_evals/summary.jsonl` (all runs, with `run`; keys as the pipeline's: `gsm8k/pass@1`,
 `math500/greedy_acc`, ...). `TASKS` / `NUM_SAMPLES` / `MAX_PROBLEMS` give quick subsets in their own directories.
 vLLM samples differently from HF generate, so per-sample outputs differ from the pipeline's, but the metric
 distributions are the same.

@@ -222,7 +222,8 @@ def run_script(script, env):
     full = {k: v for k, v in os.environ.items()
             if k not in HEAD_VARS + ("GBS", "SFT_GBS", "SFT_LR", "PRETRAIN_TAG", "PRETRAIN_RUN", "ITERS",
                                      "TARGET", "TASKS", "NUM_SAMPLES", "MAX_PROBLEMS", "NNODES", "TOKENIZER",
-                                     "MODEL", "EVAL_DIR", "FORCE", "OUT_ROOT", "OPT", "SFT_OPT", "SFT_MARGIN_D",
+                                     "MODEL", "EVAL_DIR", "EVAL_ROOT", "FORCE", "OUT_ROOT", "OPT", "SFT_OPT",
+                                     "SFT_MARGIN_D",
                                      "SFT_MARGIN_REVERSE")}
     full.update({"DRY_RUN": "1", **{k: str(v) for k, v in env.items()}})
     return subprocess.run(["bash", script], cwd=REPO, env=full, capture_output=True, text=True)
@@ -385,12 +386,14 @@ def test_eval_models(tmp_path):
     out = run_script("ladder/sft/eval.sh", {"MODEL": f"{sft}/hf/iter_*"})
     assert out.returncode == 0, out.stderr
     lines = [l for l in out.stdout.splitlines() if l.startswith("+ ")]
-    assert [l.split("--output-dir ")[1] for l in lines] == [f"{sft}/eval/iter_{it}" for it in (1602, 3204, 16025)]
+    assert [Path(l.split("--output-dir ")[1]).resolve() for l in lines] == [
+        REPO / "logs" / "sft_evals" / sft.name / f"iter_{it}" for it in (1602, 3204, 16025)]   # default EVAL_ROOT
     out = run_script("ladder/sft/eval.sh", {"MODEL": f"{other} {sft}/hf/iter_1602/", "TASKS": "gsm8k math500",
-                                            "NUM_SAMPLES": "4", "MAX_PROBLEMS": "50"})
+                                            "NUM_SAMPLES": "4", "MAX_PROBLEMS": "50", "EVAL_ROOT": tmp_path / "ev"})
     lines = [l for l in out.stdout.splitlines() if l.startswith("+ ")]
-    assert lines[0].endswith(f"--output-dir {tmp_path}/models/eval/Qwen3-0.6B-Base_gsm8k_math500_n4_p50 "
+    assert lines[0].endswith(f"--output-dir {tmp_path}/ev/models/Qwen3-0.6B-Base_gsm8k_math500_n4_p50 "
                              "--tasks gsm8k math500 --num-samples 4 --max-problems 50")
+    assert f"--output-dir {tmp_path}/ev/{sft.name}/iter_1602_gsm8k_math500_n4_p50 " in lines[1]
     assert f"--model {sft}/hf/iter_1602 " in lines[1]
     out = run_script("ladder/sft/eval.sh", {"MODEL": f"{other}", "EVAL_DIR": tmp_path / "x"})
     assert out.stdout.splitlines()[-1].endswith(f"--output-dir {tmp_path}/x")

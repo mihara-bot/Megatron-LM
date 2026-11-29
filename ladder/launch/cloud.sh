@@ -17,7 +17,12 @@ esac
 export TOKENIZER=${TOKENIZER:-$DEFAULT_TOKENIZER}
 export DATA_ROOT=${DATA_ROOT:-/mnt/oss-zhuangxinlin/megatron_data/$FAMILY/climbmix_v1_m1}
 export TRAIN_DATA=${TRAIN_DATA:-$DATA_ROOT/train_merged}
-export VALID_DATA=${VALID_DATA:-$DATA_ROOT/val_all/val}
+# VAL_GROUPS=1: val_all plus its 8 topic groups, from data_mixing/v1_val_groups.py (see ladder/launch/slurm.sbatch)
+if [ "${VAL_GROUPS:-0}" = 1 ]; then
+    export VALID_SETS=${VALID_SETS:-$DATA_ROOT/val_groups/valid_sets.tsv}
+else
+    export VALID_DATA=${VALID_DATA:-$DATA_ROOT/val_all/val}
+fi
 export OUT_ROOT=${OUT_ROOT:-/mnt/oss-zhuangxinlin/ladder}
 
 export NNODES=${NNODES:-${WORLD_SIZE:-1}}

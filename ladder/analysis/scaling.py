@@ -82,13 +82,22 @@ def parse_cmd(path):
     return a
 
 
+MAIN_VALID_TAG = "lm loss validation"
+
+
 def last_validation(tb_dir, tag_name):
+    """{step: value} of a TensorBoard scalar. Runs with several validation sets (VAL_GROUPS=1) log the main
+    tag as '<tag>-all', also when they resume a run that logged the plain tag, so both are read."""
     from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
     ea = EventAccumulator(tb_dir, size_guidance={"scalars": 0})
     ea.Reload()
-    if tag_name not in ea.Tags().get("scalars", []):
-        return {}
-    return {e.step: e.value for e in ea.Scalars(tag_name)}
+    present = ea.Tags().get("scalars", [])
+    names = [tag_name] + ([tag_name + "-all"] if tag_name == MAIN_VALID_TAG else [])
+    values = {}
+    for name in names:
+        if name in present:
+            values.update({e.step: e.value for e in ea.Scalars(name)})
+    return values
 
 
 def cmd_collect(args):
@@ -329,8 +338,9 @@ def main():
     c = sub.add_parser("collect")
     c.add_argument("--out-root", required=True)
     c.add_argument("--csv", default="ladder_results.csv")
-    c.add_argument("--valid-tag", default="lm loss validation",
-                   help="TensorBoard scalar; with several validation sets 'lm loss validation-<name>'")
+    c.add_argument("--valid-tag", default=MAIN_VALID_TAG,
+                   help="TensorBoard scalar; the default also reads '-all' (runs with VAL_GROUPS=1); "
+                        "one group: 'lm loss validation-all_<group>'")
     c.add_argument("--vocab", type=int, default=0,
                    help="padded vocab for every run (default: by config family, see FAMILY_VOCAB)")
     for name in ("lr", "fit"):

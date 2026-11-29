@@ -6,6 +6,8 @@
 #   FAMILY=llama3 bash data_mixing/tokenize_polaris.sh all       # verify + tokenize + merge + inspect + report
 #   FAMILY=llama3 bash data_mixing/tokenize_polaris.sh cleanup   # after a passing report: delete the train pieces
 #   steps one at a time: verify | tokenize | merge | inspect | report | cleanup
+#   FAMILY=llama3 bash data_mixing/tokenize_polaris.sh v1groups  # v1 (50B) data: val_all split by topic group
+#                                                                  into V1_ROOT/val_groups (data_mixing/v1_val_groups.py)
 #
 # On SLURM submit the two sbatch files next to this script (logs in /fast/users/<user>/runs/):
 #   FAMILY=llama3 sbatch data_mixing/test_polaris.sbatch                          # tests, CPU only, minutes
@@ -17,7 +19,8 @@
 #   TOK     [per family: /fast/users/zhuangxinlin/tokenizers/{llama-3,qwen3}]  the *base* model's tokenizer
 #   TEXT    [/fast/users/zhuangxinlin/data/climbmix_mix/m1_200b]               the copied text dataset
 #   OUT     [/fast/users/zhuangxinlin/megatron_data/$FAMILY/climbmix_m1_200b]  tokenized output
-#   V1_VAL  [/fast/users/zhuangxinlin/megatron_data/$FAMILY/climbmix_v1_m1/val_all/val]  reference val_all
+#   V1_ROOT [/fast/users/zhuangxinlin/megatron_data/$FAMILY/climbmix_v1_m1]          tokenized v1 (50B) data
+#   V1_VAL  [$V1_ROOT/val_all/val]                                                  reference val_all
 #           prefix; report checks val/all is byte-identical to it (skipped when it does not exist)
 #   WORKERS [$SLURM_CPUS_PER_TASK or all cores]
 #
@@ -36,7 +39,8 @@ TOK=${TOK:-$DEFAULT_TOK}
 : "${TOK:?set TOK to the tokenizer of FAMILY=$FAMILY}"
 TEXT=${TEXT:-/fast/users/zhuangxinlin/data/climbmix_mix/m1_200b}
 OUT=${OUT:-/fast/users/zhuangxinlin/megatron_data/$FAMILY/climbmix_m1_200b}
-V1_VAL=${V1_VAL:-/fast/users/zhuangxinlin/megatron_data/$FAMILY/climbmix_v1_m1/val_all/val}
+V1_ROOT=${V1_ROOT:-/fast/users/zhuangxinlin/megatron_data/$FAMILY/climbmix_v1_m1}
+V1_VAL=${V1_VAL:-$V1_ROOT/val_all/val}
 WORKERS=${WORKERS:-${SLURM_CPUS_PER_TASK:-$(nproc)}}
 PYTHON_BIN=${PYTHON_BIN:-python}
 
@@ -48,6 +52,7 @@ run() {
 step_test()     {
     run "$PYTHON_BIN" data_mixing/tests/test_mixlib.py
     run "$PYTHON_BIN" data_mixing/tests/test_polaris_tools.py
+    run "$PYTHON_BIN" data_mixing/tests/test_v1_val_groups.py
     run "$PYTHON_BIN" -c 'import numpy, pyarrow; print("numpy", numpy.__version__, "pyarrow", pyarrow.__version__)'
     run env DM_TOKENIZER="$TOK" "$PYTHON_BIN" data_mixing/tests/test_parquet_e2e.py
     echo "all data_mixing tests passed"
@@ -75,9 +80,11 @@ step_cleanup()  {
     echo "kept: $OUT/train_merged.*, $OUT/val/, manifest_*.json, report.json"
 }
 
+step_v1groups() { run "$PYTHON_BIN" data_mixing/v1_val_groups.py --v1-root "$V1_ROOT"; }
+
 case "${1:-}" in
-    test|verify|tokenize|merge|inspect|report|cleanup) "step_$1" ;;
+    test|verify|tokenize|merge|inspect|report|cleanup|v1groups) "step_$1" ;;
     all) step_verify; step_tokenize; step_merge; step_inspect; step_report ;;
-    *) echo "usage: FAMILY=<llama3|qwen3|...> bash data_mixing/tokenize_polaris.sh <test|all|verify|tokenize|merge|inspect|report|cleanup>" >&2
+    *) echo "usage: FAMILY=<llama3|qwen3|...> bash data_mixing/tokenize_polaris.sh <test|all|verify|tokenize|merge|inspect|report|cleanup|v1groups>" >&2
        exit 1 ;;
 esac

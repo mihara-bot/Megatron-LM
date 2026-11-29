@@ -49,7 +49,8 @@ SBATCH_1GPU=(sbatch --parsable -A polaris -p polaris -N 1 --ntasks-per-node=1 --
 #   export  1 GPU, Megatron env: every SFT checkpoint -> $SFT_DIR/hf/iter_<N> (head folded, Megatron vs HF logits
 #           checked); the pre-SFT reference, the tpp50 checkpoint -> <pretraining run>/hf/tpp50_iter<N>
 #   eval    1 GPU, vLLM env: GSM8K / MATH-500 / AMC23 / Countdown pass@k of every export ->
-#           <X>/eval/<name>/summary.json for a model at <X>/hf/<name>, one line per model in <X>/eval/summary.jsonl
+#           logs/sft_evals/<run>/<name>/summary.json for a model at <run dir>/hf/<name> (<run>: the SFT run, or the
+#           pretraining run for the reference), one line per model in logs/sft_evals/{<run>/,}summary.jsonl
 # AFTER: a job the chain waits for, e.g. the run's tpp50 branch job printed by run_margin_pretrain.sh; without
 # it, submit once that branch has finished. STEPS: a subset, e.g. STEPS=eval to redo the eval of existing exports
 # (it then has no dependency). Quick check of an export: TASKS=gsm8k NUM_SAMPLES=4 MAX_PROBLEMS=50 in eval's env.

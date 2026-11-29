@@ -41,6 +41,7 @@ def main(argv=None):
     parser.add_argument("--stats", required=True)
     parser.add_argument("--head", choices=["plain", "nfn", "hfn"], required=True)
     parser.add_argument("--expect-eval", action="store_true")
+    parser.add_argument("--eval-dir", help="where eval.sh wrote this run's results (default <sft-dir>/eval/<run>)")
     parser.add_argument("--expect-valid", action="store_true")
     args = parser.parse_args(argv)
     problems = []
@@ -107,7 +108,9 @@ def main(argv=None):
         v = json.load(open(meta_path)).get("validation") or {}
         check(v.get("passed") is True, f"iteration {it}: Megatron vs HF logits check {v}")
         if args.expect_eval:
-            found = glob.glob(os.path.join(args.sft_dir, "eval", f"iter_{it}_*", "summary.json"))
+            eval_dir = args.eval_dir or os.path.join(args.sft_dir, "eval",
+                                                     os.path.basename(os.path.normpath(args.sft_dir)))
+            found = glob.glob(os.path.join(eval_dir, f"iter_{it}_*", "summary.json"))
             if check(bool(found), f"iteration {it}: no eval summary"):
                 m = json.load(open(found[0]))["metrics"]
                 for task in json.load(open(found[0]))["tasks"]:

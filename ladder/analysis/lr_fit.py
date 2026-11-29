@@ -39,7 +39,10 @@ import numpy as np
 HEADER = re.compile(r"^== (\S+) \+ (\S+): N_eff (\d+), (\d+) tokens/iter, warmup \d+, LR (\S+)")
 PLAN = re.compile(r"^\s+TPP(\d+)\s+(\d+)\s+(\d+)\s+[\d.]+B\s+([\d.]+)")
 RUN = re.compile(r"^== run (\S+), mode (\w+) \((\w+)\), target iteration (\d+)")
-VALID = re.compile(r"validation loss at iteration\s+(\d+).*?lm loss value: ([0-9.Ee+-]+)")
+# " validation loss at iteration N ..." with one validation set; with several (VAL_GROUPS=1)
+# " validation-<name> loss at ...", where the main set is "all" ("0" when the sets have no names).
+VALID = re.compile(r"validation(?:-(\S+))? loss at iteration\s+(\d+).*?lm loss value: ([0-9.Ee+-]+)")
+MAIN_VALID_SETS = (None, "all", "0")
 TRAIN = re.compile(r"iteration\s+(\d+)/\s*\d+ \|.*?learning rate: ([0-9.Ee+-]+).*?lm loss: ([0-9.Ee+-]+)")
 T_REF = 50.0
 
@@ -68,7 +71,8 @@ def parse_log(path):
                 continue
             m = VALID.search(line)
             if m:
-                info["valid"][int(m.group(1))] = float(m.group(2))   # final re-eval overwrites: same value
+                if m.group(1) in MAIN_VALID_SETS:                     # per-group sets are not fitted
+                    info["valid"][int(m.group(2))] = float(m.group(3))   # final re-eval overwrites: same value
                 continue
             m = TRAIN.search(line)
             if m:

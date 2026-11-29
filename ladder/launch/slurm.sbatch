@@ -7,6 +7,7 @@
 #   CONFIG=llama3_r1 OPT=muon LR=1e-3 sbatch --nodes=2 ladder/launch/slurm.sbatch
 #   CONFIG=llama3_r1 LR=1e-3 MODE=branch TPP=20 sbatch --nodes=1 ladder/launch/slurm.sbatch
 #   ENTRY=ladder/sft/train_sft.sh CONFIG=llama3_r1 LR=1e-3 SFT_DATA_DIR=... sbatch --nodes=1 ladder/launch/slurm.sbatch
+#   VAL_GROUPS=1 CONFIG=llama3_r1 LR=1e-3 sbatch --nodes=1 ladder/launch/slurm.sbatch   # + validation per topic group
 # Defaults below are this cluster's paths; override any of them the same way.
 #
 # QoS (docs/polaris user guide, section 2):
@@ -41,7 +42,13 @@ esac
 export TOKENIZER=${TOKENIZER:-$DEFAULT_TOKENIZER}
 export DATA_ROOT=${DATA_ROOT:-/fast/users/zhuangxinlin/megatron_data/$FAMILY/climbmix_v1_m1}
 export TRAIN_DATA=${TRAIN_DATA:-$DATA_ROOT/train_merged}
-export VALID_DATA=${VALID_DATA:-$DATA_ROOT/val_all/val}
+# VAL_GROUPS=1: validate on val_all plus its 8 topic groups (data_mixing/v1_val_groups.py lists them in
+# valid_sets.tsv); TensorBoard tags lm loss validation-all and lm loss validation-all_<group>.
+if [ "${VAL_GROUPS:-0}" = 1 ]; then
+    export VALID_SETS=${VALID_SETS:-$DATA_ROOT/val_groups/valid_sets.tsv}
+else
+    export VALID_DATA=${VALID_DATA:-$DATA_ROOT/val_all/val}
+fi
 export OUT_ROOT=${OUT_ROOT:-/fast/users/zhuangxinlin/ckpts}
 
 export MASTER_ADDR=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -n1)
