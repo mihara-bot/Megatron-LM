@@ -8,7 +8,7 @@
 #   steps one at a time: verify | tokenize | merge | inspect | report | cleanup
 #
 # On SLURM submit the two sbatch files next to this script (logs in /fast/users/<user>/runs/):
-#   FAMILY=llama3 sbatch data_mixing/test_polaris.sbatch                          # tests, 1 GPU, minutes
+#   FAMILY=llama3 sbatch data_mixing/test_polaris.sbatch                          # tests, CPU only, minutes
 #   FAMILY=llama3 sbatch --job-name=tok-llama3 data_mixing/tokenize_polaris.sbatch  # STEP=all, 128 CPUs
 # tokenize is resumable: submitting the same job again skips the finished pieces.
 #

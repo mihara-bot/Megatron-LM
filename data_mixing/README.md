@@ -73,7 +73,7 @@ exists. `verify` writes `_DONE` last, and `build` or a failed `verify` deletes i
 ```bash
 cd Megatron-LM                                    # Megatron environment activated; sbatch exports it
 mkdir -p /fast/users/$USER/runs                   # SLURM logs: /fast/users/<user>/runs/<job name>-<jobid>.out
-FAMILY=llama3 sbatch data_mixing/test_polaris.sbatch                            # first time: tests (1 GPU)
+FAMILY=llama3 sbatch data_mixing/test_polaris.sbatch                            # first time: tests (CPU only)
 FAMILY=llama3 sbatch --job-name=tok-llama3 data_mixing/tokenize_polaris.sbatch  # verify..report, 128 CPUs
 FAMILY=qwen3  sbatch --job-name=tok-qwen3  data_mixing/tokenize_polaris.sbatch  # in parallel
 # later: FAMILY=deepseek TOK=/path/to/its/base/tokenizer sbatch --job-name=tok-deepseek ...
