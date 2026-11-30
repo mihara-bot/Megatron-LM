@@ -60,7 +60,10 @@ if [ "${DRY_RUN:-0}" != 1 ]; then mkdir -p logs; fi   # slurm.sbatch writes logs
 
 submit() {   # submit <time> <job name> <dependency or ""> VAR=value ...
     local time=$1 name=$2 dep=$3; shift 3
-    local cmd=("${SBATCH[@]}" --time="$time" --job-name="$name" --export="ALL,$(IFS=,; echo "$*")")
+    # The job's variables go in front of sbatch (env VAR=value sbatch ...); sbatch exports the whole
+    # environment by default. Not --export=ALL,VAR=value: Polaris refuses it ("Automatic login environment
+    # retrieval is unavailable").
+    local cmd=(env "$@" "${SBATCH[@]}" --time="$time" --job-name="$name")
     if [ -n "$dep" ]; then cmd+=(--dependency="afterok:$dep"); fi
     cmd+=(ladder/launch/slurm.sbatch)
     if [ "${DRY_RUN:-0}" = 1 ]; then

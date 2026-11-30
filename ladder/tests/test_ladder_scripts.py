@@ -75,13 +75,17 @@ def run_sweep(**env):
 
 
 def sbatch_jobs(stderr):
-    """Parse the sbatch lines sweep.sh prints: [{name, nodes, qos, time, dep, export: {..}}]."""
+    """Parse the commands sweep.sh prints, "env VAR=value ... sbatch --opt=value ...":
+    [{name, nodes, qos, time, dep, export: {VAR: value}}]."""
     jobs = []
     for line in stderr.splitlines():
-        if not line.startswith("sbatch "):
+        words = line.split()
+        if not words or words[0] != "env" or "sbatch" not in words:
             continue
-        opts = dict(re.findall(r"--([a-z-]+)=(\S+)", line))
-        export = dict(kv.split("=", 1) for kv in opts["export"].split(",")[1:])
+        i = words.index("sbatch")
+        export = dict(kv.split("=", 1) for kv in words[1:i])
+        opts = dict(re.findall(r"--([a-z-]+)=(\S+)", " ".join(words[i + 1:])))
+        assert "export" not in opts, "Polaris refuses sbatch --export=ALL,VAR=value"
         dep = opts.get("dependency", "")
         jobs.append({"name": opts["job-name"], "nodes": int(opts["nodes"]), "qos": opts.get("qos"),
                      "time": opts["time"], "dep": dep.removeprefix("afterok:"), "export": export})
@@ -455,6 +459,23 @@ def test_train_valid_sets_file(tmp_path):
     assert res.returncode != 0 and "not both" in res.stderr
     res = run(VALID_SETS=str(tmp_path / "missing.tsv"))
     assert res.returncode != 0 and "does not exist" in res.stderr
+
+
+def test_train_data_weighted_blend(tmp_path):
+    def data_args(cmd):
+        i = cmd.index("--train-data-path")
+        j = next(k for k in range(i + 1, len(cmd)) if cmd[k].startswith("--"))
+        return cmd[i + 1:j]
+
+    # one prefix: the Megatron arguments are unchanged
+    assert data_args(train_cmd("llama3_r1", tmp_path, TRAIN_DATA="/d/train_merged")) == ["/d/train_merged"]
+    # one dataset merged into several files, weighted by token counts
+    blend = "10149013319 /d/train_merged_01 9.8e9 /d/train_merged_89"
+    assert data_args(train_cmd("llama3_r1", tmp_path, TRAIN_DATA=blend)) == blend.split()
+    # several files need weights (unweighted: one epoch only), in "W PREFIX" pairs
+    for bad in ("/d/a /d/b", "1 /d/a 2", "/d/a 1 /d/b 2"):
+        res = train_run("llama3_r1", tmp_path, TRAIN_DATA=bad)
+        assert res.returncode != 0 and "weights required" in res.stderr, bad
 
 
 def test_collect_lr_fit_end_to_end(fake_out_root, tmp_path):

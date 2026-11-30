@@ -14,7 +14,10 @@
 #
 # Required environment:
 #   CONFIG        ladder/configs/<CONFIG>.sh, e.g. llama3_r1 (model shape, batch, schedule, LR)
-#   TRAIN_DATA    Megatron prefix (without .bin/.idx)
+#   TRAIN_DATA    Megatron prefix (without .bin/.idx), or a weighted blend "W1 PREFIX1 W2 PREFIX2 ..." for one
+#                 dataset merged into several files (e.g. where the filesystem caps the file size); weights =
+#                 token counts, so every file is read at the same rate. Several files without weights are refused:
+#                 Megatron would then build one epoch only and cap the run at the data size.
 #   VALID_DATA    one or more prefixes, space-separated (VALID_NAMES: optional names, same order)
 #                 or VALID_SETS instead of both: a file with one "<name> <prefix>" line per set, e.g.
 #                 the valid_sets.tsv of data_mixing/v1_val_groups.py (the launchers set it with VAL_GROUPS=1)
@@ -55,6 +58,20 @@ if [ -n "${VALID_SETS:-}" ]; then
     VALID_DATA=$(awk 'NF { printf "%s ", $2 }' "$VALID_SETS")
 fi
 : "${TRAIN_DATA:?}" "${VALID_DATA:?}" "${TOKENIZER:?}" "${OUT_ROOT:?}"
+read -r -a TRAIN_LIST <<< "$TRAIN_DATA"
+TRAIN_PREFIXES=("${TRAIN_LIST[@]}")   # without the weights, for check_tokenizer.py
+if [ "${#TRAIN_LIST[@]}" -gt 1 ]; then
+    num_re='^[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?$'
+    TRAIN_PREFIXES=()
+    for ((k = 0; k < ${#TRAIN_LIST[@]}; k++)); do
+        if ((k % 2 == 1)); then TRAIN_PREFIXES+=("${TRAIN_LIST[k]}")
+        elif ! [[ ${TRAIN_LIST[k]} =~ $num_re ]]; then TRAIN_PREFIXES=(); break; fi
+    done
+    if ((${#TRAIN_LIST[@]} % 2 == 1)) || [ "${#TRAIN_PREFIXES[@]}" -eq 0 ]; then
+        echo "TRAIN_DATA with several files must be \"W1 PREFIX1 W2 PREFIX2 ...\" (weights required): $TRAIN_DATA" >&2
+        exit 1
+    fi
+fi
 
 MODE=${MODE:-stable}
 SEED=${SEED:-1234}
@@ -171,7 +188,7 @@ fi
 # ---- data, logging ------------------------------------------------------------------------------
 read -r -a VALID_LIST <<< "$VALID_DATA"
 DATA_ARGS=(
-    --train-data-path "$TRAIN_DATA"
+    --train-data-path "${TRAIN_LIST[@]}"
     --valid-data-path "${VALID_LIST[@]}"
     --data-cache-path "$OUT_ROOT/data_cache"
     --tokenizer-type HuggingFaceTokenizer
@@ -235,7 +252,7 @@ fi
 if [ "$NODE_RANK" = 0 ] && [ "${SKIP_TOKENIZER_CHECK:-0}" != 1 ]; then
     : "${TOKENIZER_VOCAB:?ladder/configs/${CONFIG}.sh must set TOKENIZER_VOCAB}"
     python ladder/data/check_tokenizer.py --tokenizer "$TOKENIZER" --expect-vocab "$TOKENIZER_VOCAB" \
-        "$TRAIN_DATA" "${VALID_LIST[@]}"
+        "${TRAIN_PREFIXES[@]}" "${VALID_LIST[@]}"
 fi
 
 mkdir -p "$RUN_DIR/tb" "$RUN_DIR/ckpt" "$OUT_ROOT/data_cache"
