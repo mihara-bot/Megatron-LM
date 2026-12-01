@@ -14,8 +14,9 @@
 #   standard (default, no --qos): your own standard QoS; at most 32 GPUs (4 nodes) running at once
 #                                 across all your standard jobs; not preempted.
 #   idle (--qos=polaris_idle)   : no per-user GPU cap, starts only on free nodes, can be stopped and
-#                                 requeued at any time. Safe here: a requeued job reruns this script and
-#                                 train.sh resumes from the latest checkpoint (losing < SAVE_INTERVAL steps).
+#                                 requeued at any time. Safe here: on the preemption SIGTERM train.sh saves
+#                                 a checkpoint at the current iteration (--exit-signal-handler), and the
+#                                 requeued job reruns this script and resumes from it.
 # Each job may run 72 h in total; requeues do not reset that.
 #SBATCH --job-name=ladder
 #SBATCH --account=polaris

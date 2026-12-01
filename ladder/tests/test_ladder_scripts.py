@@ -105,9 +105,11 @@ def test_train_schedule_invariants(config, tmp_path):
     assert e_max % v["EVAL_INTERVAL"] == 0, "the stable run must validate at its last iteration"
     assert abs(e_max * tok / v["N_EFF"] / v["TPP_MAX"] - 1) < 0.05
     assert arg(stable, "--lr-wsd-decay-iters") == e_max - e_max * 4 // 5
+    assert "--exit-signal-handler" in stable, "a preempted run must save before it exits"
 
     for t in v["BRANCH_TPPS"]:
         br = train_cmd(config, tmp_path, MODE="branch", TPP=t)
+        assert "--exit-signal-handler" in br
         start, end = arg(br, "--ckpt-step"), arg(br, "--exit-interval")
         bsave, bretain = arg(br, "--save-interval"), arg(br, "--save-retain-interval")
         # same dataset index as the stable run, so the branch reads the batches the stable run would

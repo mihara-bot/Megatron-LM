@@ -35,6 +35,7 @@
 #   NNODES, NODE_RANK, MASTER_ADDR, MASTER_PORT, GPUS_PER_NODE   (set by the launchers)
 #   DRY_RUN=1     print the plan and the command, launch nothing
 #   SKIP_TOKENIZER_CHECK=1   skip ladder/data/check_tokenizer.py (tokenizer vs config vs data)
+#   TORCH_ELASTIC_SHUTDOWN_TIMEOUT   seconds the ranks get to save after a SIGTERM (default 100)
 #   EXTRA_ARGS    appended to the Megatron arguments
 set -euo pipefail
 
@@ -231,6 +232,11 @@ SYSTEM_ARGS=(
     --manual-gc-interval 100
     --ckpt-format torch_dist
     --distributed-timeout-minutes 30
+    # On SIGTERM (Slurm preemption, time limit, scancel) every rank finishes its iteration, saves a
+    # checkpoint there and exits, instead of losing up to SAVE_INTERVAL iterations. That save is a resume
+    # point like any other: the next regular save deletes it (--save-retain-interval). See
+    # TORCH_ELASTIC_SHUTDOWN_TIMEOUT below for how long the ranks get.
+    --exit-signal-handler
 )
 
 read -r -a EXTRA <<< "${EXTRA_ARGS:-}"
@@ -260,6 +266,11 @@ if [ "$NODE_RANK" = 0 ]; then
     printf '%q ' pretrain_gpt.py "${ARGS[@]}" > "$RUN_DIR/cmd_${TAG}_$(date +%Y%m%d-%H%M%S).sh"
 fi
 
+# Slurm sends SIGTERM to torchrun as well as to the ranks, and torchrun then gives the ranks this many
+# seconds before SIGKILL (torch's default is 30). A SIGTERM that lands in a validation is only acted on
+# after it (llama3_r1 on 8 GPUs validates for ~40 s), then the save takes ~1 s. Polaris idle QoS: SIGKILL
+# 120 s (GraceTime) after the preemption SIGTERM, so stay below that.
+export TORCH_ELASTIC_SHUTDOWN_TIMEOUT=${TORCH_ELASTIC_SHUTDOWN_TIMEOUT:-100}
 exec python -m torch.distributed.run \
     --nnodes "$NNODES" --node-rank "$NODE_RANK" --nproc-per-node "$GPUS_PER_NODE" \
     --master-addr "$MASTER_ADDR" --master-port "$MASTER_PORT" \
