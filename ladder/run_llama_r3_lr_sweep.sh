@@ -109,5 +109,5 @@ CONFIG=llama3_r3 OPT=muon LR=2.8e-3 MODE=branch TPP=50 \
 # not fitted. Writes logs/lr_fit/lr_fit_llama3_r3_muon.png and logs/lr_fit/lr_points_llama3_r3_muon.csv.
 # Keep --window 2.0, the same as R1/R2: the window shifts lr* by 10-15%.
 # Needs numpy, scipy and matplotlib in the active environment.
-# python ladder/analysis/lr_fit.py --logs 'logs/*.out' --config llama3_r3 --opt muon \
-#   --window 2.0 --noise 1e-3 --out-dir logs/lr_fit
+python ladder/analysis/lr_fit.py --logs 'logs/*.out' --config llama3_r3 --opt muon \
+  --window 2.0 --noise 1e-3 --out-dir logs/lr_fit
