@@ -4,7 +4,8 @@ Launch through ladder/export/export_hf.sh (one GPU, TP = PP = 1). Steps:
   1. build the GPTModel from the Megatron arguments and load the checkpoint (torch_dist reshards);
      load_checkpoint refuses an LM-head setting that differs from the checkpoint's
   2. map the weights to Llama / Qwen3 names, folding a SphereFace-R head (lm_head_feature_norm)
-     into a plain lm_head (ladder/export/hf_mapping.py)
+     into a plain lm_head (ladder/export/hf_mapping.py); tied embeddings export as
+     tie_word_embeddings (no lm_head.weight)
   3. write safetensors, config.json, generation_config.json, the tokenizer and export_meta.json
   4. reload the directory with transformers and compare its logits with the Megatron model's on
      random token sequences (KL, top-1 agreement up to near-ties, max |logit diff|); fail above the
@@ -79,8 +80,6 @@ def dense_spec(model, args) -> DenseSpec:
         problems.append(f"position embedding {args.position_embedding_type} x {args.rotary_percent}")
     if getattr(args, "use_rope_scaling", False):
         problems.append("Llama-3.1 RoPE scaling")
-    if model.share_embeddings_and_output_weights:
-        problems.append("tied embeddings")
     if problems:
         raise SystemExit("export_hf.py maps plain dense Llama / Qwen3 only: " + ", ".join(problems))
     return DenseSpec(
@@ -97,6 +96,7 @@ def dense_spec(model, args) -> DenseSpec:
         qk_layernorm=c.qk_layernorm,
         head_mode=c.lm_head_feature_norm,
         head_scale=c.lm_head_feature_norm_scale if c.lm_head_feature_norm == "hfn" else None,
+        tie_word_embeddings=bool(model.share_embeddings_and_output_weights),
     )
 
 
@@ -217,7 +217,8 @@ def main():
             "token_margin_reverse": args.token_margin_reverse,
             "soft_feature_norm_weight": args.soft_feature_norm_weight,
             "fold": {
-                None: "plain head, copied",
+                None: "tied to model.embed_tokens (tie_word_embeddings)" if spec.tie_word_embeddings
+                else "plain head, copied",
                 "nfn": "lm_head = W / ||W|| (exact)",
                 "sfn": "lm_head = W / ||W|| (exact)",
                 "hfn": f"lm_head = (s / sqrt(D)) W / ||W|| = {spec.head_scale or 0:g} / "

@@ -10,6 +10,9 @@ Megatron layouts (TP = 1, as loaded by export_hf.py):
                      linear_fc1.layer_norm_weight) or separate modules with the local spec
 A SphereFace-R head (lm_head_feature_norm) is folded into lm_head.weight, so the HF model is a plain
 LlamaForCausalLM / Qwen3ForCausalLM that transformers and vLLM load without remote code.
+Tied embeddings (no --untie-embeddings-and-output-weights): the output layer has no weight of its own,
+so there is no lm_head.weight; config.json says tie_word_embeddings and HF / vLLM tie lm_head to
+model.embed_tokens themselves.
 """
 
 import json
@@ -41,6 +44,7 @@ class DenseSpec:
     qk_layernorm: bool               # Qwen3 (per-head RMSNorm on q and k) vs Llama
     head_mode: Optional[str] = None  # lm_head_feature_norm: None | nfn | hfn | sfn
     head_scale: Optional[float] = None
+    tie_word_embeddings: bool = False  # lm_head is the input embedding (share_embeddings_and_output_weights)
 
 
 def split_qkv(weight: torch.Tensor, spec: DenseSpec):
@@ -82,9 +86,12 @@ def _pop_one(sd: Dict[str, torch.Tensor], *names: str) -> torch.Tensor:
 def megatron_to_hf(sd: Dict[str, torch.Tensor], spec: DenseSpec) -> Dict[str, torch.Tensor]:
     """Map a Megatron GPTModel state dict (TP = PP = 1) to Hugging Face Llama / Qwen3 names.
 
-    The head is folded (feature-norm heads become plain rows). Every Megatron tensor must be
-    consumed: unexpected parameters (biases, MoE, MTP, ...) raise instead of being dropped.
+    The head is folded (feature-norm heads become plain rows); a tied head is left to HF to tie. Every
+    Megatron tensor must be consumed: unexpected parameters (biases, MoE, MTP, ...) raise instead of
+    being dropped.
     """
+    if spec.tie_word_embeddings and spec.head_mode is not None:
+        raise ValueError("a feature-norm head needs untied embeddings (GPTModel refuses tied ones)")
     sd = {
         k: v
         for k, v in sd.items()
@@ -117,10 +124,17 @@ def megatron_to_hf(sd: Dict[str, torch.Tensor], spec: DenseSpec) -> Dict[str, to
         out[h + "mlp.down_proj.weight"] = sd.pop(m + "mlp.linear_fc2.weight")
     final_norm = sd.pop("decoder.final_layernorm.weight")
     out["model.norm.weight"] = final_norm
-    lm_head = sd.pop("output_layer.weight")
-    if spec.head_mode is not None:
-        lm_head = fold_head(lm_head, final_norm, spec)
-    out["lm_head.weight"] = lm_head
+    if spec.tie_word_embeddings:
+        # At TP = PP = 1 the tied output layer allocates no weight; a copy that shows up anyway must be
+        # the embedding itself, or the checkpoint was not trained tied.
+        lm_head = sd.pop("output_layer.weight", None)
+        if lm_head is not None and not torch.equal(lm_head, out["model.embed_tokens.weight"]):
+            raise ValueError("tied embeddings, but output_layer.weight differs from the input embedding")
+    else:
+        lm_head = sd.pop("output_layer.weight")
+        if spec.head_mode is not None:
+            lm_head = fold_head(lm_head, final_norm, spec)
+        out["lm_head.weight"] = lm_head
     if sd:
         raise ValueError(f"Megatron tensors with no Hugging Face counterpart: {sorted(sd)}")
     if out["model.embed_tokens.weight"].shape[0] != spec.vocab_size:
@@ -172,7 +186,7 @@ def hf_config(spec: DenseSpec, *, bos_token_id, eos_token_id, dtype: str = "bflo
         "rope_parameters": {"rope_type": "default", "rope_theta": spec.rope_theta},
         "attention_bias": False,
         "attention_dropout": 0.0,
-        "tie_word_embeddings": False,
+        "tie_word_embeddings": spec.tie_word_embeddings,
         "initializer_range": 0.02,
         "use_cache": True,
         "bos_token_id": bos_token_id,

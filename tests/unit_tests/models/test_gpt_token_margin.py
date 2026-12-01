@@ -10,7 +10,8 @@ The closed-form tests run on the CPU. The GPTModel tests need one GPU (Transform
 - hfn freezes the final norm weight; the output layer runs without gradient-accumulation fusion;
 - the metrics report exists after a training forward only, and is cleared on read;
 - ladder/export/hf_mapping.py turns the model into a Hugging Face Llama / Qwen3 with the same
-  logits, with the feature-norm head folded into lm_head (needs transformers + safetensors).
+  logits, with the feature-norm head folded into lm_head, and a tied head exported as
+  tie_word_embeddings (needs transformers + safetensors).
 """
 
 import math
@@ -137,7 +138,7 @@ def test_config_rejects(kw):
 VOCAB, SEQ, BATCH = 96, 16, 2
 
 
-def _build(mode, d=0.0, reverse=False, scale=20.0, t=1e-3, qk_layernorm=False, fused_ce=False):
+def _build(mode, d=0.0, reverse=False, scale=20.0, t=1e-3, qk_layernorm=False, fused_ce=False, tied=False):
     from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
     from megatron.core.models.gpt.gpt_model import GPTModel
     from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
@@ -174,11 +175,12 @@ def _build(mode, d=0.0, reverse=False, scale=20.0, t=1e-3, qk_layernorm=False, f
         max_sequence_length=SEQ,
         position_embedding_type="rope",
         rotary_base=10000,
+        share_embeddings_and_output_weights=tied,
     ).cuda()
-    with torch.no_grad():   # spread the output rows' norms so row normalization matters
-        model.output_layer.weight.mul_(
-            torch.rand(VOCAB, 1, device="cuda", generator=torch.Generator("cuda").manual_seed(5)) + 0.5
-        )
+    # spread the output rows' norms so row normalization matters (tied: the embedding is the head)
+    head = model.shared_embedding_or_output_weight() if tied else model.output_layer.weight
+    with torch.no_grad():
+        head.mul_(torch.rand(VOCAB, 1, device="cuda", generator=torch.Generator("cuda").manual_seed(5)) + 0.5)
     return model
 
 
@@ -299,15 +301,47 @@ def test_normalize_rows_unit_norm():
 
 
 # ---- Hugging Face export (GPU + transformers) --------------------------------------------------
+def _tiny_spec(**kw):
+    sys.path.insert(0, os.path.join(REPO, "ladder", "export"))
+    from hf_mapping import DenseSpec
+
+    base = dict(num_layers=0, hidden_size=4, num_attention_heads=1, num_query_groups=1, head_dim=4,
+                ffn_hidden_size=8, vocab_size=3, norm_eps=1e-5, rope_theta=1e4, max_position_embeddings=8,
+                qk_layernorm=False)
+    return DenseSpec(**{**base, **kw})
+
+
+def test_hf_mapping_tied_embeddings():
+    """Tied: no lm_head.weight (HF ties it to embed_tokens); a stray output weight must be the embedding."""
+    spec = _tiny_spec(tie_word_embeddings=True)
+    from hf_mapping import hf_config, megatron_to_hf
+
+    emb, norm = torch.randn(3, 4), torch.ones(4)
+    sd = {"embedding.word_embeddings.weight": emb, "decoder.final_layernorm.weight": norm}
+    assert set(megatron_to_hf(dict(sd), spec)) == {"model.embed_tokens.weight", "model.norm.weight"}
+    assert "lm_head.weight" not in megatron_to_hf({**sd, "output_layer.weight": emb.clone()}, spec)
+    with pytest.raises(ValueError, match="differs from the input embedding"):
+        megatron_to_hf({**sd, "output_layer.weight": emb + 1}, spec)
+    with pytest.raises(ValueError, match="untied"):
+        megatron_to_hf(dict(sd), _tiny_spec(tie_word_embeddings=True, head_mode="nfn"))
+    assert hf_config(spec, bos_token_id=None, eos_token_id=None)["tie_word_embeddings"] is True
+    untied = megatron_to_hf({**sd, "output_layer.weight": emb + 1}, _tiny_spec())
+    torch.testing.assert_close(untied["lm_head.weight"], emb + 1)
+    assert hf_config(_tiny_spec(), bos_token_id=None, eos_token_id=None)["tie_word_embeddings"] is False
+
+
 @needs_cuda
-@pytest.mark.parametrize("mode", [None, "nfn", "hfn", "sfn"])
+@pytest.mark.parametrize(
+    "mode,tied", [(None, False), ("nfn", False), ("hfn", False), ("sfn", False), (None, True)]
+)
 @pytest.mark.parametrize("qk_layernorm", [False, True])
-def test_hf_export_matches_megatron(model_parallel, mode, qk_layernorm):
+def test_hf_export_matches_megatron(model_parallel, mode, tied, qk_layernorm):
     transformers = pytest.importorskip("transformers")
     sys.path.insert(0, os.path.join(REPO, "ladder", "export"))
     from hf_mapping import DenseSpec, hf_config, megatron_to_hf
 
-    model = _build(mode, d=0.1 if mode else 0.0, scale=20.0, qk_layernorm=qk_layernorm)
+    model = _build(mode, d=0.1 if mode else 0.0, scale=20.0, qk_layernorm=qk_layernorm, tied=tied)
+    assert model.share_embeddings_and_output_weights == tied
     with torch.no_grad():   # random norm weights, so a swapped norm would show
         for name, p in model.named_parameters():
             if "layer_norm_weight" in name or "layernorm" in name:
@@ -323,11 +357,13 @@ def test_hf_export_matches_megatron(model_parallel, mode, qk_layernorm):
         num_layers=2, hidden_size=64, num_attention_heads=4, num_query_groups=2, head_dim=16,
         ffn_hidden_size=128, vocab_size=VOCAB, norm_eps=1e-5, rope_theta=10000.0,
         max_position_embeddings=SEQ, qk_layernorm=qk_layernorm, head_mode=mode,
-        head_scale=20.0 if mode == "hfn" else None,
+        head_scale=20.0 if mode == "hfn" else None, tie_word_embeddings=tied,
     )
     state = {k: v.detach().cpu() for k, v in model.state_dict().items() if torch.is_tensor(v)}
     hf_sd = megatron_to_hf(state, spec)
+    assert ("lm_head.weight" in hf_sd) != tied
     cfg = hf_config(spec, bos_token_id=None, eos_token_id=None, dtype="float32")
+    assert cfg["tie_word_embeddings"] == tied
     model_type = cfg.pop("model_type")
     for key in ("architectures", "torch_dtype"):
         cfg.pop(key)
@@ -335,7 +371,10 @@ def test_hf_export_matches_megatron(model_parallel, mode, qk_layernorm):
     hf_cfg._attn_implementation = "eager"
     hf = transformers.AutoModelForCausalLM.from_config(hf_cfg).float()
     missing, unexpected = hf.load_state_dict(hf_sd, strict=False)
-    assert not unexpected and all("rotary" in k for k in missing), (missing, unexpected)
+    allowed = lambda k: "rotary" in k or (tied and k == "lm_head.weight")
+    assert not unexpected and all(allowed(k) for k in missing), (missing, unexpected)
+    if tied:   # HF tied lm_head to embed_tokens, so loading the embedding set the head too
+        assert hf.lm_head.weight.data_ptr() == hf.model.embed_tokens.weight.data_ptr()
     hf = hf.cuda().eval()
     with torch.no_grad():
         ref = hf(input_ids=tokens).logits.float()
