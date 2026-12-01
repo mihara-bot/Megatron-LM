@@ -1,4 +1,5 @@
-"""End-to-end test of mix_text.py (plan -> build -> verify) on synthetic ClimbMix-like parquet.
+"""End-to-end test of mix_text.py (plan -> build -> verify) on synthetic ClimbMix-like parquet, for a
+mix spec and for a pool spec (build --link).
 
 Needs pyarrow and numpy (skipped without them). Run it on the data cluster before the real plan:
 
@@ -8,9 +9,10 @@ Needs pyarrow and numpy (skipped without them). Run it on the data cluster befor
 The reference (v1 validation sets, weights, v1 training documents) is computed here independently, with
 the v1 builder's rules, and every output is checked document by document against a brute-force reading.
 
-With DM_TOKENIZER=<HF tokenizer dir> (and the Megatron environment), the built dataset also goes
+With DM_TOKENIZER=<HF tokenizer dir> (and the Megatron environment), the built datasets also go
 through the Polaris side: ladder/data/tokenize_dataset.py (small chunks, so files are split into
-several pieces), merge_indexed.py, report_tokenized.py and verify_files.py.
+several pieces), merge_indexed.py, report_tokenized.py and verify_files.py for the mix;
+pool_tokenize.py (per-cluster prefixes, read back token by token) and report_tokenized.py for the pool.
 """
 
 from __future__ import annotations
@@ -316,9 +318,113 @@ def test_end_to_end():
             print("skip  tokenize check (set DM_TOKENIZER to a tokenizer directory to run it)")
 
 
+def make_pool_spec(d: Path) -> Path:
+    spec = {"name": "e2e_pool", "mode": "pool", "reference": "ref.json", "groups": "groups.json",
+            "source_dir_regex": r"^cluster_id=(\d+)$", "text_column": "text",
+            "val_tail_tokens_per_cluster": TAIL_TOKENS, "group_val_seed": 7, "row_group_rows": 16}
+    path = d / "pool.json"
+    path.write_text(json.dumps(spec))
+    return path
+
+
+def pool_expected(root: Path, ref: dict):
+    """Brute force: per cluster, every document between the head and the tail validation sets."""
+    out = {}
+    for cid in LAYOUT:
+        docs = stream(root, cid)
+        t_start, acc = len(docs), 0
+        while acc < TAIL_TOKENS * BPT:
+            t_start -= 1
+            acc += nbytes(docs[t_start])
+        out[cid] = docs[ref["clusters"][str(cid)]["val_docs"]:t_start]
+    return out
+
+
+def val_contents(out: Path, plan: dict):
+    return {v["path"]: pq.read_table(out / v["path"]).to_pylist() for v in [plan["val"]["all"]] + plan["val"]["groups"]}
+
+
+def check_pool_tokenize(out: Path, tok: Path, exp: dict) -> None:
+    """pool_tokenize.py: per-cluster prefixes in stream order, pieces deleted, resume, disk check; then report."""
+    import report_tokenized
+
+    sys.path.insert(0, str(REPO))
+    from megatron.core.datasets.indexed_dataset import IndexedDataset
+    from transformers import AutoTokenizer
+
+    cmd = [sys.executable, str(REPO / "data_mixing/pool_tokenize.py"), "--text-root", str(out), "--out", str(tok),
+           "--tokenizer", TOKENIZER, "--workers", "2", "--min-free-gb", "0"]
+    subprocess.run(cmd, check=True)
+    rep = report_tokenized.report(str(out), str(tok), "test")
+    assert rep["ok"], rep["problems"]
+    assert not list((tok / "train").rglob("*.bin")), "pieces were not deleted"
+    t = AutoTokenizer.from_pretrained(TOKENIZER)
+    for cid, docs in exp.items():
+        ds = IndexedDataset(str(tok / "clusters" / mixlib.source_dirname(cid)))
+        assert len(ds) == len(docs), f"cluster {cid}: {len(ds)} sequences, {len(docs)} documents"
+        for i, text in enumerate(docs):
+            assert ds[i].tolist() == t(text, add_special_tokens=False).input_ids + [t.eos_token_id], (cid, i)
+
+    # resume: finished clusters are skipped (only the validation tokenize runs, and finds its pieces done)
+    r = subprocess.run(cmd, check=True, capture_output=True, text=True)
+    assert r.stdout.count("tokenize_dataset.py") == 1 and "merge_indexed.py" not in r.stdout, r.stdout
+    # a lost merged prefix is rebuilt from scratch (its pieces are gone); a too-full disk stops before it
+    lost = tok / "clusters" / mixlib.source_dirname(2)
+    for ext in (".bin", ".idx", ".json"):
+        os.remove(str(lost) + ext)
+    r = subprocess.run(cmd[:-1] + ["1e12"], capture_output=True, text=True)
+    assert r.returncode != 0 and "needs" in r.stderr, r.stderr
+    r = subprocess.run(cmd, check=True, capture_output=True, text=True)
+    assert r.stdout.count("merge_indexed.py") == 1, r.stdout
+    assert report_tokenized.report(str(out), str(tok), "test")["ok"]
+    print(f"ok  pool tokenized with {TOKENIZER}: {rep['train']['tokens']} tokens in {len(exp)} cluster prefixes")
+
+
+def test_pool_end_to_end():
+    if pa is None:
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        src, cfg, out, out_mix = tmp / "src", tmp / "cfg", tmp / "pool", tmp / "mix"
+        cfg.mkdir()
+        make_source(src, random.Random(0))
+        ref = make_reference(src, cfg)
+        pool_spec = make_pool_spec(cfg)
+
+        run("estimate", "--spec", pool_spec)
+        run("plan", "--spec", pool_spec, "--src", src, "--out", out, "--workers", 2)
+        run("build", "--out", out, "--workers", 2, "--link")
+        run("verify", "--out", out, "--workers", 2)
+        plan = json.loads((out / "plan.json").read_text())
+        assert plan["mode"] == "pool" and (out / "_DONE").is_file()
+        exp = pool_expected(src, ref)
+        for cid in LAYOUT:
+            assert read_cluster(out, cid) == exp[cid], f"cluster {cid}: training documents"
+            s = plan["sources"][str(cid)]
+            assert s["passes"] == 1 and s["epochs"] == 1.0 and s["weight"] is None
+            assert s["train_docs"] == len(exp[cid]) and s["reference_weight"] == ref["clusters"][str(cid)]["weight"]
+        copies = [o for o in plan["ops"] if o["kind"] == "copy"]
+        assert copies and all(os.path.samefile(out / o["dst"], o["src"]) for o in copies), "whole files must be hard links"
+        # a re-run of build keeps the links, and the validation sets are those of a mix with the same reference
+        run("build", "--out", out, "--workers", 2, "--link")
+        assert all(os.path.samefile(out / o["dst"], o["src"]) for o in copies)
+        assert not (out / "_DONE").exists(), "build must invalidate the verify result"
+        run("verify", "--out", out, "--workers", 2)
+        run("plan", "--spec", make_spec(src, cfg, ref), "--src", src, "--out", out_mix, "--workers", 2)
+        run("build", "--out", out_mix, "--workers", 2)
+        assert val_contents(out, plan) == val_contents(out_mix, json.loads((out_mix / "plan.json").read_text()))
+
+        if TOKENIZER:
+            check_pool_tokenize(out, tmp / "tok_pool", exp)
+        else:
+            print("skip  pool tokenize check (set DM_TOKENIZER to a tokenizer directory to run it)")
+
+
 if __name__ == "__main__":
     if pa is None:
-        print("skip  test_end_to_end (pyarrow/numpy not installed)")
+        print("skip  test_end_to_end, test_pool_end_to_end (pyarrow/numpy not installed)")
     else:
         test_end_to_end()
         print("ok  test_end_to_end")
+        test_pool_end_to_end()
+        print("ok  test_pool_end_to_end")

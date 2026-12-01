@@ -1,0 +1,12 @@
+{
+ "_note": "The whole ClimbMix as a per-cluster pool: every cluster's stream minus the v1 head validation documents and the last val_tail_tokens_per_cluster (held out as per-group validation), each training document once. Any mixture is then a set of BlendedDataset weights over the per-cluster prefixes (e.g. the m1 weights for R3/R4), with no re-tokenization. Same cuts and group_val_seed as climbmix_m1_200b, so val/all and val/<group> are the same documents as that mix would have.",
+ "name": "climbmix_pool",
+ "mode": "pool",
+ "reference": "../climbmix_v1_m1_reference.json",
+ "groups": "../climbmix_groups_v1.json",
+ "source_dir_regex": "^cluster_id=(\\d+)$",
+ "text_column": "text",
+ "val_tail_tokens_per_cluster": 5e6,
+ "group_val_seed": 20261128,
+ "row_group_rows": 8192
+}

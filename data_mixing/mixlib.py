@@ -18,6 +18,10 @@ fewer than Q bytes, the reading starts over from the region start (pass e1, e2, 
 is repeated only when its quota needs it, and its validation documents are never read. The v1
 training documents are therefore the first documents of pass e0.
 
+A spec with "mode": "pool" has no quota: every source contributes its whole train region once (one
+pass e0, no repeats). The result is a per-source pool that any mixture can sample from at training
+time (Megatron BlendedDataset weights), instead of one fixed mixture.
+
 A plan turns each pass into whole-file copies plus row slices (only at the head, tail and crossing
 files), which parquet_io executes. Token counts are estimates: bytes / bytes-per-token of the
 reference tokenizer. tokenize_dataset.py gives the exact counts.
@@ -138,7 +142,17 @@ def load_spec(path: str) -> Dict[str, Any]:
     return spec
 
 
+MODES = ("mix", "pool")
+
+
+def is_pool(spec: Dict[str, Any]) -> bool:
+    """A pool spec: every source's whole train region once, no weights or quotas."""
+    return spec.get("mode", "mix") == "pool"
+
+
 def check_config(spec: Dict[str, Any]) -> None:
+    if spec.get("mode", "mix") not in MODES:
+        raise ValueError(f"mode must be one of {MODES}, got {spec.get('mode')!r}")
     ref = spec["_reference"]["clusters"]
     sids = sorted(int(c) for c in ref)
     seen: Dict[int, str] = {}
@@ -153,6 +167,13 @@ def check_config(spec: Dict[str, Any]) -> None:
             seen[int(c)] = g["slug"]
     if sorted(seen) != sids:
         raise ValueError(f"groups must cover the reference clusters {sids} once each, got {sorted(seen)}")
+    if is_pool(spec):
+        for key in ("weights", "train_tokens", "max_epochs", "requirements"):
+            if key in spec:
+                raise ValueError(f"a pool spec takes every training document once; remove {key!r}")
+        if spec.get("val_tail_tokens_per_cluster", 0) < 0:
+            raise ValueError("val_tail_tokens_per_cluster must be non-negative")
+        return
     w = weights_from_spec(spec)
     if abs(sum(w.values()) - 1.0) > 1e-9:
         raise ValueError("weights do not sum to 1")
@@ -191,23 +212,31 @@ def group_of(spec: Dict[str, Any]) -> Dict[int, str]:
 
 
 def estimate(spec: Dict[str, Any]) -> Dict[str, Any]:
-    """Quotas, passes and validation sizes from the reference numbers alone (footer byte estimates)."""
+    """Quotas, passes and validation sizes from the reference numbers alone (footer byte estimates).
+    For a pool, the quota of every source is its whole train region and the weight its share of the pool."""
     ref = spec["_reference"]["clusters"]
-    w = weights_from_spec(spec)
-    n_tok = float(spec["train_tokens"])
     tail_tok = float(spec.get("val_tail_tokens_per_cluster", 0))
+    avail_bytes = {int(c): r["source_bytes"] - r["val_bytes"] - tail_tok * r["bytes_per_token"] for c, r in ref.items()}
+    if is_pool(spec):
+        avail_tok = {c: b / ref[str(c)]["bytes_per_token"] for c, b in avail_bytes.items()}
+        n_tok = sum(avail_tok.values())
+        w = {c: avail_tok[c] / n_tok for c in sorted(avail_tok)}
+    else:
+        w = weights_from_spec(spec)
+        n_tok = float(spec["train_tokens"])
     rows = {}
     for c in sorted(w):
         r = ref[str(c)]
         bpt = r["bytes_per_token"]
-        quota = w[c] * n_tok * bpt
-        avail = r["source_bytes"] - r["val_bytes"] - tail_tok * bpt
+        avail = avail_bytes[c]
+        quota = avail if is_pool(spec) else w[c] * n_tok * bpt
         rows[c] = {
             "weight": w[c], "bytes_per_token": bpt, "quota_tokens": quota / bpt,
             "available_tokens": avail / bpt, "epochs": quota / avail if avail > 0 else math.inf,
             "repeated_tokens": max(0.0, quota - avail) / bpt,
             "contains_v1_50B": quota >= r.get("train_bytes_50B", 0),
             "tail_unused_by_v1_tokens": (avail + tail_tok * bpt - r.get("train_bytes_50B", 0)) / bpt,
+            "reference_weight": float(r["weight"]),
         }
     groups = []
     for g in spec["_groups"]:
@@ -227,7 +256,8 @@ def estimate(spec: Dict[str, Any]) -> Dict[str, Any]:
 def print_estimate(spec: Dict[str, Any], est: Dict[str, Any]) -> None:
     ref = spec["_reference"]["clusters"]
     grp = group_of(spec)
-    print(f"[estimate] {spec['name']}: {human(est['train_tokens'])} training tokens, "
+    kind = "pool: every training document once, weight% = share of the pool" if is_pool(spec) else "mix"
+    print(f"[estimate] {spec['name']} ({kind}): {human(est['train_tokens'])} training tokens, "
           f"{len(est['sources'])} sources (reference footer bytes; exact numbers come from `plan`)")
     print(f"{'src':>4} {'name':34} {'group':15} {'weight%':>8} {'quota':>8} {'avail':>8} {'passes':>7} "
           f"{'repeat':>8} {'v1-50B':>7}")
@@ -331,8 +361,9 @@ def _walk(files, reader, region, consumed, quota):
 
 
 def plan_source(sid: int, files: Sequence[SourceFile], reader: Any, *, head_docs: int, tail_bytes: float,
-                quota_bytes: float, max_epochs: float, must_contain_docs: int = 0) -> Dict[str, Any]:
-    """Cuts, passes and file operations of one source (see the module docstring)."""
+                quota_bytes: Optional[float], max_epochs: float, must_contain_docs: int = 0) -> Dict[str, Any]:
+    """Cuts, passes and file operations of one source (see the module docstring).
+    quota_bytes None (pool): the whole train region, once."""
     head = head_cut(files, reader, head_docs)
     tail = tail_cut(files, reader, tail_bytes)
     if head.pos > tail.pos:  # equal = no training documents between them
@@ -341,7 +372,14 @@ def plan_source(sid: int, files: Sequence[SourceFile], reader: Any, *, head_docs
 
     passes: List[List[Tuple[int, int, int, int, int]]] = []
     consumed, region_docs, region_bytes = 0, None, None
-    if quota_bytes > 0:
+    if quota_bytes is None:
+        taken = [(i, lo, hi, *range_stats(files, reader, (i, lo, hi))) for i, lo, hi in region]
+        region_docs = sum(t[3] for t in taken)
+        region_bytes = consumed = sum(t[4] for t in taken)
+        if region_bytes <= 0:
+            raise ValueError(f"source {sid}: no training text between the validation sets")
+        passes.append(taken)
+    elif quota_bytes > 0:
         taken, consumed, reached = _walk(files, reader, region, 0, quota_bytes)
         passes.append(taken)
         if not reached:  # the whole region was read: repeat it
@@ -380,11 +418,13 @@ def plan_source(sid: int, files: Sequence[SourceFile], reader: Any, *, head_docs
     }
 
 
-def likely_files(files: Sequence[SourceFile], quota_bytes: float, tail_bytes: float, margin: int = 2) -> List[int]:
-    """Files whose exact index a plan will probably need, from footer estimates: everything when the
-    source is likely repeated, else the files up to the estimated crossing plus `margin`."""
+def likely_files(files: Sequence[SourceFile], quota_bytes: Optional[float], tail_bytes: float,
+                 margin: int = 2) -> List[int]:
+    """Files whose exact index a plan will probably need, from footer estimates: everything for a pool
+    (quota None) or when the source is likely repeated, else the files up to the estimated crossing
+    plus `margin`."""
     total = sum(f.footer_bytes for f in files)
-    if quota_bytes >= 0.95 * (total - tail_bytes):
+    if quota_bytes is None or quota_bytes >= 0.95 * (total - tail_bytes):
         return list(range(len(files)))
     acc, out = 0, []
     for i, f in enumerate(files):

@@ -7,6 +7,58 @@ tokenizer-free, so llama3, qwen3 and later DeepSeek all train on exactly the sam
 Independent of pretrain_LLM_pipeline: the v1 build (ClimbMix v1 m1, 50B) is used only through the values
 frozen in `configs/climbmix_v1_m1_reference.json`.
 
+Two kinds of output:
+- **A pool** (`climbmix_pool`, below): the whole ClimbMix, one Megatron prefix per cluster, every training
+  document once. A mixture is then just a set of BlendedDataset weights over the 20 prefixes: m1 for R3/R4,
+  and any mixture a data-mixing method proposes, with no re-tokenization. Built entirely on Polaris.
+- **A fixed mix** (`climbmix_m1_200b`): one mixture materialized as text, repeats included, merged into one
+  prefix. Built on orion, tokenized on Polaris. The pool replaces it for R3/R4 (same documents and validation
+  sets, the m1 weights applied at training time).
+
+## The pool: the whole ClimbMix per cluster (`climbmix_pool`, Polaris)
+
+- **Content:** every cluster's stream minus the v1 head validation documents (`val/all` = v1 `val_all`) and
+  minus its last 5M tokens (`val/<group>`, the same sets as m1_200b). About 347.4B Llama-3 tokens, each
+  document once, in stream order: the first `train_docs_50B` documents of each cluster prefix are the v1 50B
+  training documents.
+- **Source:** `gvlassis/ClimbMix` at commit `15905979e830` (2025-05-11), 3313 parquet files, 962.8 GB, downloaded
+  with `hfd.sh` through hf-mirror.com. `check` compares every file's size and sha256 with the repository listing;
+  `plan` then checks every cluster's rows and text bytes against the reference, i.e. the same download as orion's.
+- **Disk** (`/fast` is shared; look at `df -h /fast` first):
+  - `SRC` (the download): 963 GB.
+  - `TEXT` (the pool text): whole source files are **hard links** into `SRC` (`build --link`), so only the cut
+    files and the validation sets take space (~1 GB). Deleting `SRC` alone frees nothing while `TEXT` exists.
+  - `OUT` per family: ~1.39 TB at 4 bytes/token (Llama-3 and Qwen3 vocabularies need int32). `pool_tokenize.py`
+    tokenizes and merges one cluster at a time, largest first, and deletes its pieces once the merged prefix
+    passes its checks, so the transient is one cluster (c12: ~0.3 TB pieces + ~0.3 TB merged), not the pool.
+    It stops before a cluster that would leave less than `MIN_FREE_GB` (100) free.
+  - After every needed family is tokenized, `SRC` and `TEXT/train` together can be deleted (~963 GB); the text is
+    reproducible from the pinned revision, should another tokenizer be needed later.
+
+```bash
+cd Megatron-LM && source /fast/users/zhuangxinlin/envs/megatron/bin/activate
+mkdir -p /fast/users/$USER/runs
+# 1. login host (needs internet; resumable: run it again after an interruption), then sizes + sha256 of every file
+nohup bash data_mixing/pool_polaris.sh download > /fast/users/$USER/runs/climbmix-download.log 2>&1 &
+# 2. CPU jobs
+STEP=test sbatch data_mixing/pool_polaris.sbatch                               # tests, minutes
+STEP=text sbatch --job-name=pool-text data_mixing/pool_polaris.sbatch          # plan + build --link + verify
+FAMILY=llama3 bash data_mixing/pool_polaris.sh dry_run                         # order and disk estimate, instant
+FAMILY=llama3 STEP=tok sbatch --job-name=pool-llama3 data_mixing/pool_polaris.sbatch   # tokenize + report
+FAMILY=qwen3  STEP=tok sbatch --job-name=pool-qwen3  data_mixing/pool_polaris.sbatch   # when the disk allows
+```
+
+- **Output (`OUT`):** `clusters/cluster_XX.{bin,idx,json}` (one prefix per cluster), `val/all/val`,
+  `val/<group>/val`, `manifest_*.json` (one per tokenize run), `report.json`.
+- **Checks** (`report`): every planned file tokenized with exactly its documents and bytes; every cluster prefix
+  holds its pieces' documents and tokens; `val/all` byte-identical to the v1 tokenized `val_all`.
+  `pool_tokenize.py` already checked each prefix's `.idx` header and `.bin` size before deleting the pieces.
+- **Training:** `report` prints `TRAIN_DATA` for the m1 mixture (`"w1 $DATA_ROOT/clusters/cluster_01 ..."`, the m1
+  token shares) and the validation sets. BlendedDataset reads a cluster more than once when the mixture asks
+  for more than it holds (m1 at 200B: c15 ~3.3 passes, ~23B repeated tokens, as in m1_200b).
+- **Resuming:** every step can be re-run. `pool_tokenize.py` skips clusters whose prefix passes its checks and
+  resumes an interrupted cluster from its finished pieces. `SOURCES=14,15` limits a run to some clusters.
+
 ## The first mix: `climbmix_m1_200b`
 
 - **Purpose:** 200B Llama-3.1 tokens for Llama3 R3 and R4 at TPP100. R3 needs 60000 x 384 x 4096 = 94.4B
@@ -189,12 +241,16 @@ losses are comparable.
 ## Tests
 
 ```bash
-python data_mixing/tests/test_mixlib.py         # stdlib: plans vs a brute-force reading, frozen m1_200b numbers
-python data_mixing/tests/test_polaris_tools.py  # stdlib: verify_files.py, report_tokenized.py
-python data_mixing/tests/test_parquet_e2e.py    # pyarrow + numpy: plan/build/verify/resume on synthetic parquet
-DM_TOKENIZER=/path/to/tokenizer python data_mixing/tests/test_parquet_e2e.py   # + ladder/data tokenize/merge + report
+python data_mixing/tests/test_mixlib.py         # stdlib: plans vs a brute-force reading (mix and pool), frozen numbers
+python data_mixing/tests/test_polaris_tools.py  # stdlib: verify_files, report_tokenized (mix, pool), pool_tokenize
+                                                #   checks, check_download
+python data_mixing/tests/test_parquet_e2e.py    # pyarrow + numpy: plan/build/verify/resume on synthetic parquet,
+                                                #   mix and pool (hard links, same validation sets)
+DM_TOKENIZER=/path/to/tokenizer python data_mixing/tests/test_parquet_e2e.py   # + tokenize/merge/report (mix);
+                                                #   pool_tokenize read back token by token, resume, disk stop (pool)
 ```
 
-On Polaris, `FAMILY=llama3 sbatch data_mixing/test_polaris.sbatch` runs all of them in the Megatron
-environment, including the real tokenize; the log ends with `all data_mixing tests passed`. All of them also
-run under pytest (`-p no:cacheprovider -o addopts=""`).
+On Polaris, `FAMILY=llama3 sbatch data_mixing/test_polaris.sbatch` (or `STEP=test sbatch
+data_mixing/pool_polaris.sbatch`) runs all of them in the Megatron environment, including the real tokenize;
+the log ends with `all data_mixing tests passed`. All of them also run under pytest
+(`-p no:cacheprovider -o addopts=""`).

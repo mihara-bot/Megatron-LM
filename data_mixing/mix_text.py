@@ -1,21 +1,24 @@
 """Build a mixed text dataset (parquet) from per-source document streams: estimate | plan | build | verify.
 
-Runs on the data cluster (orion); the output directory is then copied to the training cluster and
-tokenized there with the unchanged ladder/data scripts (see README.md and tokenize_polaris.sh).
+Two kinds of spec (see mixlib.py):
+  mix   one fixed mixture (weights x train_tokens, repeats as passes e1, e2, ...), e.g. climbmix_m1_200b.json;
+        built on the data cluster (orion), copied to the training cluster, tokenized with tokenize_polaris.sh.
+  pool  every source's whole train region once (climbmix_pool.json); built on Polaris next to the download
+        (build --link: no copies), tokenized per source with pool_tokenize.py (pool_polaris.sh).
 
     python data_mixing/mix_text.py estimate --spec data_mixing/configs/mixes/climbmix_m1_200b.json
     python data_mixing/mix_text.py plan   --spec SPEC --src /mnt/oss-zhuangxinlin/ClimbMix --out OUT \
         [--tokenizer llama3=/path/Llama3.1-8B --tokenizer qwen3=/path/Qwen3-0.6B-Base] [--workers 64]
-    python data_mixing/mix_text.py build  --out OUT [--workers 64]     # resumable: re-run the same command
+    python data_mixing/mix_text.py build  --out OUT [--workers 64] [--link]   # resumable: re-run the same command
     python data_mixing/mix_text.py verify --out OUT [--workers 64]
 
 estimate  quotas and passes from the frozen reference numbers only (no data access).
 plan      reads the source footers, indexes the files it needs (exact text bytes), cuts every stream
           (reference head validation, tail validation, training passes), checks the head validation
           documents and the reconstructed val_all against the reference hashes, and writes OUT/plan.json.
-build     executes plan.json: whole source files are copied, the files at the cuts are sliced, and
-          the validation files are written. Every file is written to a .tmp name and renamed when
-          complete, so an interrupted build is resumed by running it again.
+build     executes plan.json: whole source files are copied (or hard-linked with --link), the files at
+          the cuts are sliced, and the validation files are written. Every file is written to a .tmp
+          name and renamed when complete, so an interrupted build is resumed by running it again.
 verify    checks every output against the plan (sizes, row counts, validation hashes, no stray files),
           then writes files.sha256 (sha256sum format), manifest.json and, last, _DONE.
 
@@ -144,9 +147,8 @@ def cmd_plan(args: argparse.Namespace) -> None:
     col = spec.get("text_column", "text")
     out = Path(args.out)
     cache_dir = out / ".cache"
-    n_tok = float(spec["train_tokens"])
+    pool = mixlib.is_pool(spec)
     tail_tok = float(spec.get("val_tail_tokens_per_cluster", 0))
-    weights = mixlib.weights_from_spec(spec)
     groups_of = mixlib.group_of(spec)
 
     files = load_footers(discover_sources(args.src, spec["source_dir_regex"]), col, args.workers,
@@ -154,7 +156,13 @@ def cmd_plan(args: argparse.Namespace) -> None:
     check_source_against_reference(files, ref, args.allow_source_mismatch)
     rc = ref["clusters"]
     bpt = {sid: float(rc[str(sid)]["bytes_per_token"]) for sid in files}
-    quota = {sid: weights[sid] * n_tok * bpt[sid] for sid in files}
+    if pool:  # every source's whole train region, once
+        weights: Dict[int, Any] = {sid: None for sid in files}
+        quota: Dict[int, Any] = {sid: None for sid in files}
+    else:
+        n_tok = float(spec["train_tokens"])
+        weights = mixlib.weights_from_spec(spec)
+        quota = {sid: weights[sid] * n_tok * bpt[sid] for sid in files}
     tail_bytes = {sid: tail_tok * bpt[sid] for sid in files}
 
     index_path = cache_dir / "index.json"
@@ -201,7 +209,8 @@ def cmd_plan(args: argparse.Namespace) -> None:
         sources[str(sid)] = {
             "dir": mixlib.source_dirname(sid), "name": r.get("name", ""), "group": groups_of[sid],
             "files": len(fl), "rows": sum(f.rows for f in fl), "footer_bytes": footer_total,
-            "weight": weights[sid], "bytes_per_token": bpt[sid], "quota_bytes": quota[sid],
+            "weight": weights[sid], "reference_weight": float(r["weight"]), "bytes_per_token": bpt[sid],
+            "quota_bytes": quota[sid],
             "head_val": {**mixlib.cut_json(fl, res["head"]), "sha256": head_sha},
             "tail_val": {**mixlib.cut_json(fl, res["tail"]), "sha256": mixlib.texts_sha256(tail_texts[sid])},
             "passes": res["passes"], "region_docs": res["region_docs"], "region_bytes": res["region_bytes"],
@@ -289,9 +298,10 @@ def cmd_plan(args: argparse.Namespace) -> None:
     plan = {
         "version": mixlib.PLAN_VERSION, "fingerprint": fp, "created": _now(),
         "spec": {k: v for k, v in spec.items() if not k.startswith("_")},
+        "mode": "pool" if pool else "mix",
         "config_paths": spec["_paths"], "config_hashes": spec["_hashes"],
         "source_root": str(Path(args.src).resolve()), "text_column": col, "rechunk": args.rechunk,
-        "row_group_rows": int(spec.get("row_group_rows", 8192)), "train_tokens": n_tok,
+        "row_group_rows": int(spec.get("row_group_rows", 8192)), "train_tokens": total_tok if pool else n_tok,
         "requirements": spec.get("requirements", {}), "sources": sources, "ops": ops, "val": val,
         "totals": totals, "estimates": estimates,
     }
@@ -306,11 +316,14 @@ def cmd_plan(args: argparse.Namespace) -> None:
 
 
 def print_plan(plan: Dict[str, Any]) -> None:
+    if plan.get("mode") == "pool":
+        print("[plan] pool: every training document once; weight% is the m1 reference weight, for comparison")
     print(f"{'src':>4} {'group':15} {'weight%':>8} {'share%':>8} {'passes':>7} {'tokens':>8} {'files':>6} {'sliced':>6}"
           f" {'v1 docs in e0':>14}")
     for sid, s in plan["sources"].items():
         v1 = s["reference_train_docs_50B"]
-        print(f"{int(sid):4d} {s['group']:15} {100 * s['weight']:8.3f} {100 * s['share_est']:8.3f} "
+        w = s["weight"] if s["weight"] is not None else s.get("reference_weight", 0.0)
+        print(f"{int(sid):4d} {s['group']:15} {100 * w:8.3f} {100 * s['share_est']:8.3f} "
               f"{s['epochs']:6.3f}{'' if s['epochs_exact'] else '~'} {human(s['train_tokens_est']):>8} "
               f"{s['copy_ops'] + s['slice_ops']:6d} {s['slice_ops']:6d} "
               f"{'yes' if v1 is None or s['pass0_docs'] >= v1 else 'NO':>14}")
@@ -424,12 +437,13 @@ def cmd_build(args: argparse.Namespace) -> None:
     t0 = time.monotonic()
     todo = [o for o in plan["ops"] if not pio.output_ok(o, str(out / o["dst"]))]
     print(f"[build] {len(plan['ops'])} training files in the plan, {len(plan['ops']) - len(todo)} already done, "
-          f"{len(todo)} to write ({sum(o['kind'] == 'slice' for o in todo)} slices), {args.workers} workers", flush=True)
+          f"{len(todo)} to write ({sum(o['kind'] == 'slice' for o in todo)} slices, whole files "
+          f"{'hard-linked' if args.link else 'copied'}), {args.workers} workers", flush=True)
     failed = []
     if todo:
         progress = pio.Progress(sum(o["src_size"] for o in todo), "build", unit="B")
         with ProcessPoolExecutor(max_workers=max(1, args.workers)) as ex:
-            futures = {ex.submit(pio.execute_op, o, str(out), plan["row_group_rows"]): o for o in todo}
+            futures = {ex.submit(pio.execute_op, o, str(out), plan["row_group_rows"], args.link): o for o in todo}
             for fut in as_completed(futures):
                 o = futures[fut]
                 try:
@@ -540,6 +554,9 @@ def main(argv: List[str] = None) -> None:
     s.add_argument("--out", required=True)
     s.add_argument("--workers", type=int, default=workers, help="parallel copies/slices (default: min(64, cores))")
     s.add_argument("--clean", action="store_true", help="delete files under train/ and val/ that are not in the plan")
+    s.add_argument("--link", action="store_true",
+                   help="hard-link whole source files instead of copying them (no extra disk; source and output "
+                        "must be on one filesystem, else the build fails rather than copying)")
     s.set_defaults(func=cmd_build)
 
     s = sub.add_parser("verify", help="check the build, write files.sha256, manifest.json, _DONE")

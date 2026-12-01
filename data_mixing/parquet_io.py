@@ -175,6 +175,24 @@ def copy_file(src: str, dst: str) -> int:
     return os.path.getsize(dst)
 
 
+def link_file(src: str, dst: str) -> int:
+    """Hard link dst -> src (no data copied). Fails, instead of silently copying, when the two paths
+    are on different filesystems: a copy of a whole pool would need the disk the link saves."""
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if os.path.exists(dst) and os.path.samefile(src, dst):
+        return os.path.getsize(dst)
+    tmp = _tmp(dst)
+    if os.path.lexists(tmp):
+        os.remove(tmp)
+    try:
+        os.link(src, tmp)
+    except OSError as e:
+        raise RuntimeError(f"hard link {src} -> {dst} failed ({e}); the source and the output must be on one "
+                           "filesystem (or build without --link to copy)") from e
+    os.replace(tmp, dst)
+    return os.path.getsize(dst)
+
+
 def write_slice(src: str, dst: str, lo: int, hi: int, row_group_rows: int) -> int:
     """Rows [lo, hi) of src (all columns, same schema) to dst, one source row group in memory at a time."""
     os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -206,10 +224,10 @@ def output_ok(op: Dict[str, Any], dst: str) -> bool:
         return False
 
 
-def execute_op(op: Dict[str, Any], out_dir: str, row_group_rows: int) -> Tuple[str, int]:
+def execute_op(op: Dict[str, Any], out_dir: str, row_group_rows: int, link: bool = False) -> Tuple[str, int]:
     dst = os.path.join(out_dir, op["dst"])
     if op["kind"] == "copy":
-        copy_file(op["src"], dst)
+        (link_file if link else copy_file)(op["src"], dst)
     else:
         write_slice(op["src"], dst, op["lo"], op["hi"], row_group_rows)
     return op["dst"], op["src_size"]

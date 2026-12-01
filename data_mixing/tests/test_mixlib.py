@@ -21,6 +21,7 @@ sys.path.insert(0, str(HERE.parent))
 import mixlib  # noqa: E402
 
 SPEC = HERE.parent / "configs" / "mixes" / "climbmix_m1_200b.json"
+POOL_SPEC = HERE.parent / "configs" / "mixes" / "climbmix_pool.json"
 
 
 class FakeReader:
@@ -136,6 +137,74 @@ def test_plan_matches_brute_force_randomized():
         assert len(dsts) == len(set(dsts)), f"case {case}: duplicate output names"
         checked += 1
     assert checked > 300
+
+
+def test_pool_takes_the_whole_region_once_randomized():
+    rng = random.Random(4321)
+    checked = 0
+    for case in range(400):
+        files, reader = make_source(rng, rng.randint(1, 6))
+        stream = [t for f in files for t in reader.data[f.path] if t]
+        if not stream:
+            continue
+        total = sum(len(t.encode()) for t in stream)
+        k = rng.randint(0, max(0, len(stream) // 3))
+        tail_bytes = rng.choice([0, rng.randint(1, max(1, total // 4))])
+        try:
+            head, tail, _ = brute_force(files, reader, k, tail_bytes, 0)
+            region = stream[len(head): len(stream) - len(tail)]
+        except ValueError:
+            region = None
+        try:
+            plan = mixlib.plan_source(7, files, reader, head_docs=k, tail_bytes=tail_bytes, quota_bytes=None,
+                                      max_epochs=1, must_contain_docs=0)
+        except ValueError:
+            assert region is None or not region, f"case {case}: plan failed, brute force did not"
+            continue
+        assert region, f"case {case}: brute force failed or found no region, plan did not"
+        assert mixlib.cut_texts(files, reader, plan["head"]) == head, f"case {case}: head"
+        assert mixlib.cut_texts(files, reader, plan["tail"]) == tail, f"case {case}: tail"
+        assert materialize(files, reader, plan["ops"]) == region, f"case {case}: train documents"
+        assert plan["passes"] == 1 and {o["pass"] for o in plan["ops"]} == {0}
+        assert plan["region_docs"] == plan["train_docs"] == plan["pass0_docs"] == len(region)
+        assert plan["region_bytes"] == plan["train_bytes"] == sum(len(t.encode()) for t in region)
+        checked += 1
+    assert checked > 200
+    files, _ = make_source(random.Random(2), 10)
+    assert mixlib.likely_files(files, None, 5) == list(range(10))
+
+
+def test_pool_estimate_frozen():
+    spec = mixlib.load_spec(str(POOL_SPEC))
+    assert mixlib.is_pool(spec)
+    est = mixlib.estimate(spec)
+    src = est["sources"]
+    # the whole ClimbMix (347.5B reference tokens) minus v1 val_all (10.0M) and the 20 x 5M tail sets
+    assert abs(est["train_tokens"] / 1e9 - 347.39) < 0.05
+    assert all(abs(r["epochs"] - 1) < 1e-12 and r["repeated_tokens"] == 0 for r in src.values())
+    assert abs(sum(r["weight"] for r in src.values()) - 1) < 1e-12
+    assert abs(src[12]["weight"] - 0.2194) < 1e-3 and abs(src[15]["available_tokens"] / 1e9 - 0.785) < 0.01
+    assert all(r["contains_v1_50B"] for r in src.values())
+    assert abs(src[12]["reference_weight"] - 0.12883374) < 1e-8
+    # the same validation cuts as climbmix_m1_200b
+    m1 = mixlib.load_spec(str(SPEC))
+    for key in ("val_tail_tokens_per_cluster", "group_val_seed", "reference", "groups", "source_dir_regex"):
+        assert spec[key] == m1[key], key
+
+
+def test_pool_config_checks():
+    spec = mixlib.load_spec(str(POOL_SPEC))
+    for key, value in (("weights", "reference"), ("train_tokens", 1e9), ("max_epochs", 2)):
+        try:
+            mixlib.check_config(dict(spec, **{key: value}))
+            raise AssertionError(f"pool spec with {key} not rejected")
+        except ValueError as e:
+            assert key in str(e)
+    try:
+        mixlib.check_config(dict(spec, mode="pools"))
+        raise AssertionError("unknown mode not rejected")
+    except ValueError:
+        pass
 
 
 def test_exact_quota_and_repeats():
