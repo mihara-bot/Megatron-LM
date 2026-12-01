@@ -15,7 +15,8 @@ fit      L(N, D) = E + A / N^alpha + B / D^beta on the best LR per (config, tag)
          (non-embedding params + lm_head), D = training tokens. Huber loss on log L, L-BFGS from a grid
          of starts (Hoffmann et al. 2022), bootstrap intervals, and a hold-out check: refit without the
          largest N and predict its points. Compute-optimal allocation uses the real training FLOPs per
-         token (Megatron's formula: causal attention, lm_head), not 6 N_eff.
+         token (Megatron's formula: causal attention, lm_head), not 6 N_eff. Rungs only
+         (<family>_r<k>): variants of a rung such as llama3_r1_tied are left out.
 
 Needs numpy and scipy; collect also needs tensorboard, --plot needs matplotlib.
 """
@@ -34,10 +35,15 @@ FIELDS = ["run", "tag", "config", "opt", "lr", "layers", "hidden", "ffn", "heads
 # ---- model arithmetic ---------------------------------------------------------------------------
 # Padded vocab (Megatron pads len(tokenizer) to a multiple of 128 at TP=1) per config family.
 FAMILY_VOCAB = {"llama3": 128256, "qwen3": 151680}   # Llama-3.1: 128256; Qwen3: 151669 -> 151680
+# A rung of the ladder. A longer config name (llama3_r1_tied) is an ablation of a rung: same N_eff,
+# a different model, so the scaling-law fit leaves it out.
+RUNG = re.compile(r"[a-z0-9]+_r\d+")
 
 
 def model_numbers(a, vocab):
-    """N_eff and training FLOPs per token of a dense Llama/Qwen3-style GPT (SwiGLU, GQA, untied, no bias)."""
+    """N_eff and training FLOPs per token of a dense Llama/Qwen3-style GPT (SwiGLU, GQA, no bias).
+    The lm_head counts whether or not it is tied to the input embedding: tying drops a lookup's
+    parameters, not compute."""
     L, d, f, H, g, c, s = (a[k] for k in ("layers", "hidden", "ffn", "heads", "groups", "kv_channels", "seq"))
     p = c * H                                               # attention projection width
     layer = d * p + 2 * d * c * g + p * d + 3 * d * f + 2 * d
@@ -242,6 +248,10 @@ def law(p, N, D):
 def cmd_fit(args):
     import numpy as np
     rows = read_rows(args)
+    variants = sorted({r["config"] for r in rows if not RUNG.fullmatch(r["config"])})
+    if variants:
+        print(f"left out (not a rung): {', '.join(variants)}")
+        rows = [r for r in rows if RUNG.fullmatch(r["config"])]
     best = {}
     for key, rs in group_by(rows, ("config", "opt", "tag")).items():
         r = min(rs, key=lambda r: r["loss"])

@@ -137,6 +137,25 @@ def test_train_rejects_unknown_branch(tmp_path):
     assert res.returncode != 0 and "not in BRANCH_TPPS" in res.stderr
 
 
+def test_tied_config_differs_from_r1_only_in_tying(tmp_path):
+    """llama3_r1_tied is llama3_r1 without --untie-embeddings-and-output-weights and nothing else, so both
+    read the same batches (same --train-iters, seed, data) and their validation losses pair."""
+    untie = "--untie-embeddings-and-output-weights"
+    assert config_vars("llama3_r1_tied")["N_EFF"] == config_vars("llama3_r1")["N_EFF"]
+    for env in ({}, {"MODE": "branch", "TPP": 20}, {"MODE": "branch", "TPP": 50}):
+        r1 = train_cmd("llama3_r1", tmp_path, OPT="muon", LR="2.8e-3", **env)
+        tied = train_cmd("llama3_r1_tied", tmp_path, OPT="muon", LR="2.8e-3", **env)
+        assert untie in r1 and untie not in tied
+        assert any("/runs/llama3_r1_tied_muon_lr2.8e-3/" in x for x in tied)
+        rest = [x.replace("/runs/llama3_r1_tied_", "/runs/llama3_r1_") for x in tied]
+        assert rest == [x for x in r1 if x != untie]
+
+
+def test_tied_config_rejects_margin_head(tmp_path):
+    res = train_run("llama3_r1_tied", tmp_path, HEAD="hfn")
+    assert res.returncode != 0 and "untied" in res.stderr and "pretrain_gpt.py" not in res.stdout
+
+
 # ---- LM head + token margin (ladder/configs/head.sh) ----------------------------------------------
 HEAD_CASES = [
     ({}, [], ""),
@@ -520,12 +539,36 @@ def test_fit_refuses_too_few_sizes(tmp_path):
     sc = load_scaling()
     with open(csv_path, "w") as fh:
         fh.write(",".join(sc.FIELDS) + "\n")
-        for n in (3.8e8, 5.9e8):
+        for k, n in enumerate((3.8e8, 5.9e8), 1):
             for tpp in (20, 50, 100):
                 row = dict.fromkeys(sc.FIELDS, 0)
-                row.update(run="r", tag=f"tpp{tpp}", config=f"llama3_{n}", opt="adam", lr=1e-3, n_eff=n,
+                row.update(run="r", tag=f"tpp{tpp}", config=f"llama3_r{k}", opt="adam", lr=1e-3, n_eff=n,
                            tokens=n * tpp, tpp=tpp, flops_per_token=6 * n, loss=true_loss(n, n * tpp))
                 fh.write(",".join(str(row[k]) for k in sc.FIELDS) + "\n")
     res = subprocess.run([sys.executable, str(REPO / "ladder/analysis/scaling.py"), "fit", "--csv", str(csv_path)],
                          capture_output=True, text=True)
     assert res.returncode != 0 and "at least 3 model sizes" in res.stderr
+
+
+def test_fit_leaves_out_rung_variants(tmp_path):
+    """A variant of a rung (llama3_r1_tied: same N_eff, another model) must not enter the scaling-law fit."""
+    pytest.importorskip("scipy")
+    csv_path = tmp_path / "r.csv"
+    sc = load_scaling()
+    with open(csv_path, "w") as fh:
+        fh.write(",".join(sc.FIELDS) + "\n")
+        sizes = [(f"llama3_r{k}", n) for k, n in enumerate((3.8e8, 5.9e8, 9.3e8, 1.8e9), 1)]
+        for config, n in sizes + [("llama3_r1_tied", 3.8e8)]:
+            for tpp in (20, 50, 100):
+                loss = true_loss(n, n * tpp) + (1.0 if config.endswith("_tied") else 0.0)
+                row = dict.fromkeys(sc.FIELDS, 0)
+                row.update(run="r", tag=f"tpp{tpp}", config=config, opt="adam", lr=1e-3, n_eff=n,
+                           tokens=n * tpp, tpp=tpp, flops_per_token=6 * n, loss=loss)
+                fh.write(",".join(str(row[k]) for k in sc.FIELDS) + "\n")
+    res = subprocess.run([sys.executable, str(REPO / "ladder/analysis/scaling.py"), "fit", "--csv", str(csv_path),
+                          "--family", "llama3", "--bootstrap", "0"], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    assert "left out (not a rung): llama3_r1_tied" in res.stdout and "12 points, 4 model sizes" in res.stdout
+    m = re.search(r"L\(N,D\) = ([\d.]+) \+ \S+ / N\^([\d.]+) \+ \S+ / D\^([\d.]+)", res.stdout)
+    E, al, be = map(float, m.groups())
+    assert E == pytest.approx(TRUE["E"], abs=0.02) and al == pytest.approx(TRUE["alpha"], abs=0.02)
