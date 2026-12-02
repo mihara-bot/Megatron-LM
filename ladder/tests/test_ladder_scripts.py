@@ -374,6 +374,57 @@ def test_chain_r3_followup_dry_run(tmp_path):
     assert not (tmp_path / "logs").exists()                              # a dry run writes no logs
 
 
+def write_qwen3_r3_endpoints(logs, lr_star, k=0.01):
+    """Fake final validation losses for qwen3_r3 runs: L_T + k ln(lr / lr*_T)^2, for every grid LR."""
+    logs.mkdir(exist_ok=True)
+    plan = ["   TPP20         11200      14000       22.02B     20.2",
+            "   TPP50         28000      35000       55.05B     50.4",
+            "   TPP100        56000      70000      110.10B    100.8"]
+    runs = {"tpp20": ("branch", 14000, 2.70), "tpp50": ("branch", 35000, 2.60), "main": ("stable", 70000, 2.55)}
+    for lr in ("7e-4", "1e-3", "1.4e-3", "2e-3", "2.8e-3", "4e-3", "5.6e-3"):
+        for tag, (mode, end, base) in runs.items():
+            loss = base + k * math.log(float(lr) / lr_star[tag]) ** 2
+            (logs / f"qwen3_r3-muon-lr{lr}-{tag}-9.0.out").write_text("\n".join(
+                [f"== qwen3_r3 + muon: N_eff 1091858944, 1572864 tokens/iter, warmup 500, LR {lr}", *plan,
+                 f"== run /o/runs/qwen3_r3_muon_lr{lr}, mode {mode} ({tag}), target iteration {end}, 4 x 8 GPUs",
+                 f" validation loss at iteration {end} | lm loss value: {loss:.6E} | lm loss PPL: 1.3E+01 | "])
+                + "\n")
+
+
+def test_chain_qwen3_r3_sweep_dry_run(tmp_path):
+    """Without results the sweep stops after the TPP20 stage; each step has the right schedule."""
+    res = run_chain(tmp_path, (REPO / "ladder/chains/qwen3_r3_lr_sweep.sh").read_text())
+    assert res.returncode == 0, res.stdout + res.stderr
+    steps = chain_steps(res.stdout)
+    assert [s["id"] for s in steps] == [f"{p}20-{lr}" for lr in ("2e-3", "2.8e-3", "1.4e-3", "4e-3")
+                                        for p in ("s", "b")]
+    assert "no TPP20 result: stop" in res.stdout
+    for s in steps:
+        assert arg(s["cmd"], "--train-iters") == 70000
+        assert arg(s["cmd"], "--exit-interval") == (11200 if s["id"].startswith("s") else 14000)
+    assert not (tmp_path / "logs").exists()
+
+
+def test_chain_qwen3_r3_sweep_adaptive(tmp_path):
+    """lr* 3.6e-3 / 2.6e-3 / 1.9e-3: 4e-3 wins TPP20 at the end of the first points, so 5.6e-3 is added;
+    TPP50 runs 2.8e-3 / 4e-3 / 2e-3; TPP100 runs 2e-3 / 2.8e-3, and 1.4e-3 below the better one."""
+    pytest.importorskip("numpy")                 # endpoint reads the logs with lr_fit.py
+    write_qwen3_r3_endpoints(tmp_path / "logs", {"tpp20": 3.6e-3, "tpp50": 2.6e-3, "main": 1.9e-3})
+    res = run_chain(tmp_path, (REPO / "ladder/chains/qwen3_r3_lr_sweep.sh").read_text())
+    assert res.returncode == 0, res.stdout + res.stderr
+    steps = chain_steps(res.stdout)
+    a = [f"{p}20-{lr}" for lr in ("2e-3", "2.8e-3", "1.4e-3", "4e-3", "5.6e-3") for p in ("s", "b")]
+    b = [f"{p}-{lr}" for lr in ("2.8e-3", "4e-3", "2e-3") for p in ("s50", "b20", "b50")]
+    c = ["s100-2e-3", "s100-2.8e-3", "s100-1.4e-3"]
+    assert [s["id"] for s in steps] == a + b + c
+    exits = {"s20": 11200, "b20": 14000, "s50": 28000, "b50": 35000, "s100": None}
+    for s in steps:
+        assert arg(s["cmd"], "--exit-interval") == exits[s["id"].split("-")[0]], s["id"]
+        assert arg(s["cmd"], "--lr", float) == float(s["id"].split("-", 1)[1])
+    assert "best at TPP20: 4e-3" in res.stdout and "best at TPP50: 2.8e-3" in res.stdout
+    assert "best at TPP100: 2e-3" in res.stdout
+
+
 def test_chain_names_match_sweep_job_names(tmp_path):
     res = run_chain(tmp_path, "export CONFIG=llama3_r1 OPT=muon HEAD=hfn MARGIN_D=0.02\n"
                               "step a - LR=2e-3 MODE=stable STOP_TPP=20\n"
@@ -460,7 +511,8 @@ def test_job_env_defaults():
 
 
 @pytest.mark.parametrize("script", ["ladder/launch/slurm.sbatch", "ladder/launch/chain.sbatch",
-                                    "ladder/launch/job_env.sh", "ladder/chains/llama3_r3_lr_followup.sh"])
+                                    "ladder/launch/job_env.sh", "ladder/chains/llama3_r3_lr_followup.sh",
+                                    "ladder/chains/qwen3_r3_lr_sweep.sh"])
 def test_launch_scripts_parse(script):
     assert subprocess.run(["bash", "-n", script], cwd=REPO).returncode == 0
 
