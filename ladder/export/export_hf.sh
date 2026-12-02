@@ -17,7 +17,9 @@
 #   ITER       iteration to export (default: the latest in CKPT)
 #   OUT        output directory (default: <run dir>/hf/<ckpt tag>_iter<ITER or latest>)
 #   VALIDATE_SEQS / VALIDATE_LEN   Megatron vs HF logits check (default 4 x 512; VALIDATE_SEQS=0 skips)
-#   VENV, MASTER_PORT, DRY_RUN=1 (print the command only)
+#   MASTER_PORT  torchrun rendezvous port (default 20000 + SLURM_JOB_ID % 20000 as in ladder/launch/job_env.sh,
+#              or derived from the shell PID outside Slurm: a fixed port made two export jobs on one node collide)
+#   VENV, DRY_RUN=1 (print the command only)
 set -euo pipefail
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -64,6 +66,7 @@ if [ "${DRY_RUN:-0}" = 1 ]; then
     printf '%q ' ladder/export/export_hf.py "${ARGS[@]}"; echo
     exit 0
 fi
+MASTER_PORT=${MASTER_PORT:-$((20000 + ${SLURM_JOB_ID:-$$} % 20000))}
 exec python -m torch.distributed.run --nnodes 1 --nproc-per-node 1 \
-    --master-addr localhost --master-port "${MASTER_PORT:-29511}" \
+    --master-addr localhost --master-port "$MASTER_PORT" \
     ladder/export/export_hf.py "${ARGS[@]}"
