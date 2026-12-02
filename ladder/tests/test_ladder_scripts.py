@@ -1,9 +1,10 @@
-"""CPU-only tests for the ladder scripts: train.sh schedule, sweep.sh job graph, analysis/scaling.py.
+"""CPU-only tests for the ladder scripts: train.sh schedule, sweep.sh job graph, launch/chain.sbatch,
+analysis/scaling.py.
 
     python -m pytest ladder/tests -p no:cacheprovider -o addopts=""
 
-No GPU, SLURM or Megatron import needed: train.sh and sweep.sh run with DRY_RUN=1 (they only print the
-commands), and scaling.py is exercised on fake runs whose TensorBoard files follow a known scaling law.
+No GPU, SLURM or Megatron import needed: train.sh, sweep.sh and chain.sbatch run with DRY_RUN=1 (they
+only print the commands), and scaling.py is exercised on fake runs whose TensorBoard files follow a known scaling law.
 The scaling.py tests need numpy and scipy (collect also tensorboard) and are skipped without them.
 """
 import importlib.util
@@ -309,6 +310,159 @@ def test_sweep_dry_run_has_no_side_effects():
     before = (REPO / "logs").exists()
     run_sweep(CONFIG="llama3_r1")
     assert (REPO / "logs").exists() == before
+
+
+# ---- launch/chain.sbatch, launch/job_env.sh -----------------------------------------------------
+SLURM_VARS = ("SLURM_JOB_ID", "SLURM_JOB_NAME", "SLURM_SUBMIT_DIR", "SLURM_JOB_NODELIST", "SLURM_NNODES",
+              "SLURM_RESTART_COUNT")
+
+
+def run_chain(tmp_path, chain_text, **env):
+    """chain.sbatch outside SLURM with DRY_RUN=1: every step runs its ENTRY in dry-run mode, in order."""
+    chain = tmp_path / "chain.sh"
+    chain.write_text(chain_text)
+    full = {**os.environ, **FAKE_ENV, "OUT_ROOT": str(tmp_path / "out"), "DRY_RUN": "1", "NNODES": "4",
+            "CHAIN": str(chain), "CHAIN_LOGS": str(tmp_path / "logs"), "CHAIN_RETRY_WAIT": "0",
+            "PYTHON": sys.executable, **{k: str(v) for k, v in env.items()}}
+    for k in ("MODE", "TPP", "STOP_TPP", "LR", "OPT", "CONFIG", "RUN", "NAME", "ENTRY", "MASTER_PORT",
+              *HEAD_VARS, *SLURM_VARS):
+        if k not in env:
+            full.pop(k, None)
+    return subprocess.run(["bash", "ladder/launch/chain.sbatch"], cwd=REPO, env=full, capture_output=True,
+                          text=True)
+
+
+def chain_steps(stdout):
+    """[{id, name, attempt, rc, cmd}] from a dry-run chain; cmd = the step's last output line, split."""
+    steps, cur = [], None
+    for line in stdout.splitlines():
+        m = re.match(r"== \S+ \S+ step (\S+) (\S+) \(attempt (\d+)\)", line)
+        if m:
+            cur = {"id": m.group(1), "name": m.group(2), "attempt": int(m.group(3)), "out": []}
+            continue
+        m = re.match(r"== \S+ \S+ step (\S+) exit (\d+)", line)
+        if m and cur is not None:
+            out = [o for o in cur.pop("out") if o.strip()]
+            cur.update(rc=int(m.group(2)), cmd=shlex.split(out[-1]) if out else [])
+            steps.append(cur)
+            cur = None
+        elif cur is not None:
+            cur["out"].append(line)
+    return steps
+
+
+def test_chain_r3_followup_dry_run(tmp_path):
+    """The R3 follow-up chain: step order, run names as sweep.sh names the jobs, and STOP_TPP of one step
+    not leaking into the next (2.8e-3 must continue to TPP_MAX)."""
+    res = run_chain(tmp_path, (REPO / "ladder/chains/llama3_r3_lr_followup.sh").read_text())
+    assert res.returncode == 0, res.stdout + res.stderr
+    steps = chain_steps(res.stdout)
+    assert [s["id"] for s in steps] == ["1", "2", "3", "4", "5"]   # no endpoints yet: no conditional steps
+    assert [s["name"] for s in steps] == [
+        "llama3_r3-muon-lr4e-3-main", "llama3_r3-muon-lr4e-3-tpp20", "llama3_r3-muon-lr2.8e-3-main",
+        "llama3_r3-muon-lr4e-3-main", "llama3_r3-muon-lr4e-3-tpp50"]
+    assert all(s["rc"] == 0 and s["cmd"] for s in steps)
+    lrs = [arg(s["cmd"], "--lr", float) for s in steps]
+    assert lrs == [4e-3, 4e-3, 2.8e-3, 4e-3, 4e-3]
+    v = config_vars("llama3_r3")
+    e_max = arg(steps[2]["cmd"], "--train-iters")
+    assert arg(steps[2]["cmd"], "--exit-interval") is None             # no STOP_TPP left over from step 1
+    assert arg(steps[0]["cmd"], "--exit-interval") == 9600              # decay start of TPP20
+    assert arg(steps[3]["cmd"], "--exit-interval") == 24000             # decay start of TPP50
+    assert all(arg(s["cmd"], "--train-iters") == e_max for s in steps)  # same dataset index everywhere
+    assert e_max == 60000 and v["TPP_MAX"] == 100
+    assert not (tmp_path / "logs").exists()                              # a dry run writes no logs
+
+
+def test_chain_names_match_sweep_job_names(tmp_path):
+    res = run_chain(tmp_path, "export CONFIG=llama3_r1 OPT=muon HEAD=hfn MARGIN_D=0.02\n"
+                              "step a - LR=2e-3 MODE=stable STOP_TPP=20\n"
+                              "step b a LR=2e-3 MODE=branch TPP=20\n")
+    assert res.returncode == 0, res.stdout + res.stderr
+    names = [s["name"] for s in chain_steps(res.stdout)]
+    sweep = run_sweep(CONFIG="llama3_r1", LRS="2e-3", UPTO=20, OPT="muon", HEAD="hfn", MARGIN_D="0.02")
+    assert names == [j["name"] for j in sbatch_jobs(sweep.stderr)]
+
+
+def test_chain_needs_retry_skip_and_stop(tmp_path):
+    calls = tmp_path / "calls"
+    stub = tmp_path / "entry.sh"
+    stub.write_text(f'echo "$NAME ${{FAIL:-0}}" >> {calls}\nexit ${{FAIL:-0}}\n')
+    chain = (f"export ENTRY={stub}\n"
+             "step a - NAME=a FAIL=1\n"          # fails twice (1 retry)
+             "step b a NAME=b\n"                 # needs a: skipped
+             "step c - NAME=c\n"                 # runs; FAIL of step a did not leak
+             "step d - NAME=d\n"                 # skip file
+             "step e c,a NAME=e\n"               # needs a too: skipped
+             "step f c NAME=f\n")
+    ctrl = tmp_path / "ctrl"
+    (tmp_path / "ctrl.skip-d").touch()
+    res = run_chain(tmp_path, chain, CHAIN_CTRL=ctrl)
+    assert res.returncode == 1, res.stdout + res.stderr      # step a failed
+    assert calls.read_text().split("\n")[:-1] == ["a 1", "a 1", "c 0", "f 0"]
+    assert "step b: skipped, step a did not succeed" in res.stdout
+    assert "step e: skipped, step a did not succeed" in res.stdout
+    assert "step d: skipped" in res.stdout
+    assert "succeeded: c f failed: a" in res.stdout
+    # stop file: no step starts, clean exit
+    calls.unlink()
+    (tmp_path / "ctrl.stop").touch()
+    res = run_chain(tmp_path, chain, CHAIN_CTRL=ctrl)
+    assert res.returncode == 0 and not calls.exists()
+    # malformed step arguments fail that step only
+    (tmp_path / "ctrl.stop").unlink()
+    res = run_chain(tmp_path, f"export ENTRY={stub}\nstep a - NAME=a oops\nstep b - NAME=b\n", CHAIN_CTRL=ctrl)
+    assert res.returncode == 1 and "'oops' is not VAR=value" in res.stderr
+
+
+def test_chain_endpoint_and_below(tmp_path):
+    pytest.importorskip("numpy")                 # lr_fit.py imports it
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    header = ["== llama3_r3 + muon: N_eff 933176832, 1572864 tokens/iter, warmup 500, LR 4e-3",
+              "   TPP20          9600      12000       18.87B     20.2",
+              "   TPP50         24000      30000       47.19B     50.6",
+              "   TPP100        48000      60000       94.37B    101.1"]
+    val = " validation loss at iteration {} | lm loss value: {} | lm loss PPL: 1.3E+01 | "
+    (logs / "llama3_r3-muon-lr4e-3-tpp20-7.0.out").write_text("\n".join(header + [
+        "== run /o/runs/llama3_r3_muon_lr4e-3, mode branch (tpp20), target iteration 12000, 4 x 8 GPUs",
+        val.format(11000, "2.600000E+00"), val.format(12000, "2.579000E+00")]) + "\n")
+    (logs / "llama3_r3-muon-lr4e-3-main-7.1.out").write_text("\n".join(header + [   # not finished yet
+        "== run /o/runs/llama3_r3_muon_lr4e-3, mode stable (main), target iteration 60000, 4 x 8 GPUs",
+        val.format(24000, "2.700000E+00")]) + "\n")
+    res = run_chain(tmp_path, 'L=$(endpoint llama3_r3-muon-lr4e-3-tpp20); echo "L=[$L]"\n'
+                              'M=$(endpoint llama3_r3-muon-lr4e-3-main); echo "M=[$M]"\n'
+                              'below "$L" 2.5783 1.5e-3 && echo below-with-margin\n'
+                              'below "$L" 2.5783 || echo not-below\n'
+                              'below "$M" 9 || echo empty-is-not-below\n')
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "L=[2.579]" in res.stdout and "M=[]" in res.stdout
+    for word in ("below-with-margin", "not-below", "empty-is-not-below"):
+        assert word in res.stdout
+
+
+def test_job_env_defaults():
+    def env_of(**env):
+        full = {k: v for k, v in os.environ.items()
+                if k not in ("TOKENIZER", "DATA_ROOT", "TRAIN_DATA", "VALID_DATA", "VALID_SETS", "OUT_ROOT",
+                             "MASTER_ADDR", "MASTER_PORT", "NNODES", "ENTRY", "CONFIG", "VAL_GROUPS", *SLURM_VARS)}
+        full.update(env)
+        out = subprocess.run(["bash", "-uc", "source ladder/launch/job_env.sh; env"], cwd=REPO, env=full,
+                             capture_output=True, text=True, check=True).stdout
+        return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    q = env_of(CONFIG="qwen3_r1")
+    assert q["TOKENIZER"].endswith("/tokenizers/qwen3") and "/megatron_data/qwen3/" in q["TRAIN_DATA"]
+    assert q["VALID_DATA"].endswith("/val_all/val") and "VALID_SETS" not in q
+    assert (q["MASTER_ADDR"], q["NNODES"], q["ENTRY"]) == ("localhost", "1", "ladder/train.sh")
+    l = env_of(CONFIG="llama3_r3", VAL_GROUPS="1", TOKENIZER="/tok", NNODES="4", SLURM_JOB_ID="20005")
+    assert l["TOKENIZER"] == "/tok" and "/megatron_data/llama3/" in l["VALID_SETS"]
+    assert (l["NNODES"], l["MASTER_PORT"]) == ("4", "20005")
+
+
+@pytest.mark.parametrize("script", ["ladder/launch/slurm.sbatch", "ladder/launch/chain.sbatch",
+                                    "ladder/launch/job_env.sh", "ladder/chains/llama3_r3_lr_followup.sh"])
+def test_launch_scripts_parse(script):
+    assert subprocess.run(["bash", "-n", script], cwd=REPO).returncode == 0
 
 
 # ---- analysis/scaling.py ------------------------------------------------------------------------
