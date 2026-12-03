@@ -127,6 +127,18 @@ Results: `logs/sft_evals/<run>/<name>/{summary.json,<task>.jsonl}` in the Megatr
 the root, `EVAL_DIR` sets the directory of a single model), plus one line per model in
 `logs/sft_evals/<run>/summary.jsonl` and in `logs/sft_evals/summary.jsonl` (all runs, with `run`; keys as the pipeline's: `gsm8k/pass@1`,
 `math500/greedy_acc`, ...). `TASKS` / `NUM_SAMPLES` / `MAX_PROBLEMS` give quick subsets in their own directories.
+
+Plots (Megatron env: numpy + matplotlib; the vLLM env has no matplotlib): `ladder/sft/eval/plot_passk.py` draws
+pass@k curves of the SFT runs, one panel per task plus the macro average (the pipeline's plot_passk.py design and
+style), from `logs/sft_evals` (`--eval-root`). `--runs` takes names or patterns (default every SFT run; add a
+pretraining run for its pre-SFT reference), `--iter` a checkpoint (default the latest per run), `--delta` adds the
+difference to the plain-head run (`--ref`), `--ci` paired bootstrap bands over problems, `--maj` maj@k rows; colors
+are fixed per pretraining head and line style / marker encode d. Output `<out>.{pdf,png,csv}`, default
+`logs/sft_evals/plots/passk_<latest|iter<N>>[_maj][_delta][_ci]`:
+
+```bash
+python ladder/sft/eval/plot_passk.py --runs 'llama3_r1_*_sft_*' --tasks gsm8k math500 amc23 countdown --delta --ci
+```
 vLLM samples differently from HF generate, so per-sample outputs differ from the pipeline's, but the metric
 distributions are the same.
 
@@ -157,6 +169,10 @@ UV_DEFAULT_INDEX=https://mirrors.aliyun.com/pypi/simple \
 - `python -m pytest ladder/tests/test_sft_scripts.py -p no:cacheprovider -o addopts=""` (CPU, no dependencies):
   subset draw, template / epoch order / packing against values frozen from the pipeline, boundary / overlong
   drops, schedule, eval problems / grading / summary, the train / export / eval launchers' plans.
+- `python -m pytest ladder/tests/test_sft_plot.py -p no:cacheprovider -o addopts=""` (CPU, numpy + matplotlib, e.g.
+  the Megatron env): plot_passk.py on synthetic eval results in eval.sh's layout: run-name parsing and labels,
+  checkpoint choice (subset evals ignored, task-only re-evals replace their tasks), per-problem pass@k against the
+  summary, maj@k votes, paired bootstrap, the figure + CSV end to end.
 - `python -m pytest ladder/tests/test_sft_megatron_data.py -p no:cacheprovider -o addopts=""` (CPU, Megatron env with
   the ladder tokenizers): prepare_sft_data.py end to end on synthetic rows, then Megatron's VarlenDataset + identity
   SFTTokenizer on its output, item by item against the pipeline's example (tokens, targets, loss mask), Llama3 and

@@ -129,3 +129,5 @@ sft_chain r1-sfn-d0.02 CONFIG=llama3_r1 LR=2.8e-3 HEAD=sfn MARGIN_D=0.02  # ..._
 fi
 
 # ---- plot ------------------------------------------------------------------------------------------------
+# Megatron env, once the evals are in logs/sft_evals (ladder/sft/eval/plot_passk.py --help):
+#   python ladder/sft/eval/plot_passk.py --runs 'llama3_r1_*_sft_*' --tasks gsm8k math500 amc23 countdown --delta --ci
