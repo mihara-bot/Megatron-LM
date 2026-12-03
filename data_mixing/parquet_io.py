@@ -12,7 +12,7 @@ import shutil
 import sys
 import time
 from collections import OrderedDict
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from itertools import repeat
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -20,17 +20,32 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import storage  # noqa: E402
+
 BATCH_ROWS = 65536
 
 
+def open_parquet(path: str) -> pq.ParquetFile:
+    return pq.ParquetFile(storage.open_in(path) if storage.is_s3(path) else path)
+
+
 # ----------------------------------------------------------------------------- reading
+
+
+def stamp(path: str) -> Tuple[int, int]:
+    """(size, mtime) that tell whether a cached footer is still valid; s3:// objects have no mtime here."""
+    if storage.is_s3(path):
+        return storage.size(path), 0
+    st = os.stat(path)
+    return st.st_size, st.st_mtime_ns
 
 
 def footer(path: str, text_column: str) -> Dict[str, Any]:
     """Rows, row-group sizes and the text-byte estimate of one file, from its footer only. The
     estimate is the v1 builder's: uncompressed size of the text column minus a 4-byte length prefix
     per row, per row group."""
-    meta = pq.ParquetFile(path).metadata
+    meta = open_parquet(path).metadata
     rg_rows, text_bytes = [], 0
     for rg in range(meta.num_row_groups):
         group = meta.row_group(rg)
@@ -39,8 +54,8 @@ def footer(path: str, text_column: str) -> Dict[str, Any]:
             col = group.column(c)
             if col.path_in_schema == text_column:
                 text_bytes += max(0, col.total_uncompressed_size - 4 * group.num_rows)
-    st = os.stat(path)
-    return {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "rows": int(meta.num_rows), "rg_rows": rg_rows,
+    nbytes, mtime_ns = stamp(path)
+    return {"size": nbytes, "mtime_ns": mtime_ns, "rows": int(meta.num_rows), "rg_rows": rg_rows,
             "footer_bytes": text_bytes}
 
 
@@ -51,7 +66,7 @@ def _as_string(arr):
 
 
 def _length_batches(path: str, text_column: str):
-    pf = pq.ParquetFile(path)
+    pf = open_parquet(path)
     for batch in pf.iter_batches(batch_size=BATCH_ROWS, columns=[text_column]):
         yield pc.binary_length(_as_string(batch.column(0))).fill_null(0)
 
@@ -85,7 +100,7 @@ def _row_groups(rg_rows: Sequence[int], lo: int, hi: int) -> List[Tuple[int, int
 
 def iter_row_slices(path: str, lo: int, hi: int, columns: Optional[List[str]] = None):
     """Tables holding rows [lo, hi) of a file, one per intersecting row group, in order."""
-    pf = pq.ParquetFile(path)
+    pf = open_parquet(path)
     rg_rows = [pf.metadata.row_group(g).num_rows for g in range(pf.metadata.num_row_groups)]
     for g, start in _row_groups(rg_rows, lo, hi):
         t = pf.read_row_group(g, columns=columns)
@@ -151,7 +166,9 @@ class ParquetReader:
         if not todo:
             return 0
         progress = Progress(sum(f.size for f in todo), "index", unit="B")
-        with ProcessPoolExecutor(max_workers=max(1, workers)) as ex:
+        # Arrow's S3 client does not survive a fork; its decoding releases the GIL, so threads do as well there
+        pool = ThreadPoolExecutor if storage.is_s3(todo[0].path) else ProcessPoolExecutor
+        with pool(max_workers=max(1, workers)) as ex:
             for f, res in zip(todo, ex.map(index_file, [f.path for f in todo], repeat(self.col), chunksize=1)):
                 self.cache[f.path] = {"size": f.size, "docs": res[0], "bytes": res[1]}
                 progress.update(f.size)
@@ -172,24 +189,6 @@ def copy_file(src: str, dst: str) -> int:
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     shutil.copyfile(src, _tmp(dst))
     os.replace(_tmp(dst), dst)
-    return os.path.getsize(dst)
-
-
-def link_file(src: str, dst: str) -> int:
-    """Hard link dst -> src (no data copied). Fails, instead of silently copying, when the two paths
-    are on different filesystems: a copy of a whole pool would need the disk the link saves."""
-    os.makedirs(os.path.dirname(dst), exist_ok=True)
-    if os.path.exists(dst) and os.path.samefile(src, dst):
-        return os.path.getsize(dst)
-    tmp = _tmp(dst)
-    if os.path.lexists(tmp):
-        os.remove(tmp)
-    try:
-        os.link(src, tmp)
-    except OSError as e:
-        raise RuntimeError(f"hard link {src} -> {dst} failed ({e}); the source and the output must be on one "
-                           "filesystem (or build without --link to copy)") from e
-    os.replace(tmp, dst)
     return os.path.getsize(dst)
 
 
@@ -224,10 +223,10 @@ def output_ok(op: Dict[str, Any], dst: str) -> bool:
         return False
 
 
-def execute_op(op: Dict[str, Any], out_dir: str, row_group_rows: int, link: bool = False) -> Tuple[str, int]:
+def execute_op(op: Dict[str, Any], out_dir: str, row_group_rows: int) -> Tuple[str, int]:
     dst = os.path.join(out_dir, op["dst"])
     if op["kind"] == "copy":
-        (link_file if link else copy_file)(op["src"], dst)
+        copy_file(op["src"], dst)
     else:
         write_slice(op["src"], dst, op["lo"], op["hi"], row_group_rows)
     return op["dst"], op["src_size"]

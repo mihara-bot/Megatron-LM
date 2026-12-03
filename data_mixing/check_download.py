@@ -1,16 +1,17 @@
-"""Check a Hugging Face dataset download against the repository listing: size and hash of every file.
+"""Check a Hugging Face dataset download against the repository listing, on disk or on s3://; --download fills gaps.
 
-    python data_mixing/check_download.py --local-dir /fast/users/zhuangxinlin/data/ClimbMix \
+    python data_mixing/check_download.py --dir /fast/users/zhuangxinlin/data/ClimbMix \
         --repo gvlassis/ClimbMix --revision 15905979e830dc1a9dc91ce2587a9c2b8fa62424 \
-        [--endpoint https://hf-mirror.com] [--workers 24] [--no-hash]
+        [--endpoint https://hf-mirror.com] [--workers 24] [--no-hash] [--download]
 
-hfd.sh (aria2c) does not verify what it downloads. This lists the repository at the revision (HF tree API,
-paged), keeps the listing in LOCAL/.hfd/listing_<revision>.json (later runs need no network), and checks,
-under the top-level directories matching --dir-regex:
-  - every listed file exists locally with its size and hash (LFS files: sha256 of the content; other files:
-    the git blob sha1);
+hfd.sh (aria2c) does not verify what it downloads, and it cannot write to the object store. This lists the
+repository at the revision (HF tree API, paged), keeps the listing in DIR/.hfd/listing_<revision>.json (later runs
+need no network), and checks, under the top-level directories matching --dir-regex:
+  - every listed file exists with its size and hash (LFS files: sha256 of the content; other files: git blob sha1);
   - nothing else is there, in particular no *.aria2 control files (an interrupted download).
-Writes LOCAL/.hfd/check_ok.json on success; exit status 1 on any problem. Stdlib only.
+--download first streams the missing or wrong-size files from the endpoint straight into DIR, without a temporary
+copy, and checks each hash on the way (a bad transfer is retried). Re-running continues an interrupted download.
+Writes DIR/.hfd/check_ok.json on success; exit status 1 on any problem. pyarrow is needed for s3:// only.
 """
 
 from __future__ import annotations
@@ -24,8 +25,11 @@ import sys
 import time
 import urllib.parse
 import urllib.request
-from concurrent.futures import ProcessPoolExecutor, as_completed
-from typing import Any, Dict, List, Optional, Tuple
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import storage  # noqa: E402
 
 
 def _get(url: str, retries: int = 4) -> Tuple[Any, str]:
@@ -76,92 +80,120 @@ def remote_listing(endpoint: str, repo: str, revision: str, dir_regex: str) -> D
     return files
 
 
-def file_hash(path: str, kind: str, chunk: int = 8 << 20) -> str:
-    """sha256 of the content, or the git blob sha1 (sha1 of 'blob <size>\\0' + content)."""
-    h = hashlib.sha256() if kind == "sha256" else hashlib.sha1(f"blob {os.path.getsize(path)}\0".encode())
-    with open(path, "rb") as f:
+def new_hash(e: Dict[str, Any]):
+    """The hash the listing gives for a file: sha256 of the content, or the git blob sha1."""
+    return hashlib.sha256() if "sha256" in e else hashlib.sha1(f"blob {e['size']}\0".encode())
+
+
+def want(e: Dict[str, Any]) -> str:
+    return e.get("sha256") or e["git_sha1"]
+
+
+def file_hash(path: str, e: Dict[str, Any], chunk: int = 8 << 20) -> str:
+    h = new_hash(e)
+    with (storage.open_in(path) if storage.is_s3(path) else open(path, "rb")) as f:
         while True:
             b = f.read(chunk)
             if not b:
-                break
+                return h.hexdigest()
             h.update(b)
-    return h.hexdigest()
 
 
-def check(local_dir: str, listing: Dict[str, Dict[str, Any]], dir_regex: str, workers: int,
-          hash_files: bool = True) -> List[str]:
+def parallel(fn: Callable[[str], Any], paths: List[str], sizes: Dict[str, int], workers: int, what: str) -> Dict[str, Any]:
+    """{path: fn(path)} with a progress line every 30 s (hashing and I/O release the GIL)."""
+    total, t0 = sum(sizes[p] for p in paths), time.monotonic()
+    out, done, last = {}, 0, t0
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        futures = {ex.submit(fn, p): p for p in paths}
+        for fut in as_completed(futures):
+            p = futures[fut]
+            out[p] = fut.result()
+            done += sizes[p]
+            if time.monotonic() - last > 30:
+                last = time.monotonic()
+                rate = done / (last - t0)
+                print(f"[check_download] {what} {done / 1e9:.0f} / {total / 1e9:.0f} GB, {rate / 1e6:.0f} MB/s, "
+                      f"ETA {(total - done) / max(rate, 1) / 60:.0f} min", flush=True)
+    return out
+
+
+def download(root: str, listing: Dict[str, Dict[str, Any]], url: Callable[[str], str], workers: int) -> None:
+    """Stream the missing or wrong-size files into root, checking the hash of every transfer."""
+    have = storage.list_files(root)
+    todo = [p for p, e in sorted(listing.items()) if have.get(p) != e["size"]]
+    print(f"[check_download] {len(todo)} of {len(listing)} files to download", flush=True)
+
+    def one(p: str, retries: int = 6) -> None:
+        for attempt in range(retries):
+            h = new_hash(listing[p])
+            try:
+                with urllib.request.urlopen(url(p), timeout=120) as r, storage.open_out(storage.join(root, p)) as f:
+                    while True:
+                        b = r.read(8 << 20)
+                        if not b:
+                            break
+                        h.update(b)
+                        f.write(b)
+                if h.hexdigest() == want(listing[p]):
+                    return
+                err = "hash mismatch"
+            except Exception as e:  # network hiccups on the mirror
+                err = repr(e)
+            print(f"[check_download] {p}: {err[:200]} (attempt {attempt + 1})", flush=True)
+            time.sleep(5 * (attempt + 1))
+        raise RuntimeError(f"{p}: {retries} failed attempts; run the same command again")
+
+    parallel(one, todo, {p: e["size"] for p, e in listing.items()}, workers, "downloaded")
+
+
+def check(root: str, listing: Dict[str, Dict[str, Any]], dir_regex: str, workers: int, hash_files: bool = True) -> List[str]:
+    local = {p: n for p, n in storage.list_files(root).items() if "/" in p and re.match(dir_regex, p.split("/")[0])}
     problems = []
-    tops = sorted({p.split("/")[0] for p in listing})
-    local = set()
-    for top in os.listdir(local_dir):
-        if re.match(dir_regex, top) and os.path.isdir(os.path.join(local_dir, top)):
-            for root, _, names in os.walk(os.path.join(local_dir, top)):
-                for n in names:
-                    local.add(os.path.relpath(os.path.join(root, n), local_dir).replace(os.sep, "/"))
-    for top in tops:
-        if not os.path.isdir(os.path.join(local_dir, top)):
-            problems.append(f"missing directory: {top}")
-    for p in sorted(local - set(listing)):
+    for p in sorted(set(local) - set(listing)):
         why = "interrupted download (aria2c control file)" if p.endswith(".aria2") else "not in the repository listing"
         problems.append(f"{why}: {p}")
     todo = []
     for p, e in sorted(listing.items()):
-        full = os.path.join(local_dir, p)
-        if not os.path.isfile(full):
+        if p not in local:
             problems.append(f"missing: {p}")
-        elif os.path.getsize(full) != e["size"]:
-            problems.append(f"size {os.path.getsize(full)} != {e['size']}: {p}")
-        elif hash_files:
+        elif local[p] != e["size"]:
+            problems.append(f"size {local[p]} != {e['size']}: {p}")
+        else:
             todo.append(p)
-    if todo:
-        total = sum(listing[p]["size"] for p in todo)
-        t0 = last = time.monotonic()
-        done = 0
-        with ProcessPoolExecutor(max_workers=max(1, workers)) as ex:
-            futures = {}
-            for p in todo:
-                kind = "sha256" if "sha256" in listing[p] else "git_sha1"
-                futures[ex.submit(file_hash, os.path.join(local_dir, p), kind)] = (p, kind)
-            for fut in as_completed(futures):
-                p, kind = futures[fut]
-                if fut.result() != listing[p][kind]:
-                    problems.append(f"{kind} mismatch: {p}")
-                done += listing[p]["size"]
-                if time.monotonic() - last > 30:
-                    last = time.monotonic()
-                    print(f"[check_download] hashed {done / 1e9:.0f} / {total / 1e9:.0f} GB, "
-                          f"{done / max(last - t0, 1e-9) / 1e6:.0f} MB/s", flush=True)
+    if hash_files:
+        got = parallel(lambda p: file_hash(storage.join(root, p), listing[p]), todo, local, workers, "hashed")
+        problems += [f"hash mismatch: {p}" for p in todo if got[p] != want(listing[p])]
     return problems
 
 
 def main(argv: Optional[List[str]] = None) -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--local-dir", required=True)
+    p.add_argument("--dir", required=True, help="local directory or s3://bucket/prefix")
     p.add_argument("--repo", required=True, help="dataset repo id, e.g. gvlassis/ClimbMix")
     p.add_argument("--revision", required=True, help="a commit sha (a branch name works but is not reproducible)")
     p.add_argument("--endpoint", default=os.environ.get("HF_ENDPOINT", "https://huggingface.co"))
     p.add_argument("--dir-regex", default=r"^cluster_id=\d+$", help="top-level directories to check")
     p.add_argument("--workers", type=int, default=os.cpu_count() or 1)
     p.add_argument("--no-hash", action="store_true", help="check names and sizes only")
+    p.add_argument("--download", action="store_true", help="first download what is missing, straight into --dir")
+    p.add_argument("--download-jobs", type=int, default=16)
     args = p.parse_args(argv)
 
-    meta = os.path.join(args.local_dir, ".hfd")
-    cache = os.path.join(meta, f"listing_{args.revision}.json")
-    if os.path.isfile(cache):
-        with open(cache) as f:
-            listing = json.load(f)
+    cache = storage.join(args.dir, ".hfd", f"listing_{args.revision}.json")
+    if storage.size(cache) is not None:
+        listing = json.loads(storage.read_bytes(cache))
         print(f"[check_download] listing from {cache}", flush=True)
     else:
         listing = remote_listing(args.endpoint, args.repo, args.revision, args.dir_regex)
-        os.makedirs(meta, exist_ok=True)
-        with open(cache + ".tmp", "w") as f:
-            json.dump(listing, f, indent=0, sort_keys=True)
-        os.replace(cache + ".tmp", cache)
+        storage.write_bytes(cache, json.dumps(listing, indent=0, sort_keys=True).encode())
         print(f"[check_download] listed {len(listing)} files from {args.endpoint} ({args.repo}@{args.revision}), "
               f"saved to {cache}", flush=True)
+    if args.download:
+        base = f"{args.endpoint.rstrip('/')}/datasets/{args.repo}/resolve/{args.revision}/"
+        download(args.dir, listing, lambda p: base + urllib.parse.quote(p, safe="/="), args.download_jobs)
     total = sum(e["size"] for e in listing.values())
     t0 = time.monotonic()
-    problems = check(args.local_dir, listing, args.dir_regex, args.workers, not args.no_hash)
+    problems = check(args.dir, listing, args.dir_regex, args.workers, not args.no_hash)
     print(f"[check_download] {len(listing)} files, {total / 1e9:.1f} GB, {'sizes only' if args.no_hash else 'hashed'} "
           f"in {time.monotonic() - t0:.0f}s: {len(problems)} problems", flush=True)
     for x in problems[:30]:
@@ -169,9 +201,9 @@ def main(argv: Optional[List[str]] = None) -> None:
     if problems:
         sys.exit(1)
     if not args.no_hash:
-        with open(os.path.join(meta, "check_ok.json"), "w") as f:
-            json.dump({"repo": args.repo, "revision": args.revision, "files": len(listing), "bytes": total,
-                       "checked": time.strftime("%Y-%m-%dT%H:%M:%S%z")}, f, indent=1)
+        ok = {"repo": args.repo, "revision": args.revision, "files": len(listing), "bytes": total,
+              "checked": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+        storage.write_bytes(storage.join(args.dir, ".hfd", "check_ok.json"), json.dumps(ok, indent=1).encode())
     print("[check_download] ok")
 
 

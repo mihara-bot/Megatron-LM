@@ -7,12 +7,11 @@ TEXT is the text dataset (holds plan.json), TOK the --output-root of ladder/data
 (holds its manifest_*.json, train/, val/ and, after merge_indexed.py, train_merged.*). Checks:
   - every planned file was tokenized, with exactly the planned documents and UTF-8 bytes
     (the plan counts non-empty texts, as tokenize_dataset.py does);
-  - mix: train_merged holds all training documents and tokens;
-    pool (pool_tokenize.py): every source's clusters/cluster_XX prefix holds that source's documents and tokens;
+  - train_merged holds all training documents and tokens;
   - with --compare-val-all: val/all is byte-identical to the reference tokenized val_all;
-and reports per-cluster tokens, shares against the mix weights (pool: the m1 reference weights, for
-comparison), validation sizes and the token requirements of the spec. Writes TOK/report.json
-("ok": true/false); exit status 1 on any problem. Stdlib only.
+and reports per-cluster tokens, shares against the mix weights, validation sizes and the token
+requirements of the spec. Writes TOK/report.json ("ok": true/false); exit status 1 on any problem.
+Stdlib only.
 """
 
 from __future__ import annotations
@@ -80,18 +79,14 @@ def report(text_root: str, tok_root: str, family: str, compare_val_all: str = ""
             s[k] += got[k]
         s["files"] += 1
     train_tokens = sum(s["tokens"] for s in by_source.values())
-    pool = plan.get("mode") == "pool"
     for sid, ps in plan["sources"].items():
         s = by_source[sid]
         sources[sid] = {
             "dir": ps["dir"], "group": ps["group"], "docs": s["docs"], "bytes": s["bytes"], "tokens": s["tokens"],
             "share": s["tokens"] / train_tokens if train_tokens else 0.0, "weight": ps["weight"],
-            "reference_weight": ps.get("reference_weight"),
             "bytes_per_token": s["bytes"] / s["tokens"] if s["tokens"] else None,
             "reference_bytes_per_token": ps["bytes_per_token"], "passes": ps["passes"],
         }
-        if pool:
-            sources[sid]["prefix"] = os.path.join(tok_root, "clusters", ps["dir"])
 
     val = {}
     for v in [dict(plan["val"]["all"], slug="all")] + plan["val"]["groups"]:
@@ -111,21 +106,7 @@ def report(text_root: str, tok_root: str, family: str, compare_val_all: str = ""
 
     merged_path = os.path.join(tok_root, "train_merged.json")
     merged = None
-    if pool:
-        merged = {}
-        for sid, s in sources.items():
-            path = s["prefix"] + ".json"
-            if not os.path.isfile(path):
-                if require_merged:
-                    problems.append(f"{os.path.relpath(path, tok_root)} missing: run data_mixing/pool_tokenize.py")
-                continue
-            with open(path) as f:
-                m = json.load(f)
-            merged[sid] = m
-            if (m["docs"], m["bytes"], m["tokens"]) != (s["docs"], s["bytes"], s["tokens"]):
-                problems.append(f"clusters/{s['dir']} has {m['docs']} docs / {m['bytes']} bytes / {m['tokens']} tokens, "
-                                f"its pieces {s['docs']} / {s['bytes']} / {s['tokens']}")
-    elif os.path.isfile(merged_path):
+    if os.path.isfile(merged_path):
         with open(merged_path) as f:
             merged = json.load(f)
         if merged["docs"] != sum(s["docs"] for s in by_source.values()) or merged["tokens"] != train_tokens:
@@ -148,21 +129,15 @@ def report(text_root: str, tok_root: str, family: str, compare_val_all: str = ""
         if not r["ok"]:
             problems.append(f"requirement {name}: {need_str(r['tokens'])} tokens, the mix has {need_str(train_tokens)}")
     names = ["all"] + [g["slug"] for g in plan["val"]["groups"]]
-    env = {"DATA_ROOT": tok_root, "VALID_DATA": " ".join(val[n]["prefix"] for n in names if n in val),
-           "VALID_NAMES": " ".join(names)}
-    if pool:
-        # the m1 mixture over the pool: BlendedDataset weights = the m1 token shares
-        env["TRAIN_DATA_M1"] = " ".join(f"{s['reference_weight']:.10g} {s['prefix']}" for s in sources.values()
-                                        if s["reference_weight"])
-    else:
-        env["TRAIN_DATA"] = os.path.join(tok_root, "train_merged")
     rep = {
-        "ok": not problems, "family": family, "mode": "pool" if pool else "mix", "tokenizer": tok_info,
-        "manifests": manifests, "plan_fingerprint": plan["fingerprint"],
+        "ok": not problems, "family": family, "tokenizer": tok_info, "manifests": manifests,
+        "plan_fingerprint": plan["fingerprint"],
         "train": {"docs": sum(s["docs"] for s in by_source.values()), "bytes": sum(s["bytes"] for s in by_source.values()),
                   "tokens": train_tokens, "merged": merged},
         "sources": sources, "val": val, "val_all_identical_to_reference": val_all_identical,
-        "requirements": requirements, "problems": problems, "env": env,
+        "requirements": requirements, "problems": problems,
+        "env": {"DATA_ROOT": tok_root, "TRAIN_DATA": os.path.join(tok_root, "train_merged"),
+                "VALID_DATA": " ".join(val[n]["prefix"] for n in names if n in val), "VALID_NAMES": " ".join(names)},
     }
     return rep
 
@@ -172,14 +147,11 @@ def need_str(x: float) -> str:
 
 
 def print_report(rep) -> None:
-    pool = rep.get("mode") == "pool"
-    print(f"[report] {rep['family']}: tokenizer {rep['tokenizer']['name_or_path']} (vocab {rep['tokenizer']['vocab_size']})"
-          + ("; pool: share% = share of the pool, weight% = m1 reference weight" if pool else ""))
+    print(f"[report] {rep['family']}: tokenizer {rep['tokenizer']['name_or_path']} (vocab {rep['tokenizer']['vocab_size']})")
     print(f"{'src':>4} {'group':15} {'tokens':>10} {'share%':>8} {'weight%':>8} {'B/token':>8} {'ref B/tok':>9} {'passes':>6}")
     for sid, s in rep["sources"].items():
         bpt = f"{s['bytes_per_token']:.3f}" if s["bytes_per_token"] else "-"
-        w = s["weight"] if s["weight"] is not None else (s.get("reference_weight") or 0.0)
-        print(f"{int(sid):4d} {s['group']:15} {need_str(s['tokens']):>10} {100 * s['share']:8.3f} {100 * w:8.3f} "
+        print(f"{int(sid):4d} {s['group']:15} {need_str(s['tokens']):>10} {100 * s['share']:8.3f} {100 * s['weight']:8.3f} "
               f"{bpt:>8} {s['reference_bytes_per_token']:9.3f} {s['passes']:6d}")
     t = rep["train"]
     print(f"[report] training: {t['docs']:,} docs, {need_str(t['tokens'])} tokens")
@@ -194,9 +166,6 @@ def print_report(rep) -> None:
     env = rep["env"]
     print("[report] training data for ladder/train.sh (launch/slurm.sbatch, launch/cloud.sh):")
     print(f"  export DATA_ROOT={env['DATA_ROOT']}")
-    if pool:
-        print("  # per-cluster prefixes: $DATA_ROOT/clusters/cluster_XX; the m1 mixture over them:")
-        print(f"  export TRAIN_DATA=\"{env['TRAIN_DATA_M1']}\"")
     print(f"  export VALID_DATA=\"{env['VALID_DATA']}\"")
     print(f"  export VALID_NAMES=\"{env['VALID_NAMES']}\"")
     print(f"[report] {'ok' if rep['ok'] else 'FAILED'}")

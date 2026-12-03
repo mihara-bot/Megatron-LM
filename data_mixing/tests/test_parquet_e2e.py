@@ -1,5 +1,5 @@
 """End-to-end test of mix_text.py (plan -> build -> verify) on synthetic ClimbMix-like parquet, for a
-mix spec and for a pool spec (build --link).
+mix spec and for a pool spec.
 
 Needs pyarrow and numpy (skipped without them). Run it on the data cluster before the real plan:
 
@@ -12,7 +12,9 @@ the v1 builder's rules, and every output is checked document by document against
 With DM_TOKENIZER=<HF tokenizer dir> (and the Megatron environment), the built datasets also go
 through the Polaris side: ladder/data/tokenize_dataset.py (small chunks, so files are split into
 several pieces), merge_indexed.py, report_tokenized.py and verify_files.py for the mix;
-pool_tokenize.py (per-cluster prefixes, read back token by token) and report_tokenized.py for the pool.
+pool_tokenize.py and pool_fetch.py for the pool, compared with ladder/data's own output. The pool part runs on
+disk, and again on the object store with DM_S3_ROOT=s3://bucket/users/<you>/dev/<new name> (the test leaves
+its objects there; source ~/.config/polaris/s3.env first).
 """
 
 from __future__ import annotations
@@ -295,7 +297,9 @@ def test_end_to_end():
         assert not (out / "_DONE").exists()
         run("build", "--out", out, "--workers", 2, "--clean")
         run("verify", "--out", out, "--workers", 2)
-        assert (out / "files.sha256").read_text() == sums, "rebuilt files differ"
+        # plan.json carries its creation time
+        data = [[x for x in t.splitlines() if not x.endswith("  plan.json")] for t in (sums, (out / "files.sha256").read_text())]
+        assert data[0] == data[1], "rebuilt files differ"
         check_build(src, out, ref, spec)
 
         # a plan with all training files rewritten (--rechunk) holds the same documents
@@ -344,80 +348,117 @@ def val_contents(out: Path, plan: dict):
     return {v["path"]: pq.read_table(out / v["path"]).to_pylist() for v in [plan["val"]["all"]] + plan["val"]["groups"]}
 
 
-def check_pool_tokenize(out: Path, tok: Path, exp: dict) -> None:
-    """pool_tokenize.py: per-cluster prefixes in stream order, pieces deleted, resume, disk check; then report."""
-    import report_tokenized
+def tool(name: str, *argv, fail: str = "") -> str:
+    r = subprocess.run([sys.executable, str(REPO / "data_mixing" / name), *map(str, argv)], capture_output=True, text=True)
+    assert (r.returncode != 0 and fail in r.stderr) if fail else r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
+    return r.stdout
+
+
+def check_pool_tokenize(text: Path, tmp: Path, out: str, exp: dict) -> None:
+    """pool_tokenize.py and pool_fetch.py on `out` (local or s3://)."""
+    import pool_tokenize
+    import storage
 
     sys.path.insert(0, str(REPO))
     from megatron.core.datasets.indexed_dataset import IndexedDataset
     from transformers import AutoTokenizer
 
-    cmd = [sys.executable, str(REPO / "data_mixing/pool_tokenize.py"), "--text-root", str(out), "--out", str(tok),
-           "--tokenizer", TOKENIZER, "--workers", "2", "--min-free-gb", "0"]
-    subprocess.run(cmd, check=True)
-    rep = report_tokenized.report(str(out), str(tok), "test")
-    assert rep["ok"], rep["problems"]
-    assert not list((tok / "train").rglob("*.bin")), "pieces were not deleted"
-    t = AutoTokenizer.from_pretrained(TOKENIZER)
+    s3, t = storage.is_s3(out), AutoTokenizer.from_pretrained(TOKENIZER)
+    # the reference: ladder/data's own tokenize of val/all and of every cluster's expected documents
+    ref = tmp / ("ref_s3" if s3 else "ref")
     for cid, docs in exp.items():
-        ds = IndexedDataset(str(tok / "clusters" / mixlib.source_dirname(cid)))
-        assert len(ds) == len(docs), f"cluster {cid}: {len(ds)} sequences, {len(docs)} documents"
-        for i, text in enumerate(docs):
-            assert ds[i].tolist() == t(text, add_special_tokens=False).input_ids + [t.eos_token_id], (cid, i)
+        (ref / "in" / "c").mkdir(parents=True, exist_ok=True)
+        pq.write_table(pa.table({"text": docs}), ref / "in" / "c" / f"{cid}.parquet")
+    (ref / "in" / "v").mkdir()
+    (ref / "in" / "v" / "val.parquet").write_bytes((text / "val/all/val.parquet").read_bytes())
+    subprocess.run([sys.executable, str(REPO / "ladder/data/tokenize_dataset.py"), "--input-root", str(ref / "in"),
+                    "--output-root", str(ref / "tok"), "--tokenizer", TOKENIZER, "--workers", "2"], check=True, capture_output=True)
 
-    # resume: finished clusters are skipped (only the validation tokenize runs, and finds its pieces done)
-    r = subprocess.run(cmd, check=True, capture_output=True, text=True)
-    assert r.stdout.count("tokenize_dataset.py") == 1 and "merge_indexed.py" not in r.stdout, r.stdout
-    # a lost merged prefix is rebuilt from scratch (its pieces are gone); a too-full disk stops before it
-    lost = tok / "clusters" / mixlib.source_dirname(2)
-    for ext in (".bin", ".idx", ".json"):
-        os.remove(str(lost) + ext)
-    r = subprocess.run(cmd[:-1] + ["1e12"], capture_output=True, text=True)
-    assert r.returncode != 0 and "needs" in r.stderr, r.stderr
-    r = subprocess.run(cmd, check=True, capture_output=True, text=True)
-    assert r.stdout.count("merge_indexed.py") == 1, r.stdout
-    assert report_tokenized.report(str(out), str(tok), "test")["ok"]
-    print(f"ok  pool tokenized with {TOKENIZER}: {rep['train']['tokens']} tokens in {len(exp)} cluster prefixes")
+    # a shard limit of a few KB splits the clusters (a local --shard-gb has no lower bound)
+    args = ["--text-root", text, "--out", out, "--tokenizer", TOKENIZER, "--workers", 2, "--min-free-gb", 0, "--shard-gb", 4e-5]
+    tool("pool_tokenize.py", *args, "--sources", 3, "--compare-val-all", ref / "tok/v/val")
+    tool("pool_tokenize.py", *args, "--compare-val-all", ref / "tok/c/1", fail="differs from")
+    log = tool("pool_tokenize.py", *args)
+    assert "cluster_03" not in log.split("wrote domains.json")[0], "a finished cluster was tokenized again"
+    domains = json.loads(storage.read_bytes(storage.join(out, "domains.json")))
+    assert set(domains["clusters"]) == {str(c) for c in exp} and len(domains["clusters"]["1"]["shards"]) > 1
+    if not s3:
+        tool("pool_tokenize.py", *args[:-1], 5e-5, fail="another plan, tokenizer or --shard-gb")
+    first = domains["clusters"]["2"]["shards"][0]["prefix"]
+    storage.write_bytes(storage.join(out, first + ".bin"), b"truncated")           # a killed job: redone, nothing else is
+    log = tool("pool_tokenize.py", *args)
+    assert log.count("M tok/s") == 1 and first in log, log
+
+    # the whole pool on disk = one prefix per cluster, byte-identical to ladder/data's output
+    full, part = tmp / f"full{int(s3)}", tmp / f"part{int(s3)}"
+    tool("pool_fetch.py", "--pool", out, "--out", full, "--tokens-per-cluster", 0, "--min-free-gb", 0)
+    for cid in exp:
+        for ext in (".bin", ".idx"):
+            assert (full / f"clusters/cluster_{cid:02d}{ext}").read_bytes() == (ref / f"tok/c/{cid}{ext}").read_bytes(), (cid, ext)
+    assert (full / "val/all/val.bin").read_bytes() == (ref / "tok/v/val.bin").read_bytes()
+    env = (full / "train_data_m1.txt").read_text().split()
+    assert len(env) == 2 * len(exp) and all(Path(p + ".bin").is_file() for p in env[1::2])
+    subprocess.run([sys.executable, str(REPO / "ladder/data/check_tokenizer.py"), "--tokenizer", TOKENIZER, "--expect-vocab",
+                    str(len(t)), *env[1::2]], check=True)
+
+    # a capped fetch takes the first documents of each stream, up to and including the one that reaches the cap
+    cap = 3000
+    tool("pool_fetch.py", "--pool", out, "--out", part, "--tokens-per-cluster", cap, "--min-free-gb", 0)
+    for cid, docs in exp.items():
+        ds, n, k = IndexedDataset(str(part / f"clusters/cluster_{cid:02d}")), 0, 0
+        while n < cap and k < len(docs):
+            ids = t(docs[k], add_special_tokens=False).input_ids + [t.eos_token_id]
+            assert ds[k].tolist() == ids, (cid, k)
+            n, k = n + len(ids), k + 1
+        assert len(ds) == k
+    assert "0 to copy" in tool("pool_fetch.py", "--pool", out, "--out", part, "--tokens-per-cluster", cap, "--min-free-gb", 0)
+    tool("pool_fetch.py", "--pool", out, "--out", part, "--tokens-per-cluster", cap + 2000, "--min-free-gb", 0, fail="another selection")
+    tool("pool_fetch.py", "--pool", out, "--out", tmp / "no", "--tokens-per-cluster", 0, "--min-free-gb", 1e9, fail="--min-free-gb")
+    print(f"ok  pool tokenize and fetch on {'s3://' if s3 else 'disk'}: {sum(d['tokens'] for d in domains['clusters'].values())} tokens")
 
 
 def test_pool_end_to_end():
     if pa is None:
         return
+    import storage
+
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
-        src, cfg, out, out_mix = tmp / "src", tmp / "cfg", tmp / "pool", tmp / "mix"
+        src, cfg, out_mix = tmp / "src", tmp / "cfg", tmp / "mix"
         cfg.mkdir()
         make_source(src, random.Random(0))
         ref = make_reference(src, cfg)
-        pool_spec = make_pool_spec(cfg)
-
-        run("estimate", "--spec", pool_spec)
-        run("plan", "--spec", pool_spec, "--src", src, "--out", out, "--workers", 2)
-        run("build", "--out", out, "--workers", 2, "--link")
-        run("verify", "--out", out, "--workers", 2)
-        plan = json.loads((out / "plan.json").read_text())
-        assert plan["mode"] == "pool" and (out / "_DONE").is_file()
-        exp = pool_expected(src, ref)
-        for cid in LAYOUT:
-            assert read_cluster(out, cid) == exp[cid], f"cluster {cid}: training documents"
-            s = plan["sources"][str(cid)]
-            assert s["passes"] == 1 and s["epochs"] == 1.0 and s["weight"] is None
-            assert s["train_docs"] == len(exp[cid]) and s["reference_weight"] == ref["clusters"][str(cid)]["weight"]
-        copies = [o for o in plan["ops"] if o["kind"] == "copy"]
-        assert copies and all(os.path.samefile(out / o["dst"], o["src"]) for o in copies), "whole files must be hard links"
-        # a re-run of build keeps the links, and the validation sets are those of a mix with the same reference
-        run("build", "--out", out, "--workers", 2, "--link")
-        assert all(os.path.samefile(out / o["dst"], o["src"]) for o in copies)
-        assert not (out / "_DONE").exists(), "build must invalidate the verify result"
-        run("verify", "--out", out, "--workers", 2)
+        pool_spec, exp = make_pool_spec(cfg), pool_expected(src, ref)
         run("plan", "--spec", make_spec(src, cfg, ref), "--src", src, "--out", out_mix, "--workers", 2)
         run("build", "--out", out_mix, "--workers", 2)
-        assert val_contents(out, plan) == val_contents(out_mix, json.loads((out_mix / "plan.json").read_text()))
-
-        if TOKENIZER:
-            check_pool_tokenize(out, tmp / "tok_pool", exp)
-        else:
-            print("skip  pool tokenize check (set DM_TOKENIZER to a tokenizer directory to run it)")
+        roots = [(str(src), str(tmp / "pool"))]
+        s3 = os.environ.get("DM_S3_ROOT", "")
+        if s3:
+            assert not storage.list_files(s3), f"{s3} is not empty"
+            for rel in storage.list_files(str(src)):
+                storage.write_bytes(storage.join(s3, "src", rel), (src / rel).read_bytes())
+            roots.append((storage.join(s3, "src"), storage.join(s3, "pool")))
+        fingerprints = []
+        for source, pool in roots:
+            text = tmp / f"text{len(fingerprints)}"
+            for cmd in (["plan", "--spec", pool_spec, "--src", source], ["build"], ["verify"]):
+                run(cmd[0], "--out", text, "--workers", 2, *cmd[1:])
+            plan = json.loads((text / "plan.json").read_text())
+            fingerprints.append(plan["fingerprint"])
+            assert plan["mode"] == "pool" and (text / "_DONE").is_file() and not (text / "train").exists()
+            for cid in LAYOUT:
+                s = plan["sources"][str(cid)]
+                assert (s["passes"], s["epochs"], s["weight"], s["train_docs"]) == (1, 1.0, None, len(exp[cid]))
+            # the validation sets are those of a mix with the same reference
+            assert val_contents(text, plan) == val_contents(out_mix, json.loads((out_mix / "plan.json").read_text()))
+            if TOKENIZER:
+                check_pool_tokenize(text, tmp, pool, exp)
+            else:
+                print("skip  pool tokenize check (set DM_TOKENIZER to a tokenizer directory to run it)")
+        assert len(set(fingerprints)) == 1, "the plan must not depend on where the source is"
+        lost = next(src.glob("cluster_id=1/*.parquet"))
+        lost.unlink()
+        assert "source file missing" in expect_exit("verify", "--out", tmp / "text0", "--workers", 2)
 
 
 if __name__ == "__main__":

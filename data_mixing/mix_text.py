@@ -3,22 +3,23 @@
 Two kinds of spec (see mixlib.py):
   mix   one fixed mixture (weights x train_tokens, repeats as passes e1, e2, ...), e.g. climbmix_m1_200b.json;
         built on the data cluster (orion), copied to the training cluster, tokenized with tokenize_polaris.sh.
-  pool  every source's whole train region once (climbmix_pool.json); built on Polaris next to the download
-        (build --link: no copies), tokenized per source with pool_tokenize.py (pool_polaris.sh).
+  pool  every source's whole train region once (climbmix_pool.json). --src may be an s3:// path. The training
+        documents are not written again: pool_tokenize.py reads them from the source, by the row ranges in
+        plan.json, so build writes only the validation sets (pool_polaris.sh).
 
     python data_mixing/mix_text.py estimate --spec data_mixing/configs/mixes/climbmix_m1_200b.json
     python data_mixing/mix_text.py plan   --spec SPEC --src /mnt/oss-zhuangxinlin/ClimbMix --out OUT \
         [--tokenizer llama3=/path/Llama3.1-8B --tokenizer qwen3=/path/Qwen3-0.6B-Base] [--workers 64]
-    python data_mixing/mix_text.py build  --out OUT [--workers 64] [--link]   # resumable: re-run the same command
+    python data_mixing/mix_text.py build  --out OUT [--workers 64]     # resumable: re-run the same command
     python data_mixing/mix_text.py verify --out OUT [--workers 64]
 
 estimate  quotas and passes from the frozen reference numbers only (no data access).
 plan      reads the source footers, indexes the files it needs (exact text bytes), cuts every stream
           (reference head validation, tail validation, training passes), checks the head validation
           documents and the reconstructed val_all against the reference hashes, and writes OUT/plan.json.
-build     executes plan.json: whole source files are copied (or hard-linked with --link), the files at
-          the cuts are sliced, and the validation files are written. Every file is written to a .tmp
-          name and renamed when complete, so an interrupted build is resumed by running it again.
+build     executes plan.json: whole source files are copied, the files at the cuts are sliced, and
+          the validation files are written. Every file is written to a .tmp name and renamed when
+          complete, so an interrupted build is resumed by running it again.
 verify    checks every output against the plan (sizes, row counts, validation hashes, no stray files),
           then writes files.sha256 (sha256sum format), manifest.json and, last, _DONE.
 
@@ -45,6 +46,7 @@ from typing import Any, Dict, List
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mixlib  # noqa: E402
+import storage  # noqa: E402
 from mixlib import SourceFile, human  # noqa: E402
 
 VAL_DIRS = ("train", "val")
@@ -72,7 +74,13 @@ def cmd_estimate(args: argparse.Namespace) -> None:
 def discover_sources(src: str, regex: str) -> Dict[int, List[str]]:
     """{source id: parquet files sorted by name} from SRC/<dir matching regex>/*.parquet."""
     out: Dict[int, List[str]] = {}
-    for child in sorted(Path(src).iterdir()):
+    if storage.is_s3(src):
+        for rel in sorted(storage.list_files(src)):
+            top, _, name = rel.partition("/")
+            m = re.match(regex, top)
+            if m and name.endswith(".parquet") and "/" not in name:
+                out.setdefault(int(m.group(1)), []).append(storage.join(src, rel))
+    for child in [] if storage.is_s3(src) else sorted(Path(src).iterdir()):
         m = re.match(regex, child.name)
         if m and child.is_dir():
             files = sorted(child.glob("*.parquet"))
@@ -88,13 +96,10 @@ def load_footers(sources: Dict[int, List[str]], text_column: str, workers: int,
     import parquet_io as pio
 
     cache = _load_json(cache_path, {})
-    todo = []
-    for paths in sources.values():
-        for p in paths:
-            st = os.stat(p)
-            e = cache.get(p)
-            if not e or e["size"] != st.st_size or e["mtime_ns"] != st.st_mtime_ns:
-                todo.append(p)
+    paths_all = [p for paths in sources.values() for p in paths]
+    with ThreadPoolExecutor(max_workers=32) as ex:
+        stamps = dict(zip(paths_all, ex.map(pio.stamp, paths_all)))
+    todo = [p for p in paths_all if p not in cache or (cache[p]["size"], cache[p]["mtime_ns"]) != stamps[p]]
     if todo:
         t0 = time.monotonic()
         with ThreadPoolExecutor(max_workers=max(1, min(64, workers))) as ex:
@@ -300,7 +305,7 @@ def cmd_plan(args: argparse.Namespace) -> None:
         "spec": {k: v for k, v in spec.items() if not k.startswith("_")},
         "mode": "pool" if pool else "mix",
         "config_paths": spec["_paths"], "config_hashes": spec["_hashes"],
-        "source_root": str(Path(args.src).resolve()), "text_column": col, "rechunk": args.rechunk,
+        "source_root": args.src if storage.is_s3(args.src) else str(Path(args.src).resolve()), "text_column": col, "rechunk": args.rechunk,
         "row_group_rows": int(spec.get("row_group_rows", 8192)), "train_tokens": total_tok if pool else n_tok,
         "requirements": spec.get("requirements", {}), "sources": sources, "ops": ops, "val": val,
         "totals": totals, "estimates": estimates,
@@ -357,8 +362,13 @@ def load_plan(out: Path) -> Dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def train_ops(plan: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The training files to write: none for a pool, which is tokenized from the source files themselves."""
+    return [] if plan.get("mode") == "pool" else plan["ops"]
+
+
 def expected_files(plan: Dict[str, Any]) -> List[str]:
-    return [o["dst"] for o in plan["ops"]] + [plan["val"]["all"]["path"]] + [g["path"] for g in plan["val"]["groups"]]
+    return [o["dst"] for o in train_ops(plan)] + [plan["val"]["all"]["path"]] + [g["path"] for g in plan["val"]["groups"]]
 
 
 def existing_files(out: Path) -> List[str]:
@@ -435,15 +445,15 @@ def cmd_build(args: argparse.Namespace) -> None:
         print(f"[build] deleted {len(strays)} files that are not in the plan", flush=True)
 
     t0 = time.monotonic()
-    todo = [o for o in plan["ops"] if not pio.output_ok(o, str(out / o["dst"]))]
-    print(f"[build] {len(plan['ops'])} training files in the plan, {len(plan['ops']) - len(todo)} already done, "
-          f"{len(todo)} to write ({sum(o['kind'] == 'slice' for o in todo)} slices, whole files "
-          f"{'hard-linked' if args.link else 'copied'}), {args.workers} workers", flush=True)
+    ops = train_ops(plan)
+    todo = [o for o in ops if not pio.output_ok(o, str(out / o["dst"]))]
+    print(f"[build] {len(ops)} training files to build, {len(ops) - len(todo)} already done, "
+          f"{len(todo)} to write ({sum(o['kind'] == 'slice' for o in todo)} slices), {args.workers} workers", flush=True)
     failed = []
     if todo:
         progress = pio.Progress(sum(o["src_size"] for o in todo), "build", unit="B")
         with ProcessPoolExecutor(max_workers=max(1, args.workers)) as ex:
-            futures = {ex.submit(pio.execute_op, o, str(out), plan["row_group_rows"], args.link): o for o in todo}
+            futures = {ex.submit(pio.execute_op, o, str(out), plan["row_group_rows"]): o for o in todo}
             for fut in as_completed(futures):
                 o = futures[fut]
                 try:
@@ -469,8 +479,12 @@ def cmd_verify(args: argparse.Namespace) -> None:
     plan = load_plan(out)
     problems = []
     with ThreadPoolExecutor(max_workers=max(1, min(64, args.workers))) as ex:
-        oks = list(ex.map(lambda o: pio.output_ok(o, str(out / o["dst"])), plan["ops"]))
-    problems += [f"missing or incomplete: {o['dst']}" for o, ok in zip(plan["ops"], oks) if not ok]
+        oks = list(ex.map(lambda o: pio.output_ok(o, str(out / o["dst"])), train_ops(plan)))
+    problems += [f"missing or incomplete: {o['dst']}" for o, ok in zip(train_ops(plan), oks) if not ok]
+    if plan.get("mode") == "pool":  # read in place later: every source file must still be there, unchanged in size
+        with ThreadPoolExecutor(max_workers=32) as ex:
+            sizes = list(ex.map(lambda o: storage.size(o["src"]), plan["ops"]))
+        problems += [f"source file missing or changed: {o['src']}" for o, n in zip(plan["ops"], sizes) if n != o["src_size"]]
     expected = expected_files(plan)
     exp_set = set(expected)
     problems += [f"not in the plan: {p}" for p in existing_files(out) if p not in exp_set]
@@ -520,7 +534,8 @@ def cmd_verify(args: argparse.Namespace) -> None:
     mixlib.write_json_atomic(out / "_DONE", {"fingerprint": plan["fingerprint"], "files": len(names), "bytes": total,
                                              "created": _now()})
     print(f"[verify] ok: {len(names)} files, {human(total)}B, sha256 in {time.monotonic() - t0:.0f}s; wrote "
-          f"files.sha256, manifest.json, _DONE. Copy {out} (without .cache/) to the training cluster.", flush=True)
+          f"files.sha256, manifest.json, _DONE."
+          + ("" if plan.get("mode") == "pool" else f" Copy {out} (without .cache/) to the training cluster."), flush=True)
 
 
 # ----------------------------------------------------------------------------- CLI
@@ -554,9 +569,6 @@ def main(argv: List[str] = None) -> None:
     s.add_argument("--out", required=True)
     s.add_argument("--workers", type=int, default=workers, help="parallel copies/slices (default: min(64, cores))")
     s.add_argument("--clean", action="store_true", help="delete files under train/ and val/ that are not in the plan")
-    s.add_argument("--link", action="store_true",
-                   help="hard-link whole source files instead of copying them (no extra disk; source and output "
-                        "must be on one filesystem, else the build fails rather than copying)")
     s.set_defaults(func=cmd_build)
 
     s = sub.add_parser("verify", help="check the build, write files.sha256, manifest.json, _DONE")

@@ -1,4 +1,4 @@
-"""CPU tests for the Polaris-side tools: verify_files.py, report_tokenized.py, pool_tokenize.py helpers and
+"""CPU tests for the Polaris-side tools: verify_files.py, report_tokenized.py, pool_tokenize.py (layout) and
 check_download.py (stdlib only).
 
     python -m pytest data_mixing/tests/test_polaris_tools.py -p no:cacheprovider -o addopts=""
@@ -10,7 +10,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import struct
 import sys
 import tempfile
 from pathlib import Path
@@ -130,154 +129,63 @@ def test_report_problems():
         assert any("train_merged.json missing" in p for p in rep["problems"])
 
 
-def write_prefix(prefix: Path, docs: int, tokens: int, nbytes: int, code: int = 4, bin_tokens: int = None,
-                 idx_docs: int = None) -> None:
-    """A fake merged prefix: .json stats, a version-1 .idx header (documents + 1 document indices) and a .bin."""
-    idx_docs = docs if idx_docs is None else idx_docs
-    header = b"MMIDIDX\x00\x00" + struct.pack("<Q", 1) + struct.pack("<B", code) + struct.pack("<Q", idx_docs) \
-        + struct.pack("<Q", idx_docs + 1)
-    _write(Path(str(prefix) + ".idx"), header + b"\0" * 16)
-    _write(Path(str(prefix) + ".bin"), b"\0" * (pool_tokenize.ITEMSIZE[code] * (tokens if bin_tokens is None else bin_tokens)))
-    _write(Path(str(prefix) + ".json"), json.dumps({"docs": docs, "tokens": tokens, "bytes": nbytes}).encode())
+def test_pool_layout():
+    # two clusters: 1 with three 1000-document files (the first cut at row 812), 2 with one small file
+    ops = [{"source": 1, "src": f"s{i}", "lo": 812 if i == 0 else 0, "hi": 25_000, "docs": 10, "bytes": 10 ** 9} for i in range(3)]
+    ops.append({"source": 2, "src": "t0", "lo": 0, "hi": 9, "docs": 9, "bytes": 100})
+    plan = {"ops": ops, "sources": {"1": {"dir": "cluster_01", "train_bytes": 3 * 10 ** 9, "bytes_per_token": 4.0},
+                                    "2": {"dir": "cluster_02", "train_bytes": 100, "bytes_per_token": 4.0}}}
+    one = pool_tokenize.train_prefixes(plan, 0)
+    assert [(c, [r for r, _ in v]) for c, v in one.items()] == [("2", ["clusters/cluster_02-00"]), ("1", ["clusters/cluster_01-00"])]
+    cut = pool_tokenize.train_prefixes(plan, 2.5)["1"]  # ~1 GB of tokens per file
+    assert [(r, [o["src"] for o in x]) for r, x in cut] == [("clusters/cluster_01-00", ["s0", "s1"]), ("clusters/cluster_01-01", ["s2"])]
+    jobs = pool_tokenize.jobs_of(ops[:2], "text")
+    assert jobs == [("s0", "text", 812, 10_000), ("s0", "text", 10_000, 20_000), ("s0", "text", 20_000, 25_000),
+                    ("s1", "text", 0, 10_000), ("s1", "text", 10_000, 20_000), ("s1", "text", 20_000, 25_000)]
 
 
-def test_pool_tokenize_checks():
+def test_pool_train_data():
+    domains = {"clusters": {"1": {"tokens": 400, "shards": [{"prefix": "clusters/a", "tokens": 300}, {"prefix": "clusters/b", "tokens": 100}]},
+                            "2": {"tokens": 50, "shards": [{"prefix": "clusters/c", "tokens": 50}]}}}
+    assert pool_tokenize.train_data(domains, "/r", {"1": 0.6, "2": 0.4}) == "0.45 /r/clusters/a 0.15 /r/clusters/b 0.4 /r/clusters/c"
+    assert pool_tokenize.train_data(domains, "/r", {"1": 1.0, "2": 0.0}) == "0.75 /r/clusters/a 0.25 /r/clusters/b"
+
+
+def test_pool_needs_a_finished_pool_text():
     with tempfile.TemporaryDirectory() as d:
-        p = Path(d) / "clusters" / "cluster_01"
-        write_prefix(p, docs=10, tokens=300, nbytes=1000)
-        assert pool_tokenize.idx_header(str(p) + ".idx") == {"dtype_code": 4, "itemsize": 4, "sequence_count": 10,
-                                                             "document_count": 11}
-        assert pool_tokenize.check_prefix(str(p), 10, 1000) == []
-        assert pool_tokenize.check_prefix(str(p), 10, 1000, tokens=300) == []
-        assert "planned 11" in pool_tokenize.check_prefix(str(p), 11, 1000)[0]
-        assert "the pieces hold 301" in pool_tokenize.check_prefix(str(p), 10, 1000, tokens=301)[0]
-        write_prefix(p, docs=10, tokens=300, nbytes=1000, bin_tokens=299)           # truncated .bin
-        assert any(".bin" in x for x in pool_tokenize.check_prefix(str(p), 10, 1000))
-        write_prefix(p, docs=10, tokens=300, nbytes=1000, idx_docs=9)               # .idx from another merge
-        assert any(".idx" in x for x in pool_tokenize.check_prefix(str(p), 10, 1000))
-        write_prefix(p, docs=10, tokens=300, nbytes=1000, code=8)                   # uint16: 2 bytes per token
-        assert pool_tokenize.check_prefix(str(p), 10, 1000) == []
-        os.remove(str(p) + ".bin")
-        assert pool_tokenize.check_prefix(str(p), 10, 1000) == [f"{p}.bin missing"]
-
-        # pieces: complete ones are summed, a piece without .json is incomplete
-        pieces = Path(d) / "train" / "cluster_01"
-        write_prefix(pieces / "e0_a", docs=6, tokens=100, nbytes=600)
-        write_prefix(pieces / "e0_b-rg00000-00003", docs=4, tokens=80, nbytes=400)
-        s = pool_tokenize.piece_stats(str(pieces))
-        assert (s["pieces"], s["docs"], s["bytes"], s["tokens"], s["incomplete"]) == (2, 10, 1000, 180, 0)
-        os.remove(pieces / "e0_a.json")
-        assert pool_tokenize.piece_stats(str(pieces))["incomplete"] == 1
-        assert pool_tokenize.piece_stats(str(Path(d) / "nothing"))["pieces"] == 0
-
-
-def test_pool_tokenize_order_and_disk():
-    plan = {"sources": {"1": {"train_bytes": 100, "bytes_per_token": 4.0}, "2": {"train_bytes": 900, "bytes_per_token": 4.0},
-                        "3": {"train_bytes": 500, "bytes_per_token": 5.0}}}
-    assert pool_tokenize.order(plan, None) == ["2", "3", "1"]  # largest first
-    assert pool_tokenize.order(plan, [1, 3]) == ["3", "1"]
-    try:
-        pool_tokenize.order(plan, [4])
-        raise AssertionError("unknown source accepted")
-    except SystemExit:
-        pass
-    s = plan["sources"]["2"]
-    assert pool_tokenize.need_bytes(s, 0) == int(2 * 225 * 4 * 1.05)
-    assert pool_tokenize.need_bytes(s, 10 ** 9) == 0
-
-
-def test_pool_tokenize_refuses_a_mix_plan():
-    with tempfile.TemporaryDirectory() as d:
-        (Path(d) / "plan.json").write_text(json.dumps({"mode": "mix"}))
-        try:
-            pool_tokenize.load_plan(d)
-            raise AssertionError("mix plan accepted")
-        except SystemExit as e:
-            assert "not a pool plan" in str(e)
-        (Path(d) / "plan.json").write_text(json.dumps({"mode": "pool"}))
-        try:
-            pool_tokenize.load_plan(d)
-            raise AssertionError("pool text without _DONE accepted")
-        except SystemExit as e:
-            assert "_DONE" in str(e)
-        assert pool_tokenize.load_plan(d, require_done=False)["mode"] == "pool"
-
-
-def make_pool_tokenized(text: Path, tok: Path, *, merged_off: int = 0):
-    plan = {
-        "fingerprint": "p" * 16, "mode": "pool",
-        "ops": [
-            {"source": 1, "dst": "train/cluster_01/e0_a.parquet", "docs": 10, "bytes": 1000},
-            {"source": 2, "dst": "train/cluster_02/e0_b.parquet", "docs": 5, "bytes": 1200},
-        ],
-        "sources": {
-            "1": {"dir": "cluster_01", "group": "g1", "weight": None, "reference_weight": 0.25, "bytes_per_token": 4.0,
-                  "passes": 1},
-            "2": {"dir": "cluster_02", "group": "g1", "weight": None, "reference_weight": 0.75, "bytes_per_token": 4.0,
-                  "passes": 1},
-        },
-        "val": {"all": {"path": "val/all/val.parquet", "docs": 3, "bytes": 90},
-                "groups": [{"slug": "g1", "path": "val/g1/val.parquet", "docs": 4, "bytes": 120}]},
-        "requirements": {},
-    }
-    text.mkdir(parents=True, exist_ok=True)
-    (text / "plan.json").write_text(json.dumps(plan))
-    entries = [
-        {"input": str(text / "train/cluster_01/e0_a.parquet"), "prefix": str(tok / "train/cluster_01/e0_a"),
-         "docs": 10, "tokens": 250, "bytes": 1000},
-        {"input": str(text / "train/cluster_02/e0_b.parquet"), "prefix": str(tok / "train/cluster_02/e0_b"),
-         "docs": 5, "tokens": 300, "bytes": 1200},
-        {"input": str(text / "val/all/val.parquet"), "prefix": str(tok / "val/all/val"), "docs": 3, "tokens": 25, "bytes": 90},
-        {"input": str(text / "val/g1/val.parquet"), "prefix": str(tok / "val/g1/val"), "docs": 4, "tokens": 30, "bytes": 120},
-    ]
-    tok.mkdir(parents=True, exist_ok=True)
-    manifest = {"tokenizer": {"name_or_path": "tok", "vocab_size": 128256, "eos": ["</s>", 2]}, "files": entries}
-    (tok / "manifest_0123abcd.json").write_text(json.dumps(manifest))
-    write_prefix(tok / "clusters" / "cluster_01", docs=10, tokens=250 + merged_off, nbytes=1000)
-    write_prefix(tok / "clusters" / "cluster_02", docs=5, tokens=300, nbytes=1200)
-
-
-def test_report_pool():
-    with tempfile.TemporaryDirectory() as d:
-        text, tok = Path(d) / "text", Path(d) / "tok"
-        make_pool_tokenized(text, tok)
-        rep = report_tokenized.report(str(text), str(tok), "llama3")
-        assert rep["ok"], rep["problems"]
-        assert rep["mode"] == "pool" and rep["train"]["tokens"] == 550 and set(rep["train"]["merged"]) == {"1", "2"}
-        assert rep["sources"]["2"]["prefix"] == f"{tok}/clusters/cluster_02"
-        assert rep["env"]["TRAIN_DATA_M1"] == f"0.25 {tok}/clusters/cluster_01 0.75 {tok}/clusters/cluster_02"
-        assert "TRAIN_DATA" not in rep["env"]
-        report_tokenized.print_report(rep)
-        # a merged prefix that disagrees with its pieces, then a missing one
-        make_pool_tokenized(text, tok, merged_off=1)
-        rep = report_tokenized.report(str(text), str(tok), "llama3")
-        assert not rep["ok"] and any("clusters/cluster_01 has" in p for p in rep["problems"])
-        os.remove(tok / "clusters" / "cluster_02.json")
-        rep = report_tokenized.report(str(text), str(tok), "llama3")
-        assert any("clusters/cluster_02.json missing" in p for p in rep["problems"])
+        for mode, done, ok in (("pool", False, False), ("mix", True, False), ("pool", True, True)):
+            (Path(d) / "plan.json").write_text(json.dumps({"mode": mode}))
+            if done:
+                (Path(d) / "_DONE").write_text("{}")
+            try:
+                pool_tokenize.load_plan(d)
+                assert ok, (mode, done)
+            except SystemExit:
+                assert not ok, (mode, done)
 
 
 def test_check_download():
     with tempfile.TemporaryDirectory() as d:
-        root = Path(d)
-        a, b, readme = b"parquet-a", b"parquet-b" * 3, b"# readme"
-        _write(root / "cluster_id=1" / "train-0.parquet", a)
-        _write(root / "cluster_id=2" / "train-0.parquet", b)
-        _write(root / "README.md", readme)  # outside the checked directories
+        root, remote = Path(d) / "local", Path(d) / "remote"
+        a, b = b"parquet-a", b"parquet-b" * 3
+        files = {"cluster_id=1/train-0.parquet": a, "cluster_id=2/train-0.parquet": b}
+        for rel, data in files.items():
+            _write(remote / rel, data)
         listing = {"cluster_id=1/train-0.parquet": {"size": len(a), "sha256": hashlib.sha256(a).hexdigest()},
-                   "cluster_id=2/train-0.parquet": {"size": len(b),
-                                                    "git_sha1": hashlib.sha1(b"blob %d\0" % len(b) + b).hexdigest()}}
+                   "cluster_id=2/train-0.parquet": {"size": len(b), "git_sha1": hashlib.sha1(b"blob %d\0" % len(b) + b).hexdigest()}}
         regex = r"^cluster_id=\d+$"
+        _write(root / "README.md", b"outside the checked directories")
+        assert len(check_download.check(str(root), listing, regex, 2)) == 2            # both missing
+        _write(root / "cluster_id=2" / "train-0.parquet", b"short")                    # an interrupted transfer
+        check_download.download(str(root), listing, lambda p: (remote / p).as_uri(), 2)
         assert check_download.check(str(root), listing, regex, 2) == []
+        assert (root / "cluster_id=2" / "train-0.parquet").read_bytes() == b
         _write(root / "cluster_id=1" / "train-1.parquet.aria2", b"x")
-        _write(root / "cluster_id=2" / "train-0.parquet", b"parquet-B" * 3)        # same size, other content
-        listing["cluster_id=3/train-0.parquet"] = {"size": 1, "sha256": "0" * 64}
+        _write(root / "cluster_id=2" / "train-0.parquet", b"parquet-B" * 3)            # same size, other content
         problems = "\n".join(check_download.check(str(root), listing, regex, 2))
-        for needle in ("interrupted download (aria2c control file): cluster_id=1/train-1.parquet.aria2",
-                       "git_sha1 mismatch: cluster_id=2/train-0.parquet", "missing directory: cluster_id=3",
-                       "missing: cluster_id=3/train-0.parquet"):
-            assert needle in problems, needle
-        assert "mismatch" not in "\n".join(check_download.check(str(root), listing, regex, 2, hash_files=False))
+        assert "aria2c control file): cluster_id=1/train-1.parquet.aria2" in problems
+        assert "hash mismatch: cluster_id=2/train-0.parquet" in problems
+        assert "hash mismatch" not in "\n".join(check_download.check(str(root), listing, regex, 2, hash_files=False))
     assert check_download._next_link('<https://x/api?cursor=a>; rel="next"') == "https://x/api?cursor=a"
     assert check_download._next_link("") is None
 

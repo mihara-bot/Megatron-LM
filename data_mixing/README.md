@@ -18,46 +18,38 @@ Two kinds of output:
 ## The pool: the whole ClimbMix per cluster (`climbmix_pool`, Polaris)
 
 - **Content:** every cluster's stream minus the v1 head validation documents (`val/all` = v1 `val_all`) and
-  minus its last 5M tokens (`val/<group>`, the same sets as m1_200b). About 347.4B Llama-3 tokens, each
-  document once, in stream order: the first `train_docs_50B` documents of each cluster prefix are the v1 50B
-  training documents.
-- **Source:** `gvlassis/ClimbMix` at commit `15905979e830` (2025-05-11), 3313 parquet files, 962.8 GB, downloaded
-  with `hfd.sh` through hf-mirror.com. `check` compares every file's size and sha256 with the repository listing;
-  `plan` then checks every cluster's rows and text bytes against the reference, i.e. the same download as orion's.
-- **Disk** (`/fast` is shared; look at `df -h /fast` first):
-  - `SRC` (the download): 963 GB.
-  - `TEXT` (the pool text): whole source files are **hard links** into `SRC` (`build --link`), so only the cut
-    files and the validation sets take space (~1 GB). Deleting `SRC` alone frees nothing while `TEXT` exists.
-  - `OUT` per family: ~1.39 TB at 4 bytes/token (Llama-3 and Qwen3 vocabularies need int32). `pool_tokenize.py`
-    tokenizes and merges one cluster at a time, largest first, and deletes its pieces once the merged prefix
-    passes its checks, so the transient is one cluster (c12: ~0.3 TB pieces + ~0.3 TB merged), not the pool.
-    It stops before a cluster that would leave less than `MIN_FREE_GB` (100) free.
-  - After every needed family is tokenized, `SRC` and `TEXT/train` together can be deleted (~963 GB); the text is
-    reproducible from the pinned revision, should another tokenizer be needed later.
+  minus its last 5M tokens (`val/<group>`, the same sets as m1_200b). About 347.4B Llama-3 tokens, each document
+  once, in stream order: a cluster starts with its v1 50B training documents.
+- **Source:** `gvlassis/ClimbMix` at commit `15905979e830` (2025-05-11), 3313 parquet files, 962.8 GB.
+- **`STORAGE=disk` or `STORAGE=s3`** says where the download and the tokenized data live. The steps are the same:
+
+| | `disk` | `s3` (Polaris object store, your own prefix) |
+|---|---|---|
+| download | `hfd.sh`, then size + hash of every file | streamed from hf-mirror into the bucket, hashed on the way and again after |
+| `/fast` needed | ~963 GB + ~1.4 TB per family | ~0.5 GB (plan and validation text) + what a run fetches |
+| clusters | one prefix each | shards of at most 80 GB |
+| training | reads `OUT` directly | `fetch` copies a part to `/fast` first |
 
 ```bash
 cd Megatron-LM && source /fast/users/zhuangxinlin/envs/megatron/bin/activate
-mkdir -p /fast/users/$USER/runs
-# 1. login host (needs internet; resumable: run it again after an interruption), then sizes + sha256 of every file
-nohup bash data_mixing/pool_polaris.sh download > /fast/users/$USER/runs/climbmix-download.log 2>&1 &
-# 2. CPU jobs
-STEP=test sbatch data_mixing/pool_polaris.sbatch                               # tests, minutes
-STEP=text sbatch --job-name=pool-text data_mixing/pool_polaris.sbatch          # plan + build --link + verify
-FAMILY=llama3 bash data_mixing/pool_polaris.sh dry_run                         # order and disk estimate, instant
-FAMILY=llama3 STEP=tok sbatch --job-name=pool-llama3 data_mixing/pool_polaris.sbatch   # tokenize + report
-FAMILY=qwen3  STEP=tok sbatch --job-name=pool-qwen3  data_mixing/pool_polaris.sbatch   # when the disk allows
+export STORAGE=s3
+STEP=download sbatch --cpus-per-task=32 --mem=64G --job-name=pool-download data_mixing/pool_polaris.sbatch
+STEP=text sbatch --job-name=pool-text data_mixing/pool_polaris.sbatch                  # plan + build + verify
+FAMILY=llama3 STEP=tok sbatch --job-name=pool-llama3 data_mixing/pool_polaris.sbatch   # ~2.5 h on 128 CPUs
+FAMILY=llama3 TOKENS=1e9 bash data_mixing/pool_polaris.sh fetch     # first 1B tokens of every cluster, ~80 GB
 ```
 
-- **Output (`OUT`):** `clusters/cluster_XX.{bin,idx,json}` (one prefix per cluster), `val/all/val`,
-  `val/<group>/val`, `manifest_*.json` (one per tokenize run), `report.json`.
-- **Checks** (`report`): every planned file tokenized with exactly its documents and bytes; every cluster prefix
-  holds its pieces' documents and tokens; `val/all` byte-identical to the v1 tokenized `val_all`.
-  `pool_tokenize.py` already checked each prefix's `.idx` header and `.bin` size before deleting the pieces.
-- **Training:** `report` prints `TRAIN_DATA` for the m1 mixture (`"w1 $DATA_ROOT/clusters/cluster_01 ..."`, the m1
-  token shares) and the validation sets. BlendedDataset reads a cluster more than once when the mixture asks
-  for more than it holds (m1 at 200B: c15 ~3.3 passes, ~23B repeated tokens, as in m1_200b).
-- **Resuming:** every step can be re-run. `pool_tokenize.py` skips clusters whose prefix passes its checks and
-  resumes an interrupted cluster from its finished pieces. `SOURCES=14,15` limits a run to some clusters.
+- **No second copy of the text.** `plan.json` holds row ranges of the source files; `pool_tokenize.py` reads them
+  there and writes each final prefix directly, in stream order. `build` writes only the validation sets.
+- **Output (`OUT`):** `clusters/cluster_XX-NN`, `val/all/val`, `val/<group>/val`, `manifest_pool.json` (for
+  `check_tokenizer.py`) and `domains.json` (per cluster: group, m1 weight, tokens, shards).
+- **Checks:** `plan` compares every cluster's rows and bytes with the reference; every prefix must hold exactly the
+  planned documents and bytes; `val/all` must be byte-identical to the tokenized v1 `val_all`, before any cluster starts.
+- **Training:** a local `OUT` (or a fetched copy) has `train_data_m1.txt`, the m1 mixture as `TRAIN_DATA`, and
+  `valid_sets.tsv` for `VALID_SETS`. Any other mixture is another set of weights over the same prefixes.
+- **Fetched pools are nested:** `TOKENS=1e9` holds the first documents of `TOKENS=2e9`. A cluster smaller than
+  `TOKENS` is taken whole. BlendedDataset repeats a cluster when the mixture asks for more than it holds.
+- **Resuming:** run the same step again. On disk, `tok` and `fetch` stop before leaving less than `MIN_FREE_GB` (100).
 
 ## The first mix: `climbmix_m1_200b`
 
@@ -242,12 +234,10 @@ losses are comparable.
 
 ```bash
 python data_mixing/tests/test_mixlib.py         # stdlib: plans vs a brute-force reading (mix and pool), frozen numbers
-python data_mixing/tests/test_polaris_tools.py  # stdlib: verify_files, report_tokenized (mix, pool), pool_tokenize
-                                                #   checks, check_download
-python data_mixing/tests/test_parquet_e2e.py    # pyarrow + numpy: plan/build/verify/resume on synthetic parquet,
-                                                #   mix and pool (hard links, same validation sets)
-DM_TOKENIZER=/path/to/tokenizer python data_mixing/tests/test_parquet_e2e.py   # + tokenize/merge/report (mix);
-                                                #   pool_tokenize read back token by token, resume, disk stop (pool)
+python data_mixing/tests/test_polaris_tools.py  # stdlib: verify_files, report_tokenized, check_download, pool layout
+python data_mixing/tests/test_parquet_e2e.py    # pyarrow + numpy: plan/build/verify/resume on synthetic parquet
+DM_TOKENIZER=/path/to/tokenizer python data_mixing/tests/test_parquet_e2e.py   # + tokenize, compared with ladder/data
+# DM_S3_ROOT=s3://bucket/users/<you>/dev/<new name> also runs the pool part on the object store
 ```
 
 On Polaris, `FAMILY=llama3 sbatch data_mixing/test_polaris.sbatch` (or `STEP=test sbatch
