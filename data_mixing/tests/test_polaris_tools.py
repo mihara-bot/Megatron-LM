@@ -23,6 +23,7 @@ import check_download  # noqa: E402
 import objective  # noqa: E402
 import pool_tokenize  # noqa: E402
 import pool_weights  # noqa: E402
+import regmix  # noqa: E402
 import report_tokenized  # noqa: E402
 import verify_files  # noqa: E402
 
@@ -217,7 +218,8 @@ def test_objective():
 
 
 def test_mix_sweep_task():
-    """One array task of mix_sweep.sh with a fake train.sh: a preempted run (exit 0, not at its end) is not marked done."""
+    """Jobs of mix_sweep.sh with a fake train.sh: a preempted run (exit 0, not at its end) stops the job and is resumed;
+    a failed run does not stop the others."""
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
         (root / "data_mixing").mkdir()
@@ -228,25 +230,49 @@ def test_mix_sweep_task():
         _write(root / "ladder/train.sh", b"""
 C=$OUT_ROOT/runs/$RUN/ckpt/main; F=$C/latest_checkpointed_iteration.txt
 if [ -f $F ] && [ $(cat $F) -ge 4000 ]; then echo "$RUN already reached iteration 4000; nothing to do"; exit 0; fi
+if [ "$RUN" = mix_bad ] && [ "${DRY_RUN:-0}" != 1 ]; then exit 7; fi
 if [ "${DRY_RUN:-0}" = 1 ]; then echo "== run $OUT_ROOT/runs/$RUN, mode stable (main), target iteration 4000, 1 x 1 GPUs"; exit 0; fi
 mkdir -p $C; echo "$RUN $LR $SEED $CONFIG $TRAIN_DATA" >> $OUT_ROOT/trained; echo $STOP_AT > $F
 """)
         _write(root / "list.jsonl", json.dumps({"name": "m1", "groups": "m1", "lr": "1e-3", "seed": 1}).encode() + b"\n"
                + json.dumps({"name": "x-y", "groups": {"education": 1}, "lr": "3e-3", "seed": 7}).encode() + b"\n")
 
-        def task(stop_at: int) -> None:
-            env = {**os.environ, "PATH": f"{root}/bin:{os.environ['PATH']}", "SLURM_ARRAY_TASK_ID": "1", "MIX_LIST": str(root / "list.jsonl"),
-                   "OUT_ROOT": str(root / "out"), "POOL": "/p", "STOP_AT": str(stop_at)}
-            r = subprocess.run(["bash", "data_mixing/mix_sweep.sh"], cwd=root, env=env, capture_output=True, text=True)
-            assert r.returncode == 0, r.stderr
+        with open(root / "list.jsonl", "a") as f:
+            f.write(json.dumps({"name": "bad", "groups": {"education": 1}, "lr": "3e-3", "seed": 7}) + "\n")
+            f.write(json.dumps({"name": "last", "groups": {"education": 1}, "lr": "3e-3", "seed": 7}) + "\n")
 
-        run = root / "out/runs/mix_x-y"
-        task(1600)                                     # preempted after the first checkpoint
-        assert not (run / "DONE").exists() and (run / "ckpt").exists()
-        task(4000)                                     # resumed to the end
-        assert (run / "DONE").exists() and not (run / "ckpt").exists()
-        task(4000)                                     # submitted again: nothing is trained
-        assert (root / "out/trained").read_text().splitlines() == ["mix_x-y 3e-3 7 llama3_mix 0.5 /p/a 0.5 /p/b"] * 2
+        def task(stop_at: int, rc: int = 0, **env) -> str:
+            env = {**os.environ, "PATH": f"{root}/bin:{os.environ['PATH']}", "MIX_LIST": str(root / "list.jsonl"),
+                   "OUT_ROOT": str(root / "out"), "POOL": "/p", "STOP_AT": str(stop_at), **env}
+            r = subprocess.run(["bash", "data_mixing/mix_sweep.sh"], cwd=root, env=env, capture_output=True, text=True)
+            assert r.returncode == rc, r.stdout + r.stderr
+            return r.stdout
+
+        runs, odd = root / "out/runs", {"MIX_TASK": "1", "MIX_TASKS": "2"}     # lines 2 and 4: x-y, last
+        assert "preempted" in task(1600, **odd)                                 # after the first checkpoint of x-y
+        assert not (runs / "mix_x-y/DONE").exists() and (runs / "mix_x-y/ckpt").exists() and not (runs / "mix_last").exists()
+        task(4000, **odd)                                                       # the requeued job finishes both
+        assert (runs / "mix_x-y/DONE").exists() and (runs / "mix_last/DONE").exists() and not (runs / "mix_x-y/ckpt").exists()
+        task(4000, **odd)                                                       # submitted again: nothing is trained
+        trained = (root / "out/trained").read_text().splitlines()
+        assert trained == ["mix_x-y 3e-3 7 llama3_mix 0.5 /p/a 0.5 /p/b"] * 2 + ["mix_last 3e-3 7 llama3_mix 0.5 /p/a 0.5 /p/b"]
+        assert "line 3 FAILED" in task(4000, rc=1, MIX_TASK="2", MIX_TASKS="4")
+        task(4000, SLURM_ARRAY_TASK_ID="3")                                     # an old-style job: exactly its own line
+
+
+def test_regmix_sample():
+    with tempfile.TemporaryDirectory() as d:
+        a, b = Path(d) / "a.jsonl", Path(d) / "b.jsonl"
+        for out in (a, b):
+            regmix.main(["sample", "--n", "64", "--lr", "3e-3", "--out", str(out)])
+        assert a.read_text() == b.read_text()                       # reproducible
+        rows = [json.loads(x) for x in a.read_text().splitlines()]
+        assert len({r["name"] for r in rows}) == 64
+        for r in rows:
+            assert set(r["groups"]) == set(regmix.m1_groups()) and abs(sum(r["groups"].values()) - 1) < 1e-3
+        for g in regmix.m1_groups():                                # every group is covered on both sides of its equal share
+            w = [r["groups"][g] for r in rows]
+            assert min(w) < 0.06 and max(w) > 0.2, g
 
 
 def test_pool_needs_a_finished_pool_text():

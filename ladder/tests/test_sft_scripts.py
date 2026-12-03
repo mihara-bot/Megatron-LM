@@ -274,7 +274,8 @@ def test_train_sft_plan(tmp_path, sft_data, env, head, run, suffix):
     assert flag(cmd, "--load") == flag(cmd, "--save") == f"{tmp_path}/sft/{run}_tpp100_sft_omi2_500k_ep10{suffix}/ckpt"
     assert flag(cmd, "--global-batch-size") == "312"            # 8 GPUs: 315.43 -> 39 x 8
     assert flag(cmd, "--train-iters") == str(5000000 // 312)
-    assert flag(cmd, "--save-interval") == str(500000 // 312)
+    assert flag(cmd, "--save-interval") == flag(cmd, "--save-retain-interval") == str(500000 // 312)
+    assert "--exit-signal-handler" in cmd                       # a preempted run saves before it exits
     assert float(flag(cmd, "--lr")) == pytest.approx(2.8e-3 / 3, rel=1e-5)
     for f in ("--use-varlen-dataset", "--calculate-per-token-loss", "--no-create-attention-mask-in-dataloader"):
         assert f in cmd

@@ -19,7 +19,8 @@
 #             pretraining LR / 3, 3% linear warmup, cosine to 0
 #   batch     the pipeline steps over 32 packed 4096-token rows (~315 examples); here the global batch counts
 #             examples (online packing, dp_balanced) and defaults to stats.json's match for this DP size
-#   one checkpoint per epoch, all kept; pass@k is computed offline on them (export.sh, eval.sh)
+#   one checkpoint per epoch, all kept (plus the one a preempted job saves on its SIGTERM, deleted by the next save);
+#   pass@k is computed offline on them (export.sh, eval.sh)
 # Different: the sampling order inside a step and the packing (online, balanced over DP ranks).
 # Added: a validation loss on the held-out split when $SFT_DATA_DIR/valid.parquet exists (prepare_sft_data.py
 # --output-name valid); the pipeline logged none. It reads no training data and changes nothing in training.
@@ -150,6 +151,10 @@ ARGS=(
     --load "$SFT_DIR/ckpt"
     --save "$SFT_DIR/ckpt"
     --save-interval "$EPOCH_ITERS"
+    # On SIGTERM (Slurm preemption, time limit, scancel) save at the current iteration and exit, as ladder/train.sh
+    # does; the next save deletes that checkpoint, so only the epoch checkpoints and the last one stay.
+    --exit-signal-handler
+    --save-retain-interval "$EPOCH_ITERS"
     --ckpt-format torch_dist
     --log-interval 10
     --log-throughput
@@ -205,6 +210,8 @@ DATASETS_CACHE=$(python ladder/sft/datasets_cache.py --root "${HF_DATASETS_CACHE
     "${PARQUETS[@]}")
 export HF_DATASETS_CACHE=$DATASETS_CACHE
 
+# Seconds the ranks get to save after a SIGTERM, below the idle QoS's 120 s to SIGKILL (see ladder/train.sh).
+export TORCH_ELASTIC_SHUTDOWN_TIMEOUT=${TORCH_ELASTIC_SHUTDOWN_TIMEOUT:-100}
 exec python -m torch.distributed.run \
     --nnodes "$NNODES" --node-rank "$NODE_RANK" --nproc-per-node "$GPUS_PER_NODE" \
     --master-addr "$MASTER_ADDR" --master-port "$MASTER_PORT" \

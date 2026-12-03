@@ -33,7 +33,7 @@ export SFT_TOKENS_PER_RANK=${SFT_TOKENS_PER_RANK:-16384}
 # step); pass@k stays offline (export + eval below). SFT_EVAL=0 turns it off, SFT_EVAL=1 requires it.
 # Idle resources (ladder/launch/slurm.sbatch, QoS): --qos=polaris_idle has no per-user GPU cap but starts only on free
 # nodes and can be preempted at any time; a preempted job is requeued and starts over, which every step survives:
-# train resumes from its latest epoch checkpoint (losing < 1602 iterations), export keeps the exports that passed
+# train saves when it is preempted and resumes there, export keeps the exports that passed
 # their check, eval skips the models with a summary.json (redoing the one it was on).
 #   IDLE=0 (default) standard QoS | 1 or all: every step | a comma list of train, export, eval (e.g. IDLE=eval)
 IDLE=${IDLE:-0}
