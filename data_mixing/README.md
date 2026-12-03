@@ -35,7 +35,7 @@ cd Megatron-LM && source /fast/users/zhuangxinlin/envs/megatron/bin/activate
 export STORAGE=s3
 STEP=download sbatch --cpus-per-task=32 --mem=64G --job-name=pool-download data_mixing/pool_polaris.sbatch
 STEP=text sbatch --job-name=pool-text data_mixing/pool_polaris.sbatch                  # plan + build + verify
-FAMILY=llama3 STEP=tok sbatch --job-name=pool-llama3 data_mixing/pool_polaris.sbatch   # ~2.5 h on 128 CPUs
+FAMILY=llama3 STEP=tok sbatch --job-name=pool-llama3 data_mixing/pool_polaris.sbatch   # ~4 h on 64 CPUs
 FAMILY=llama3 TOKENS=1e9 bash data_mixing/pool_polaris.sh fetch     # first 1B tokens of every cluster, ~80 GB
 ```
 
@@ -46,7 +46,12 @@ FAMILY=llama3 TOKENS=1e9 bash data_mixing/pool_polaris.sh fetch     # first 1B t
 - **Checks:** `plan` compares every cluster's rows and bytes with the reference; every prefix must hold exactly the
   planned documents and bytes; `val/all` must be byte-identical to the tokenized v1 `val_all`, before any cluster starts.
 - **Training:** a local `OUT` (or a fetched copy) has `train_data_m1.txt`, the m1 mixture as `TRAIN_DATA`, and
-  `valid_sets.tsv` for `VALID_SETS`. Any other mixture is another set of weights over the same prefixes.
+  `valid_sets.tsv` for `VALID_SETS` (with `VAL_GROUPS=1`). Any other mixture is another set of weights over the same prefixes.
+- **Other mixtures:** `pool_weights.py` turns weights for the 8 groups into `TRAIN_DATA` (within a group, clusters keep
+  their m1 proportions) and checks how often a run of `--train-tokens` reads each cluster:
+  `export TRAIN_DATA="$(python data_mixing/pool_weights.py --pool DIR --train-tokens 2e9 --groups '{"education": 0.4, "computing": 0.6}')"`.
+- **Objective of a mixture:** `python data_mixing/objective.py --pool DIR logs/*.out` reads the training logs and prints,
+  per run, the mean loss over the 8 groups (primary), the cluster-weighted mean (robustness check) and bits per byte.
 - **Fetched pools are nested:** `TOKENS=1e9` holds the first documents of `TOKENS=2e9`. A cluster smaller than
   `TOKENS` is taken whole. BlendedDataset repeats a cluster when the mixture asks for more than it holds.
 - **Resuming:** run the same step again. On disk, `tok` and `fetch` stop before leaving less than `MIN_FREE_GB` (100).

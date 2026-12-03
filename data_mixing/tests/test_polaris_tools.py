@@ -18,7 +18,9 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
 import check_download  # noqa: E402
+import objective  # noqa: E402
 import pool_tokenize  # noqa: E402
+import pool_weights  # noqa: E402
 import report_tokenized  # noqa: E402
 import verify_files  # noqa: E402
 
@@ -149,6 +151,67 @@ def test_pool_train_data():
                             "2": {"tokens": 50, "shards": [{"prefix": "clusters/c", "tokens": 50}]}}}
     assert pool_tokenize.train_data(domains, "/r", {"1": 0.6, "2": 0.4}) == "0.45 /r/clusters/a 0.15 /r/clusters/b 0.4 /r/clusters/c"
     assert pool_tokenize.train_data(domains, "/r", {"1": 1.0, "2": 0.0}) == "0.75 /r/clusters/a 0.25 /r/clusters/b"
+
+
+def test_pool_weights():
+    ref = json.loads((HERE.parent / "configs/climbmix_v1_m1_reference.json").read_text())["clusters"]
+    grp = {str(c): g["slug"] for g in json.loads((HERE.parent / "configs/climbmix_groups_v1.json").read_text())["groups"] for c in g["clusters"]}
+    domains = {"total_clusters": 20, "clusters": {c: {"group": grp[c], "m1_weight": r["weight"], "tokens": 10 ** 9,
+                                                      "shards": [{"prefix": f"clusters/cluster_{int(c):02d}", "tokens": 10 ** 9}]}
+                                                  for c, r in ref.items()}}
+    m1 = pool_weights.cluster_weights(domains, None)
+    assert all(abs(m1[c] - r["weight"]) < 1e-12 for c, r in ref.items())
+    w = pool_weights.cluster_weights(domains, {"education": 3, "business": 1})  # not normalized; the other groups get none
+    assert abs(sum(w.values()) - 1) < 1e-12 and abs(w["5"] - 0.25) < 1e-12 and w["12"] == 0
+    assert abs(sum(w[c] for c in "1234") - 0.75) < 1e-12 and abs(w["1"] / w["4"] - ref["1"]["weight"] / ref["4"]["weight"]) < 1e-12
+    for bad in ({"educatoin": 1}, {"education": -1, "business": 2}, {"education": 0}, {}):
+        try:
+            pool_weights.cluster_weights(domains, bad)
+            raise AssertionError(bad)
+        except ValueError:
+            pass
+    with tempfile.TemporaryDirectory() as d:
+        (Path(d) / "domains.json").write_text(json.dumps(domains))
+        args = ["--pool", d, "--groups", '{"business": 1}', "--train-tokens"]
+        pool_weights.main(args + ["4e9"])
+        try:
+            pool_weights.main(args + ["5e9"])
+            raise AssertionError("5 passes accepted")
+        except SystemExit as e:
+            assert "cluster 5 (business) 5.0x" in str(e)
+
+
+def test_objective():
+    with tempfile.TemporaryDirectory() as d:
+        pool = Path(d) / "pool"
+        val = {"all": {"prefix": "val/all/val"}, "g1": {"prefix": "val/g1/val"}, "g2": {"prefix": "val/g2/val"}}
+        _write(pool / "domains.json", json.dumps({"clusters": {"1": {"group": "g1"}, "2": {"group": "g2"}, "3": {"group": "g2"},
+                                                               "4": {"group": "g2"}}, "val": val}).encode())
+        _write(pool / "val/g1/val.json", json.dumps({"tokens": 100, "bytes": 400}).encode())
+        _write(pool / "val/g2/val.json", json.dumps({"tokens": 100, "bytes": 500}).encode())
+
+        def log(name, run, evals):
+            lines = [f"== run /x/runs/{run}, mode stable (main), target iteration 20, 1 x 8 GPUs"]
+            for it, d_ in evals.items():
+                lines += [f" validation-{k} loss at iteration {it} | lm loss value: {v:.6E} | lm loss PPL: 1.0E+01 | " for k, v in d_.items()]
+            _write(Path(d) / name, "\n".join(lines).encode())
+            return str(Path(d) / name)
+
+        a = log("a.out", "A", {10: {"all": 3.0, "g1": 2.0, "g2": 4.0}, 20: {"all": 2.9, "g1": 1.0}})   # stopped during the second eval
+        a2 = log("a2.out", "A", {20: {"g2": 3.0}})                                                      # the resumed job finished it
+        b = log("b.out", "B", {20: {"all": 2.5, "g1": 1.5, "g2": 2.0}})
+        with open(b, "a") as f:
+            f.write("\n validation-g1 loss at iteration 200 on test set | lm loss value: 9.0E+00 | ")
+        out = Path(d) / "o.json"
+        objective.main(["--pool", str(pool), a, b, "--json", str(out)])
+        rows = {r["run"]: r for r in json.loads(out.read_text())}
+        assert rows["A"]["iteration"] == 10 and rows["B"]["iteration"] == 20
+        objective.main(["--pool", str(pool), a, a2, b, "--json", str(out)])
+        rows = {r["run"]: r for r in json.loads(out.read_text())}
+        r = rows["A"]
+        assert r["iteration"] == 20 and abs(r["group"] - 2.0) < 1e-12 and abs(r["cluster"] - (1 * 1.0 + 3 * 3.0) / 4) < 1e-12
+        assert abs(r["bpb"] - (1.0 * 100 / 400 + 3.0 * 100 / 500) / 2 / 0.6931471805599453) < 1e-12 and r["all"] == 2.9
+        assert [r["run"] for r in json.loads(out.read_text())] == ["B", "A"]  # best first
 
 
 def test_pool_needs_a_finished_pool_text():

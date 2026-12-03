@@ -7,14 +7,18 @@
 #   STORAGE=s3 STEP=text sbatch --job-name=pool-text data_mixing/pool_polaris.sbatch
 #   STORAGE=s3 FAMILY=llama3 STEP=tok sbatch --job-name=pool-llama3 data_mixing/pool_polaris.sbatch
 # Every step continues where it stopped: submit the same job again after a failure or a timeout.
+# Jobs may use 128 of a node's 192 CPUs in total, so a 128-CPU job makes the node's free GPUs unusable for everyone.
+# Hence 64 CPUs and the idle QoS (preemptible, requeued); best on a node whose GPUs are all busy: --nodelist=htvNN.
 # Log: /fast/users/<user>/runs/<job name>-<jobid>.out, created only when the job starts.
 #SBATCH --job-name=dm-pool
 #SBATCH --account=polaris
 #SBATCH --partition=polaris
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
-#SBATCH --cpus-per-task=128
-#SBATCH --mem=512G
+#SBATCH --cpus-per-task=64
+#SBATCH --mem=256G
+#SBATCH --qos=polaris_idle
+#SBATCH --requeue
 #SBATCH --time=24:00:00
 #SBATCH --output=/fast/users/%u/runs/%x-%j.out
 #SBATCH --open-mode=append

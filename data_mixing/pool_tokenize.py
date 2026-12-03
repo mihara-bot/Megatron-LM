@@ -221,7 +221,7 @@ def finish(root: str, domains: Dict[str, Any]) -> None:
         m1 = train_data(domains, root, {c: d["m1_weight"] for c, d in domains["clusters"].items()})
         storage.write_bytes(os.path.join(root, "train_data_m1.txt"), (m1 + "\n").encode())
         print(f"[pool] training with the m1 mixture:\n  export TRAIN_DATA=\"$(cat {root}/train_data_m1.txt)\"\n"
-              f"  export VALID_SETS={root}/valid_sets.tsv")
+              f"  export VAL_GROUPS=1 VALID_SETS={root}/valid_sets.tsv")
 
 
 # ----------------------------------------------------------------------------- main
