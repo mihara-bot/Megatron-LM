@@ -86,5 +86,5 @@ fi
 #   HEAD=nfn MARGIN_D=0.02                    ||h|| (cos - d), no penalty
 #   HEAD=hfn MARGIN_D=0       (_hfn_d0)       feature-norm-only controls: the head geometry without a margin,
 #   HEAD=sfn MARGIN_D=0       (_sfn_d0)       which splits a margin run's gap to the baseline into head + margin
-#   HEAD=hfn MARGIN_D=0.02 MARGIN_REVERSE=1   (_hfn_rev_d0.02) s (cos + d)
+#   HEAD=hfn MARGIN_D=0.02 MARGIN_REVERSE=1   (_hfn_rev_d0.02) s (cos + d); on R1: ladder/margin/run_margin_reverse.sh
 #   HEAD=hfn MARGIN_D=0.05                    a larger margin (m = 3)

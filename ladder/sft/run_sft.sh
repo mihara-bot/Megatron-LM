@@ -51,11 +51,12 @@ SBATCH_1GPU=(sbatch --parsable -A polaris -p polaris -N 1 --ntasks-per-node=1 --
 #   eval    1 GPU, vLLM env: GSM8K / MATH-500 / AMC23 / Countdown pass@k of every export ->
 #           logs/sft_evals/<run>/<name>/summary.json for a model at <run dir>/hf/<name> (<run>: the SFT run, or the
 #           pretraining run for the reference), one line per model in logs/sft_evals/{<run>/,}summary.jsonl
-# AFTER: a job the chain waits for, e.g. the run's tpp50 branch job printed by run_margin_pretrain.sh; without
-# it, submit once that branch has finished. STEPS: a subset, e.g. STEPS=eval to redo the eval of existing exports
-# (it then has no dependency). Quick check of an export: TASKS=gsm8k NUM_SAMPLES=4 MAX_PROBLEMS=50 in eval's env.
+# AFTER: a job the chain waits for, e.g. the run's tpp50 branch job printed by run_margin_pretrain.sh (also read from
+# the environment, for a single chain picked with CHAINS); without it, submit once that branch has finished.
+# STEPS: a subset, e.g. STEPS=eval to redo the eval of existing exports (it then has no dependency). Quick check of an
+# export: TASKS=gsm8k NUM_SAMPLES=4 MAX_PROBLEMS=50 in eval's env.
 sft_chain() (
-    local name=$1 after="" steps=train,export,eval idle=$IDLE kv s
+    local name=$1 after=${AFTER:-} steps=train,export,eval idle=$IDLE kv s
     shift
     if [ -n "${CHAINS:-}" ] && [[ " $CHAINS " != *" $name "* ]]; then return 0; fi
     export HEAD=plain MARGIN_D=0 MARGIN_REVERSE=0
@@ -126,6 +127,11 @@ if [[ " $RUNGS " == *" r1 "* ]]; then
 sft_chain r1-plain     CONFIG=llama3_r1 LR=2.8e-3                         # baseline: llama3_r1_muon_lr2.8e-3
 sft_chain r1-hfn-d0.02 CONFIG=llama3_r1 LR=2.8e-3 HEAD=hfn MARGIN_D=0.02  # ..._hfn_d0.02, SFT head hfn, d = 0
 sft_chain r1-sfn-d0.02 CONFIG=llama3_r1 LR=2.8e-3 HEAD=sfn MARGIN_D=0.02  # ..._sfn_d0.02, SFT head nfn, d = 0
+fi
+# reverse margin (cos + d), not in the default RUNGS: submitted by ladder/margin/run_margin_reverse.sh
+if [[ " $RUNGS " == *" r1-rev "* ]]; then
+sft_chain r1-hfn-rev-d0.02 CONFIG=llama3_r1 LR=2.8e-3 HEAD=hfn MARGIN_D=0.02 MARGIN_REVERSE=1  # ..._hfn_rev_d0.02
+sft_chain r1-sfn-rev-d0.02 CONFIG=llama3_r1 LR=2.8e-3 HEAD=sfn MARGIN_D=0.02 MARGIN_REVERSE=1  # ..._sfn_rev_d0.02
 fi
 
 # ---- plot ------------------------------------------------------------------------------------------------
