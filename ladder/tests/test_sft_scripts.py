@@ -255,6 +255,11 @@ def flag(cmd, name):
     ({"HEAD": "sfn", "MARGIN_D": "0.02", "SFT_MARGIN_D": "0"},                  # sfn keeps its penalty under B
      ["--lm-head-feature-norm", "sfn", "--token-margin", "0", "--lm-head-feature-norm-scale", "60",
       "--soft-feature-norm-weight", "1e-3"], "llama3_r1_muon_lr2.8e-3_sfn_d0.02", "_B_d0"),
+    ({"SFT_MARGIN_D": "0.02", "SFT_MARGIN_REVERSE": "1"},                       # plain head: constant m = 60 d
+     ["--token-margin", "0.02", "--token-margin-reverse", "--lm-head-feature-norm-scale", "60"],
+     "llama3_r1_muon_lr2.8e-3", "_B_rev_d0.02"),
+    ({"SFT_MARGIN_D": "0.05", "HEAD_SCALE": "40"},
+     ["--token-margin", "0.05", "--lm-head-feature-norm-scale", "60"], "llama3_r1_muon_lr2.8e-3", "_B_d0.05"),
 ])
 def test_train_sft_plan(tmp_path, sft_data, env, head, run, suffix):
     res = run_script("ladder/sft/train_sft.sh", {"CONFIG": "llama3_r1", "OPT": "muon", "LR": "2.8e-3",
@@ -280,8 +285,8 @@ def test_train_sft_plan(tmp_path, sft_data, env, head, run, suffix):
 
 def test_train_sft_protocol_b_checks(tmp_path, sft_data):
     base = {"CONFIG": "llama3_r1", "LR": "2.8e-3", "OUT_ROOT": tmp_path, "SFT_DATA_DIR": sft_data}
-    res = run_script("ladder/sft/train_sft.sh", {**base, "SFT_MARGIN_D": "0.05"})                # plain head
-    assert res.returncode != 0 and "feature-norm head" in res.stderr
+    for bad in ({"SFT_MARGIN_D": "0"}, {"SFT_MARGIN_D": "x"}, {"SFT_MARGIN_D": "0.05", "SFT_MARGIN_REVERSE": "2"}):
+        assert run_script("ladder/sft/train_sft.sh", {**base, **bad}).returncode != 0            # plain head
     res = run_script("ladder/sft/train_sft.sh", {**base, "HEAD": "hfn", "SFT_MARGIN_REVERSE": "1"})
     assert res.returncode != 0 and "needs SFT_MARGIN_D" in res.stderr
     for bad in ({"SFT_MARGIN_D": "x"}, {"SFT_MARGIN_D": "0", "SFT_MARGIN_REVERSE": "1"}):
@@ -375,6 +380,12 @@ def test_export_plan(tmp_path):
     assert out.returncode == 0, out.stderr
     lines = [l for l in out.stdout.splitlines() if l.startswith("+ ")]
     assert "HEAD=hfn MARGIN_D=0.05 MARGIN_REVERSE=1" in lines[0] and f"OUT={sft_b}/hf/iter_16025 " in lines[0]
+    # plain head under protocol B: the margin is in the training loss only, so the export sees a plain model
+    out = run_script("ladder/sft/export.sh", {**base, "HEAD": "plain", "MARGIN_D": "0", "SFT_MARGIN_D": "0.02",
+                                              "ITERS": "16025"})
+    lines = [l for l in out.stdout.splitlines() if l.startswith("+ ")]
+    assert "HEAD=plain MARGIN_D=0 MARGIN_REVERSE=0" in lines[0]
+    assert "llama3_r1_muon_lr2.8e-3_main_sft_omi2_500k_ep10_B_d0.02/hf/iter_16025 " in lines[0]
 
 
 def test_eval_models(tmp_path):

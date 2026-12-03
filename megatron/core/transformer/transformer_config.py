@@ -82,15 +82,17 @@ class TransformerConfig(ModelParallelConfig):
     loss. None keeps the plain output layer. Dense GPTModel with untied embeddings only."""
 
     lm_head_feature_norm_scale: float = 60.0
-    """s: the feature norm of the 'hfn' head and the target of the 'sfn' penalty."""
+    """s: the feature norm of the 'hfn' head and the target of the 'sfn' penalty; the plain output
+    layer's logit margin is token_margin * s."""
 
     soft_feature_norm_weight: float = 1.0e-3
     """t: weight of the per-token 'sfn' penalty t (||h|| - s)^2."""
 
     token_margin: float = 0.0
     """Additive cosine margin d >= 0 on the target token (psi = cos - d), training loss only.
-    Needs lm_head_feature_norm. The logit margin is d * s for 'hfn' and d * ||h|| for 'nfn' and
-    'sfn' (the gradient flows through ||h||). Validation reports the plain cross entropy."""
+    The logit margin is d * s for 'hfn' and d * ||h|| for 'nfn' and 'sfn' (the gradient flows
+    through ||h||). Without lm_head_feature_norm the logits are not cosines and the margin is the
+    constant d * s on the target logit. Validation reports the plain cross entropy."""
 
     token_margin_reverse: bool = False
     """Use cos + d instead of cos - d on the target token (margin_reverse); needs token_margin > 0."""
@@ -1932,30 +1934,33 @@ class TransformerConfig(ModelParallelConfig):
                 f"token_margin must be finite and >= 0, got {d}; "
                 "use token_margin_reverse for cos + d."
             )
-        if mode is None:
-            if d != 0 or self.token_margin_reverse:
-                raise ValueError("token_margin and token_margin_reverse need lm_head_feature_norm.")
-            return
-        if mode not in ('nfn', 'hfn', 'sfn'):
-            raise ValueError(f"lm_head_feature_norm must be nfn, hfn or sfn, got {mode!r}.")
         if self.token_margin_reverse and d == 0:
             raise ValueError("token_margin_reverse needs token_margin > 0.")
+        if mode is None and d == 0:
+            return
+        if mode not in (None, 'nfn', 'hfn', 'sfn'):
+            raise ValueError(f"lm_head_feature_norm must be nfn, hfn or sfn, got {mode!r}.")
         s = self.lm_head_feature_norm_scale
         if not math.isfinite(s) or s <= 0:
             raise ValueError(f"lm_head_feature_norm_scale must be finite and > 0, got {s}.")
         t = self.soft_feature_norm_weight
         if not math.isfinite(t) or t < 0:
             raise ValueError(f"soft_feature_norm_weight must be finite and >= 0, got {t}.")
-        # The MTP heads reuse the output layer outside the feature-norm path.
+        # The MTP heads reuse the output layer outside the feature-norm path and its margin loss.
         if self.mtp_num_layers:
-            raise ValueError("lm_head_feature_norm does not support MTP (mtp_num_layers).")
+            raise ValueError(
+                "lm_head_feature_norm and token_margin do not support MTP (mtp_num_layers)."
+            )
         # Deferred embedding wgrad writes into output_layer.weight.main_grad, which the
         # normalized copy of the weight does not have.
-        if self.defer_embedding_wgrad_compute:
+        if mode is not None and self.defer_embedding_wgrad_compute:
             raise ValueError("lm_head_feature_norm does not support defer_embedding_wgrad_compute.")
         # A full-iteration graph would replay the loss without refreshing the metrics report.
         if self.cuda_graph_impl == "full_iteration":
-            raise ValueError("lm_head_feature_norm does not support cuda_graph_impl=full_iteration.")
+            raise ValueError(
+                "lm_head_feature_norm and token_margin do not support "
+                "cuda_graph_impl=full_iteration."
+            )
         if mode == 'hfn' and (
             self.normalization != 'RMSNorm' or self.layernorm_zero_centered_gamma
         ):

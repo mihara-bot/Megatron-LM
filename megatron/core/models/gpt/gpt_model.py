@@ -870,8 +870,10 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
         sequence_parallel_override = False
 
         if output_processor is not None:
-            if self.config.lm_head_feature_norm is not None:
-                raise NotImplementedError("output_processor does not apply lm_head_feature_norm.")
+            if self.config.lm_head_feature_norm is not None or self.config.token_margin > 0:
+                raise NotImplementedError(
+                    "output_processor does not apply lm_head_feature_norm or token_margin."
+                )
             return output_processor(
                 hidden_states=hidden_states,
                 output_layer=self.output_layer,
@@ -985,7 +987,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             # [s b h] => [b s h]
             return logits.transpose(0, 1).contiguous()
 
-        if feature_norm is not None and self.training:
+        if self.training and (feature_norm is not None or self.config.token_margin > 0):
             return self._token_margin_loss(labels, logits, feature_norm, loss_mask)
 
         loss = self.compute_language_model_loss(labels, logits)
@@ -993,9 +995,13 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
         return loss
 
     def _token_margin_loss(
-        self, labels: Tensor, logits: Tensor, feature_norm: Tensor, loss_mask: Optional[Tensor]
+        self,
+        labels: Tensor,
+        logits: Tensor,
+        feature_norm: Optional[Tensor],
+        loss_mask: Optional[Tensor],
     ) -> Tensor:
-        """Per-token training loss [b, s] of the feature-norm head with the token margin.
+        """Per-token training loss [b, s] with the token margin (feature_norm None: plain head).
 
         Leaves the metrics of this microbatch for the loss function
         (token_margin.pop_token_margin_report).
@@ -1003,15 +1009,15 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
         # Before the cross entropy, which consumes the logits in place.
         logit_stats = sampled_logit_stats(logits, self.tp_group)
         ce = self.compute_language_model_loss(labels, logits)
-        if self.output_layer.sequence_parallel:
+        if feature_norm is not None and self.output_layer.sequence_parallel:
             # ||h|| is [s/tp, b] here, the loss [s, b] on every TP rank. The margin is computed
             # identically on all TP ranks, so the gather's backward splits instead of reducing.
             feature_norm = gather_from_sequence_parallel_region(
                 feature_norm, tensor_parallel_output_grad=False, group=self.tp_group
             )
-        loss, report = token_margin_objective(
-            ce, feature_norm.transpose(0, 1), loss_mask, self.config
-        )
+        if feature_norm is not None:
+            feature_norm = feature_norm.transpose(0, 1)
+        loss, report = token_margin_objective(ce, feature_norm, loss_mask, self.config)
         report.update(logit_stats)
         setattr(self, TOKEN_MARGIN_REPORT_ATTR, report)
         return loss

@@ -17,8 +17,9 @@
 # final norm still frozen, so the SFT checkpoint folds on export); nfn and sfn use nfn (same geometry); plain stays
 # plain. load_checkpoint refuses a head whose geometry differs from the checkpoint's.
 # Protocol B (SFT_MARGIN_D set, >= 0): the pretraining head itself (sfn keeps its penalty) with the token margin
-# SFT_MARGIN_D, reversed with SFT_MARGIN_REVERSE=1, in the SFT loss; needs a feature-norm head. The SFT run name
-# gets _B[_rev]_d<SFT_MARGIN_D>, so A and B runs of the same start never share a directory.
+# SFT_MARGIN_D, reversed with SFT_MARGIN_REVERSE=1, in the SFT loss. The SFT run name gets _B[_rev]_d<SFT_MARGIN_D>,
+# so A and B runs of the same start never share a directory. The logit margin is m = 60 d for hfn (HEAD_SCALE = 60) and
+# for the plain head, a constant on the target logit there; d ||h|| for nfn and sfn.
 # SFT_HEAD_ENV holds the SFT head as HEAD=... assignments (ladder/configs/head.sh variables) for the export.
 
 OPT=${OPT:-muon}
@@ -36,15 +37,27 @@ PRETRAIN_CKPT=$OUT_ROOT/runs/$PRETRAIN_RUN/ckpt/$PRETRAIN_TAG
 PRETRAIN_HEAD_TAG=$HEAD_TAG
 _PRE_HEAD=$HEAD; _PRE_D=$MARGIN_D; _PRE_REV=$MARGIN_REVERSE
 SFT_MARGIN_TAG=""
+_PLAIN_MARGIN=()
 if [ -n "${SFT_MARGIN_D:-}" ]; then           # protocol B: the pretraining head with the SFT margin
     SFT_PROTOCOL=B
-    if [ "$HEAD" = plain ]; then
-        echo "SFT_MARGIN_D (protocol B) needs a feature-norm head (HEAD=nfn|hfn|sfn)" >&2; exit 1
-    fi
-    MARGIN_D=$SFT_MARGIN_D; MARGIN_REVERSE=${SFT_MARGIN_REVERSE:-0}
     SFT_MARGIN_TAG="_B"
-    if [ "$MARGIN_REVERSE" = 1 ]; then SFT_MARGIN_TAG+="_rev"; fi
-    SFT_MARGIN_TAG+="_d${MARGIN_D}"
+    if [ "${SFT_MARGIN_REVERSE:-0}" = 1 ]; then SFT_MARGIN_TAG+="_rev"; fi
+    SFT_MARGIN_TAG+="_d${SFT_MARGIN_D}"
+    if [ "$HEAD" = plain ]; then              # head.sh has no margin for the plain head: the flags are set here
+        if ! _is_nonneg "$SFT_MARGIN_D" || _is_zero "$SFT_MARGIN_D"; then
+            echo "SFT_MARGIN_D=$SFT_MARGIN_D: the plain head needs a margin > 0 (0 is protocol A)" >&2; exit 1
+        fi
+        case "${SFT_MARGIN_REVERSE:-0}" in
+            0) ;;
+            1) _PLAIN_MARGIN=(--token-margin-reverse) ;;
+            *) echo "SFT_MARGIN_REVERSE must be 0 or 1" >&2; exit 1 ;;
+        esac
+        _PLAIN_MARGIN=(--token-margin "$SFT_MARGIN_D" ${_PLAIN_MARGIN[@]+"${_PLAIN_MARGIN[@]}"}
+                       --lm-head-feature-norm-scale 60)
+        MARGIN_D=0; MARGIN_REVERSE=0
+    else
+        MARGIN_D=$SFT_MARGIN_D; MARGIN_REVERSE=${SFT_MARGIN_REVERSE:-0}
+    fi
 else                                          # protocol A: same geometry, no margin
     SFT_PROTOCOL=A
     if [ "${SFT_MARGIN_REVERSE:-0}" != 0 ]; then echo "SFT_MARGIN_REVERSE needs SFT_MARGIN_D (protocol B)" >&2; exit 1; fi
@@ -52,10 +65,10 @@ else                                          # protocol A: same geometry, no ma
     MARGIN_D=0; MARGIN_REVERSE=0
 fi
 source ladder/configs/head.sh                 # SFT head (validates the protocol B values too)
-SFT_HEAD_ARGS=(${HEAD_ARGS[@]+"${HEAD_ARGS[@]}"})
+SFT_HEAD_ARGS=(${HEAD_ARGS[@]+"${HEAD_ARGS[@]}"} ${_PLAIN_MARGIN[@]+"${_PLAIN_MARGIN[@]}"})
 SFT_HEAD_ENV=(HEAD="$HEAD" MARGIN_D="$MARGIN_D" MARGIN_REVERSE="$MARGIN_REVERSE")
 HEAD=$_PRE_HEAD; MARGIN_D=$_PRE_D; MARGIN_REVERSE=$_PRE_REV
-unset _PRE_HEAD _PRE_D _PRE_REV
+unset _PRE_HEAD _PRE_D _PRE_REV _PLAIN_MARGIN
 source ladder/configs/head.sh                 # back to the pretraining head's HEAD_ARGS / HEAD_TAG
 
 SFT_NAME=${PRETRAIN_RUN}_${PRETRAIN_TAG}_sft_${SFT_TAG}${SFT_MARGIN_TAG}

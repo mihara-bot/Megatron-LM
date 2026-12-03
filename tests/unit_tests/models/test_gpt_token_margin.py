@@ -6,7 +6,7 @@ The closed-form tests run on the CPU. The GPTModel tests need one GPU (Transform
 - eval logits equal the paper's head written out from the final-norm output h and the raw weight;
 - the training loss per token and the gradients of every parameter equal the explicit formula
   (target logit lowered by m, plus the sfn penalty), for nfn / hfn / sfn, d = 0, d > 0, reverse,
-  with the unfused and the fused cross entropy;
+  with the unfused and the fused cross entropy, and for the plain output layer with a margin;
 - hfn freezes the final norm weight; the output layer runs without gradient-accumulation fusion;
 - the metrics report exists after a training forward only, and is cleared on read;
 - ladder/export/hf_mapping.py turns the model into a Hugging Face Llama / Qwen3 with the same
@@ -106,6 +106,14 @@ def test_objective_and_report(mode, d, reverse):
         torch.testing.assert_close(report["margin r"], torch.stack([n, n]))
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_objective_plain_head(reverse):
+    ce = torch.rand(2, 8, generator=torch.Generator().manual_seed(2)) * 4
+    loss, report = token_margin_objective(ce, None, None, _cfg(None, 0.02, reverse, scale=60.0))
+    torch.testing.assert_close(loss, token_margin_loss(ce.double(), -1.2 if reverse else 1.2).float())
+    assert set(report) == {"ce loss", "margin r", "margin logit m"}
+
+
 def test_head_geometry():
     assert head_geometry("nfn", 60) == head_geometry("sfn", 30) == ("cos",)
     assert head_geometry("hfn", 60) != head_geometry("hfn", 40)
@@ -121,7 +129,8 @@ def _tcfg(**kw):
 @pytest.mark.parametrize(
     "kw",
     [
-        dict(token_margin=0.1),                                  # margin without a head
+        dict(token_margin_reverse=True),                         # reverse with d = 0, plain head
+        dict(token_margin=0.1, mtp_num_layers=1),
         dict(lm_head_feature_norm="hfn", token_margin_reverse=True),  # reverse with d = 0
         dict(lm_head_feature_norm="nfn", token_margin=-0.1),
         dict(lm_head_feature_norm="hfn", lm_head_feature_norm_scale=0.0),
@@ -132,6 +141,10 @@ def _tcfg(**kw):
 def test_config_rejects(kw):
     with pytest.raises(ValueError):
         _tcfg(**kw)
+
+
+def test_config_accepts_margin_on_plain_head():
+    assert _tcfg(token_margin=0.02, token_margin_reverse=True).lm_head_feature_norm is None
 
 
 # ---- GPTModel (GPU) ----------------------------------------------------------------------------
@@ -198,6 +211,8 @@ def _reference_logits(model, h):
     cfg = model.config
     w = model.output_layer.weight
     h_norm = torch.linalg.vector_norm(h.float(), dim=-1, keepdim=True)
+    if cfg.lm_head_feature_norm is None:
+        return h.float() @ w.float().T, h_norm.squeeze(-1)
     cos = (h.float() / h_norm) @ (w.float() / torch.linalg.vector_norm(w.float(), dim=-1, keepdim=True)).T
     scale = cfg.lm_head_feature_norm_scale if cfg.lm_head_feature_norm == "hfn" else h_norm
     return scale * cos, h_norm.squeeze(-1)
@@ -239,8 +254,11 @@ def test_eval_logits_are_the_feature_norm_head(model_parallel, mode):
 
 
 @needs_cuda
-@pytest.mark.parametrize("mode", ["nfn", "hfn", "sfn"])
-@pytest.mark.parametrize("d,reverse", [(0.0, False), (0.1, False), (0.1, True)])
+@pytest.mark.parametrize(
+    "mode,d,reverse",
+    [(m, d, r) for m in ("nfn", "hfn", "sfn") for d, r in ((0.0, False), (0.1, False), (0.1, True))]
+    + [(None, 0.1, False), (None, 0.1, True)],      # plain output layer: constant margin d * scale
+)
 @pytest.mark.parametrize("fused_ce", [False, True])
 def test_training_loss_and_grads_match_definition(model_parallel, mode, d, reverse, fused_ce):
     scale, t = 20.0, 1e-2
@@ -265,7 +283,7 @@ def test_training_loss_and_grads_match_definition(model_parallel, mode, d, rever
     handle.remove()
     logits, h_norm = _reference_logits(model, store["h"])                   # [s, b, V], [s, b]
     signed_d = -d if reverse else d
-    margin = signed_d * (scale if mode == "hfn" else h_norm)
+    margin = signed_d * (scale if mode in (None, "hfn") else h_norm)
     margin = torch.as_tensor(margin, device=logits.device).expand_as(h_norm)
     ref = _modified_logit_ce(
         logits.reshape(-1, VOCAB), labels.T.reshape(-1), margin.reshape(-1)
@@ -282,7 +300,8 @@ def test_training_loss_and_grads_match_definition(model_parallel, mode, d, rever
             continue
         torch.testing.assert_close(gm, gr, rtol=5e-3, atol=1e-4, msg=lambda m: f"{name}: {m}")
 
-    expected = {"ce loss", "margin r", "margin logit m", "lm head input norm", "logit max", "logit rms"}
+    expected = {"ce loss", "margin r", "margin logit m", "logit max", "logit rms"}
+    expected |= {"lm head input norm"} if mode else set()
     assert set(report) == expected | ({"sfn sq dev"} if mode == "sfn" else set())
     with torch.no_grad():
         plain_ce = F.cross_entropy(logits.reshape(-1, VOCAB), labels.T.reshape(-1), reduction="none")

@@ -79,6 +79,7 @@ sft_chain() (
     unset PRETRAIN_RUN
     : "${CONFIG:?sft_chain $name: pass CONFIG=..}" "${LR:?sft_chain $name: pass LR=.., the pretraining LR}"
     source ladder/sft/common.sh               # -> PRETRAIN_RUN, SFT_DIR: the names train_sft.sh / export.sh use
+    name+=$SFT_MARGIN_TAG                     # job names of protocol B chains: ..._B[_rev]_d<SFT_MARGIN_D>
     local train="" export_sft="" export_pre="" eval_sft="" eval_pre=""
     case ",$steps," in *,train,*)
         train=$(ENTRY=ladder/sft/train_sft.sh GPUS_PER_NODE=$SFT_GPUS sbatch --parsable --nodes=1 $(qos train) \
@@ -119,6 +120,8 @@ sft_chain r2-plain     CONFIG=llama3_r2 LR=2e-3                         # baseli
 sft_chain r2-hfn-d0.02 CONFIG=llama3_r2 LR=2e-3 HEAD=hfn MARGIN_D=0.02  # ..._hfn_d0.02, SFT head hfn, d = 0
 sft_chain r2-sfn-d0.02 CONFIG=llama3_r2 LR=2e-3 HEAD=sfn MARGIN_D=0.02  # ..._sfn_d0.02, SFT head nfn, d = 0
 fi
+# SFT margin (protocol B) on these chains: SFT_MARGIN_D / SFT_MARGIN_REVERSE in the environment, see
+# ladder/margin/run_sft_margin.sh.
 # queued behind pretraining instead:  sft_chain r2-hfn-d0.02 CONFIG=llama3_r2 LR=2e-3 HEAD=hfn MARGIN_D=0.02 AFTER=<job>
 # optional variants of run_margin_pretrain.sh, e.g.:  sft_chain r2-hfn-d0 CONFIG=llama3_r2 LR=2e-3 HEAD=hfn MARGIN_D=0
 

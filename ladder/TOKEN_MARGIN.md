@@ -11,7 +11,8 @@ SphereFace-R (arXiv 2109.05565) with the additive cosine margin `psi = cos - d`,
 | sfn | as nfn | margin CE + `t (‖h‖ - s)^2` |
 
 `h` is the output-layer input (after the final norm), `W_i` the output rows, which are unit-normalized
-in the forward pass in every mode. Margin CE is computed in closed form from the per-token cross
+in the forward pass in every mode. The plain output layer takes a margin as well, as the constant `m = d s` on the
+target logit (SFT of a plain model with a margin, protocol B). Margin CE is computed in closed form from the per-token cross
 entropy `L`: `L + m + log((1 - p_y) + p_y e^{-m})`. Validation reports the plain CE of the head.
 
 ## Code
@@ -82,7 +83,8 @@ convention for every run in evaluation.
 Keep the run's head, no margin, no sfn penalty: hfn runs fine-tune with `HEAD=hfn MARGIN_D=0`, nfn and sfn
 runs with `HEAD=nfn MARGIN_D=0`, the baseline with the plain head. hfn keeps the final norm frozen, so the SFT
 checkpoint still folds on export. A mismatched head fails at load time instead of training on raw rows.
-`ladder/sft/train_sft.sh` does this from the pretraining run's variables; see SFT.md.
+`ladder/sft/train_sft.sh` does this from the pretraining run's variables; see SFT.md. Protocol B keeps a margin in the
+SFT loss (`SFT_MARGIN_D`); `ladder/margin/run_sft_margin.sh` submits it for the R1 plain, hfn and sfn models.
 
 ## Tests
 
