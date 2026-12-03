@@ -10,6 +10,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -212,6 +214,39 @@ def test_objective():
         assert r["iteration"] == 20 and abs(r["group"] - 2.0) < 1e-12 and abs(r["cluster"] - (1 * 1.0 + 3 * 3.0) / 4) < 1e-12
         assert abs(r["bpb"] - (1.0 * 100 / 400 + 3.0 * 100 / 500) / 2 / 0.6931471805599453) < 1e-12 and r["all"] == 2.9
         assert [r["run"] for r in json.loads(out.read_text())] == ["B", "A"]  # best first
+
+
+def test_mix_sweep_task():
+    """One array task of mix_sweep.sh with a fake train.sh: a preempted run (exit 0, not at its end) is not marked done."""
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        (root / "data_mixing").mkdir()
+        shutil.copy(HERE.parent / "mix_sweep.sh", root / "data_mixing")
+        _write(root / "bin/python", f'#!/bin/bash\nexec "{sys.executable}" "$@"\n'.encode())
+        os.chmod(root / "bin/python", 0o755)
+        _write(root / "data_mixing/pool_weights.py", b"import sys; print('0.5 /p/a 0.5 /p/b' if sys.argv[-1] == '{\"education\": 1}' else 'bad')")
+        _write(root / "ladder/train.sh", b"""
+C=$OUT_ROOT/runs/$RUN/ckpt/main; F=$C/latest_checkpointed_iteration.txt
+if [ -f $F ] && [ $(cat $F) -ge 4000 ]; then echo "$RUN already reached iteration 4000; nothing to do"; exit 0; fi
+if [ "${DRY_RUN:-0}" = 1 ]; then echo "== run $OUT_ROOT/runs/$RUN, mode stable (main), target iteration 4000, 1 x 1 GPUs"; exit 0; fi
+mkdir -p $C; echo "$RUN $LR $SEED $CONFIG $TRAIN_DATA" >> $OUT_ROOT/trained; echo $STOP_AT > $F
+""")
+        _write(root / "list.jsonl", json.dumps({"name": "m1", "groups": "m1", "lr": "1e-3", "seed": 1}).encode() + b"\n"
+               + json.dumps({"name": "x-y", "groups": {"education": 1}, "lr": "3e-3", "seed": 7}).encode() + b"\n")
+
+        def task(stop_at: int) -> None:
+            env = {**os.environ, "PATH": f"{root}/bin:{os.environ['PATH']}", "SLURM_ARRAY_TASK_ID": "1", "MIX_LIST": str(root / "list.jsonl"),
+                   "OUT_ROOT": str(root / "out"), "POOL": "/p", "STOP_AT": str(stop_at)}
+            r = subprocess.run(["bash", "data_mixing/mix_sweep.sh"], cwd=root, env=env, capture_output=True, text=True)
+            assert r.returncode == 0, r.stderr
+
+        run = root / "out/runs/mix_x-y"
+        task(1600)                                     # preempted after the first checkpoint
+        assert not (run / "DONE").exists() and (run / "ckpt").exists()
+        task(4000)                                     # resumed to the end
+        assert (run / "DONE").exists() and not (run / "ckpt").exists()
+        task(4000)                                     # submitted again: nothing is trained
+        assert (root / "out/trained").read_text().splitlines() == ["mix_x-y 3e-3 7 llama3_mix 0.5 /p/a 0.5 /p/b"] * 2
 
 
 def test_pool_needs_a_finished_pool_text():

@@ -52,6 +52,8 @@ FAMILY=llama3 TOKENS=1e9 bash data_mixing/pool_polaris.sh fetch     # first 1B t
   `export TRAIN_DATA="$(python data_mixing/pool_weights.py --pool DIR --train-tokens 2e9 --groups '{"education": 0.4, "computing": 0.6}')"`.
 - **Objective of a mixture:** `python data_mixing/objective.py --pool DIR logs/*.out` reads the training logs and prints,
   per run, the mean loss over the 8 groups (primary), the cluster-weighted mean (robustness check) and bits per byte.
+- **Sweeps:** `bash data_mixing/mix_sweep.sh LIST.jsonl` trains one small model (`ladder/configs/llama3_mix.sh`, 1.05B
+  tokens, 1 GPU) per line of a run list (mixture, LR, seed) as a SLURM array on the idle QoS; preempted runs resume.
 - **Fetched pools are nested:** `TOKENS=1e9` holds the first documents of `TOKENS=2e9`. A cluster smaller than
   `TOKENS` is taken whole. BlendedDataset repeats a cluster when the mixture asks for more than it holds.
 - **Resuming:** run the same step again. On disk, `tok` and `fetch` stop before leaving less than `MIN_FREE_GB` (100).
