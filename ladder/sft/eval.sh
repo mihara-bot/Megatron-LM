@@ -14,12 +14,12 @@
 #   EVAL_ROOT    where results go (default <Megatron-LM>/logs/sft_evals): <EVAL_ROOT>/<run>/<name> for a model at
 #                <run dir>/hf/<name> (the layout export.sh writes: <run> is the SFT run, or the pretraining run for the
 #                pre-SFT reference), else <EVAL_ROOT>/<parent dir name>/<name>; plus a suffix when TASKS /
-#                NUM_SAMPLES / MAX_PROBLEMS are set, so a quick subset never overwrites the full results
+#                NUM_SAMPLES / MAX_PROBLEMS / TEMPERATURE are set, so they never overwrite the standard results
 #   EVAL_DIR     output directory, for a single MODEL (overrides the layout above)
 #   DATA_ROOT    eval data root (default /fast/users/zhuangxinlin/data)
 #   VLLM_PYTHON  python of the vLLM environment (default: python); ladder/env/setup_vllm_env.sh builds one. It runs
 #                through ladder/sft/eval/run_isolated.sh, without the submitting shell's PYTHONPATH / package libraries
-#   TASKS, NUM_SAMPLES, MAX_PROBLEMS   override math_passk.yaml
+#   TASKS, NUM_SAMPLES, MAX_PROBLEMS, TEMPERATURE   override math_passk.yaml (TEMPERATURE=1 -> <name>_T1)
 #   ALLOW_HF_MISMATCH=1   warn instead of failing when the vLLM environment's transformers / tokenizers differ from
 #                the versions in the model's export_meta.json (the Megatron environment's)
 #   FORCE=1      re-evaluate a model whose summary.json exists; DRY_RUN=1 print the commands only
@@ -43,6 +43,7 @@ if [ -n "${TASKS:-}" ]; then
 fi
 if [ -n "${NUM_SAMPLES:-}" ]; then EVAL_ARGS+=(--num-samples "$NUM_SAMPLES"); SUFFIX+="_n${NUM_SAMPLES}"; fi
 if [ -n "${MAX_PROBLEMS:-}" ]; then EVAL_ARGS+=(--max-problems "$MAX_PROBLEMS"); SUFFIX+="_p${MAX_PROBLEMS}"; fi
+if [ -n "${TEMPERATURE:-}" ]; then EVAL_ARGS+=(--temperature "$TEMPERATURE"); SUFFIX+="_T${TEMPERATURE}"; fi
 if [ "${ALLOW_HF_MISMATCH:-0}" = 1 ]; then EVAL_ARGS+=(--allow-hf-version-mismatch); fi
 
 # Expand globs now (inside the job), drop the trailing slash, order iterations numerically.
@@ -96,7 +97,7 @@ meta = os.path.join(model, "export_meta.json")
 iteration = json.load(open(meta)).get("iteration") if os.path.exists(meta) else None
 row = {"run": run, "model": model, "name": os.path.basename(model), "iteration": iteration,
        "output": os.path.dirname(summary),
-       **s["metrics"], **{k: s[k] for k in ("num_samples", "greedy", "max_problems", "tasks")}}
+       **s["metrics"], **{k: s[k] for k in ("num_samples", "greedy", "max_problems", "temperature", "tasks")}}
 for dest in dests:
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     with open(dest, "a") as f:

@@ -6,7 +6,7 @@ math_passk.yaml next to this file. Run on the HF directory written by ladder/exp
 Llama / Qwen3; a feature-norm head is already folded into lm_head):
 
     python ladder/sft/eval/eval_vllm.py --model <hf dir> --data-root /fast/users/zhuangxinlin/data \\
-        --output-dir <dir> [--tasks gsm8k math500] [--num-samples 16] [--max-problems 100]
+        --output-dir <dir> [--tasks gsm8k math500] [--num-samples 16] [--max-problems 100] [--temperature 1]
 
 Prompts are tokenized here without special tokens (no BOS), as in SFT training and in the pipeline, and given
 to vLLM as token ids, so the tokenizer's own BOS default never applies. Each problem gets num_samples sampled
@@ -230,6 +230,7 @@ def main(argv=None) -> None:
     parser.add_argument("--tasks", nargs="+", default=None, help="subset of the config's tasks")
     parser.add_argument("--num-samples", type=int, default=None)
     parser.add_argument("--max-problems", type=int, default=None)
+    parser.add_argument("--temperature", type=float, default=None, help="of the sampled completions")
     parser.add_argument("--no-greedy", action="store_true")
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--tensor-parallel-size", type=int, default=1)
@@ -253,6 +254,8 @@ def main(argv=None) -> None:
         print(f"[eval] warning: {msg}", flush=True)
 
     cfg = load_config(args.config, args.data_root)
+    if args.temperature is not None:
+        cfg["temperature"] = args.temperature
     tasks = [t for t in cfg["tasks"] if args.tasks is None or t.name in args.tasks]
     if args.tasks and len(tasks) != len(set(args.tasks)):
         raise SystemExit(f"unknown task in {args.tasks}; the config has {[t.name for t in cfg['tasks']]}")

@@ -14,6 +14,8 @@ scripts/sft/plot_passk.py; this script reads only Megatron-LM's own eval outputs
     python ladder/sft/eval/plot_passk.py --runs '*_sft_*' llama3_r1_muon_lr2.8e-3   # + a pre-SFT reference
 
 Runs: --runs takes run names or shell patterns (default ``*_sft_*``: every SFT run under --eval-root).
+Sampling temperature: --temperature (default 0.6, the standard eval; 1 plots the T = 1 evals, ``iter_<N>_T1``). Evals
+at other temperatures are ignored.
 Checkpoint: --iter latest (default: per run, the largest iteration with a full eval) or an iteration number; pre-SFT
 references always use their latest evaluation. Only full evals count (every problem, MAX_PROBLEMS unset). A task-only
 re-eval of the same checkpoint (eval.sh TASKS=..., directory ``iter_<N>_<tasks>``) replaces those tasks when it has at
@@ -86,6 +88,7 @@ FAMILY_ORDER = ["plain", "hfn", "reverse_hfn", "sfn", "reverse_sfn", "nfn", "rev
 STAGE_ORDER = {"sft": 0, "pre": 1, "other": 2}
 # Secondary encoding of the margin d: (line style, marker).
 D_STYLES = {0.0: ((0, (1.2, 1.4)), "s"), 0.02: ("-", "o"), 0.05: ((0, (4.0, 1.6)), "^")}
+TEMPERATURE = 0.6        # math_passk.yaml
 SETTING_KEYS = ("num_samples", "temperature", "top_p", "seed", "backend", "vllm_version")
 CORRECT = "<correct>"
 
@@ -197,7 +200,7 @@ def run_styles(infos: Sequence[RunInfo], labels: Dict[str, str]) -> Dict[str, Di
 # Eval results
 # --------------------------------------------------------------------------------------------
 
-# iter_<N>, <tag>_iter<N>, plus the suffix eval.sh adds for TASKS / NUM_SAMPLES / MAX_PROBLEMS
+# iter_<N>, <tag>_iter<N>, plus the suffix eval.sh adds for TASKS / NUM_SAMPLES / MAX_PROBLEMS / TEMPERATURE
 _EVAL_DIR = re.compile(r"(?:(?P<tag>.+?)_)?iter_?(?P<iter>\d+)(?P<suffix>_.*)?")
 
 
@@ -226,22 +229,24 @@ def _eval_entries(run_dir: str) -> List[Dict]:
             continue
         with open(summary_path, encoding="utf-8") as f:
             summary = json.load(f)
-        m = _EVAL_DIR.fullmatch(sub)
+        m = _EVAL_DIR.fullmatch(re.sub(r"_T\d+(\.\d+)?$", "", sub))     # the temperature is read from the summary
         entries.append({"dir": os.path.join(run_dir, sub), "summary": summary,
                         "iteration": int(m["iter"]) if m else None, "suffix": (m["suffix"] or "") if m else "",
+                        "temperature": float(summary.get("temperature", TEMPERATURE)),
                         "full": int(summary.get("max_problems") or 0) == 0,
                         "mtime": os.path.getmtime(summary_path)})
     return entries
 
 
-def load_run(run_dir: str, iteration: str = "latest") -> Optional[Tuple[Optional[int], Dict[str, Dict]]]:
+def load_run(run_dir: str, iteration: str = "latest",
+             temperature: float = TEMPERATURE) -> Optional[Tuple[Optional[int], Dict[str, Dict]]]:
     """(iteration, task -> {passk: {k: v}, greedy, num_problems, num_samples, dir, settings}) or None.
 
-    Full evals only. ``latest``: the largest iteration with a full eval in its own directory (no suffix), else with
+    Full evals sampled at ``temperature`` only. ``latest``: the largest iteration with a full eval in its own directory (no suffix), else with
     any full eval. A suffixed full eval of the same iteration (eval.sh TASKS=...) replaces a task when it has at least
     as many samples; later evaluations win.
     """
-    full = [e for e in _eval_entries(run_dir) if e["full"]]
+    full = [e for e in _eval_entries(run_dir) if e["full"] and e["temperature"] == temperature]
     if not full:
         return None
     if iteration == "latest":
@@ -449,6 +454,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--runs", nargs="+", default=["*_sft_*"],
                    help="run names or shell patterns (default '*_sft_*': every SFT run).")
     p.add_argument("--iter", default="latest", help="SFT checkpoint: latest (per run) or an iteration number.")
+    p.add_argument("--temperature", type=float, default=TEMPERATURE,
+                   help="plot the evals sampled at this temperature (default 0.6; 1: eval.sh TEMPERATURE=1).")
     p.add_argument("--tasks", nargs="+", default=["gsm8k", "math500", "amc23"],
                    help="panels, in order; add countdown to include it (also in the average).")
     p.add_argument("--average-exclude", nargs="*", default=["amc23"],
@@ -508,9 +515,10 @@ def main(argv=None) -> str:
     data: Dict[str, Dict[str, Dict]] = {}
     iterations: Dict[str, Optional[int]] = {}
     for name in names:
-        loaded = load_run(os.path.join(eval_root, name), "latest" if infos[name].stage == "pre" else args.iter)
+        loaded = load_run(os.path.join(eval_root, name), "latest" if infos[name].stage == "pre" else args.iter,
+                          args.temperature)
         if loaded is None:
-            print(f"warning: {name}: no full eval" + ("" if args.iter == "latest" else f" of iteration {args.iter}"),
+            print(f"warning: {name}: no full eval at T={args.temperature:g}" + ("" if args.iter == "latest" else f" of iteration {args.iter}"),
                   file=sys.stderr)
             continue
         iterations[name], data[name] = loaded
@@ -780,6 +788,8 @@ def main(argv=None) -> str:
 
     suffix = ("_maj" if args.maj else "") + ("_delta" if args.delta else "") + ("_ci" if args.ci else "")
     which = "latest" if args.iter == "latest" else f"iter{args.iter}"
+    if args.temperature != TEMPERATURE:
+        which += f"_T{args.temperature:g}"
     out = args.out or os.path.join(eval_root, "plots", f"passk_{which}{suffix}")
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     for ext in ("pdf", "png"):

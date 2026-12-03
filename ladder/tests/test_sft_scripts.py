@@ -222,7 +222,7 @@ def run_script(script, env):
     full = {k: v for k, v in os.environ.items()
             if k not in HEAD_VARS + ("GBS", "SFT_GBS", "SFT_LR", "PRETRAIN_TAG", "PRETRAIN_RUN", "ITERS",
                                      "TARGET", "TASKS", "NUM_SAMPLES", "MAX_PROBLEMS", "NNODES", "TOKENIZER",
-                                     "MODEL", "EVAL_DIR", "EVAL_ROOT", "FORCE", "OUT_ROOT", "OPT", "SFT_OPT",
+                                     "MODEL", "TEMPERATURE", "EVAL_DIR", "EVAL_ROOT", "FORCE", "OUT_ROOT", "OPT", "SFT_OPT",
                                      "SFT_MARGIN_D",
                                      "SFT_MARGIN_REVERSE")}
     full.update({"DRY_RUN": "1", **{k: str(v) for k, v in env.items()}})
@@ -406,6 +406,8 @@ def test_eval_models(tmp_path):
                              "--tasks gsm8k math500 --num-samples 4 --max-problems 50")
     assert f"--output-dir {tmp_path}/ev/{sft.name}/iter_1602_gsm8k_math500_n4_p50 " in lines[1]
     assert f"--model {sft}/hf/iter_1602 " in lines[1]
+    out = run_script("ladder/sft/eval.sh", {"MODEL": f"{other}", "TEMPERATURE": "1", "EVAL_ROOT": tmp_path / "ev"})
+    assert out.stdout.splitlines()[-1].endswith(f"--output-dir {tmp_path}/ev/models/Qwen3-0.6B-Base_T1 --temperature 1")
     out = run_script("ladder/sft/eval.sh", {"MODEL": f"{other}", "EVAL_DIR": tmp_path / "x"})
     assert out.stdout.splitlines()[-1].endswith(f"--output-dir {tmp_path}/x")
     out = run_script("ladder/sft/eval.sh", {"MODEL": f"{other}", "ALLOW_HF_MISMATCH": "1"})

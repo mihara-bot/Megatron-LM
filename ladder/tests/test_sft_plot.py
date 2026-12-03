@@ -45,7 +45,8 @@ def completion(task, index, sample, p_correct, rng):
             "correct": correct, "text": "...", "gold": "42"}
 
 
-def write_eval(run_dir, name, tasks, quality, num_samples=8, problems=12, seed=0, max_problems=0):
+def write_eval(run_dir, name, tasks, quality, num_samples=8, problems=12, seed=0, max_problems=0,
+               temperature=0.6):
     """<run_dir>/<name>/{<task>.jsonl, summary.json}; problem i is solved with probability quality * (i + 1) / P."""
     out = run_dir / name
     out.mkdir(parents=True)
@@ -62,7 +63,7 @@ def write_eval(run_dir, name, tasks, quality, num_samples=8, problems=12, seed=0
         results += rows
     metrics = eval_vllm.summarize(results, probs, num_samples=num_samples, greedy=True)
     summary = {"metrics": metrics, "model": f"/x/{run_dir.name}/hf/{name}", "backend": "vllm", "vllm_version": "0.28.0",
-               "num_samples": num_samples, "greedy": True, "max_problems": max_problems, "temperature": 0.6,
+               "num_samples": num_samples, "greedy": True, "max_problems": max_problems, "temperature": temperature,
                "top_p": 0.95, "seed": 1234, "tasks": list(tasks)}
     (out / "summary.json").write_text(json.dumps(summary))
     return metrics
@@ -141,6 +142,18 @@ def test_task_reeval_replaces_task(eval_root):
     assert it == 3204
     assert tasks["countdown"]["dir"].endswith("iter_3204_countdown")
     assert tasks["gsm8k"]["dir"].endswith("iter_3204") and tasks["gsm8k"]["num_samples"] == 8
+
+
+def test_temperatures_do_not_mix(eval_root):
+    write_eval(eval_root / PLAIN, "iter_3204_T1", ["gsm8k", "countdown"], 0.9, temperature=1.0)
+    write_eval(eval_root / PLAIN, "iter_4806_T1", ["gsm8k"], 0.9, temperature=1.0)
+    os.utime(eval_root / PLAIN / "iter_3204_T1" / "summary.json", (2e9, 2e9))
+    it, tasks = pp.load_run(str(eval_root / PLAIN))
+    assert it == 3204 and all(r["dir"].endswith("iter_3204") for r in tasks.values())
+    it, tasks = pp.load_run(str(eval_root / PLAIN), "3204", 1.0)
+    assert it == 3204 and all(r["dir"].endswith("iter_3204_T1") for r in tasks.values())
+    assert pp.load_run(str(eval_root / PLAIN), temperature=1.0)[0] == 4806
+    assert pp.load_run(str(eval_root / HFN), temperature=1.0) is None
 
 
 def test_per_problem_passk_matches_summary(eval_root):

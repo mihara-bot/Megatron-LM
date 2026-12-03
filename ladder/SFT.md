@@ -128,6 +128,7 @@ Results: `logs/sft_evals/<run>/<name>/{summary.json,<task>.jsonl}` in the Megatr
 the root, `EVAL_DIR` sets the directory of a single model), plus one line per model in
 `logs/sft_evals/<run>/summary.jsonl` and in `logs/sft_evals/summary.jsonl` (all runs, with `run`; keys as the pipeline's: `gsm8k/pass@1`,
 `math500/greedy_acc`, ...). `TASKS` / `NUM_SAMPLES` / `MAX_PROBLEMS` give quick subsets in their own directories.
+`TEMPERATURE=1` samples at T = 1 into `<name>_T1` (step `eval-t1` of run_sft.sh); plot it with `--temperature 1`.
 
 Plots (Megatron env: numpy + matplotlib; the vLLM env has no matplotlib): `ladder/sft/eval/plot_passk.py` draws
 pass@k curves of the SFT runs, one panel per task plus the macro average (the pipeline's plot_passk.py design and

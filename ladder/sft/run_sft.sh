@@ -51,12 +51,15 @@ SBATCH_1GPU=(sbatch --parsable -A polaris -p polaris -N 1 --ntasks-per-node=1 --
 #   eval    1 GPU, vLLM env: GSM8K / MATH-500 / AMC23 / Countdown pass@k of every export ->
 #           logs/sft_evals/<run>/<name>/summary.json for a model at <run dir>/hf/<name> (<run>: the SFT run, or the
 #           pretraining run for the reference), one line per model in logs/sft_evals/{<run>/,}summary.jsonl
+#   eval-t1 (not a default step) 1 GPU, vLLM env: the same eval of the SFT exports sampled at T = 1 instead of 0.6 ->
+#           logs/sft_evals/<run>/<name>_T1
 # AFTER: a job the chain waits for, e.g. the run's tpp50 branch job printed by run_margin_pretrain.sh (also read from
 # the environment, for a single chain picked with CHAINS); without it, submit once that branch has finished.
-# STEPS: a subset, e.g. STEPS=eval to redo the eval of existing exports (it then has no dependency). Quick check of an
+# STEPS: which steps (also read from the environment), e.g. STEPS=eval to redo the eval of existing exports (it then has
+# no dependency), or the T = 1 eval of finished runs: STEPS=eval-t1 IDLE=1 RUNGS=r1 bash ladder/sft/run_sft.sh. Quick check of an
 # export: TASKS=gsm8k NUM_SAMPLES=4 MAX_PROBLEMS=50 in eval's env.
 sft_chain() (
-    local name=$1 after=${AFTER:-} steps=train,export,eval idle=$IDLE kv s
+    local name=$1 after=${AFTER:-} steps=${STEPS:-train,export,eval} idle=$IDLE kv s
     shift
     if [ -n "${CHAINS:-}" ] && [[ " $CHAINS " != *" $name "* ]]; then return 0; fi
     export HEAD=plain MARGIN_D=0 MARGIN_REVERSE=0
@@ -80,7 +83,7 @@ sft_chain() (
     : "${CONFIG:?sft_chain $name: pass CONFIG=..}" "${LR:?sft_chain $name: pass LR=.., the pretraining LR}"
     source ladder/sft/common.sh               # -> PRETRAIN_RUN, SFT_DIR: the names train_sft.sh / export.sh use
     name+=$SFT_MARGIN_TAG                     # job names of protocol B chains: ..._B[_rev]_d<SFT_MARGIN_D>
-    local train="" export_sft="" export_pre="" eval_sft="" eval_pre=""
+    local train="" export_sft="" export_pre="" eval_sft="" eval_pre="" eval_t1=""
     case ",$steps," in *,train,*)
         train=$(ENTRY=ladder/sft/train_sft.sh GPUS_PER_NODE=$SFT_GPUS sbatch --parsable --nodes=1 $(qos train) \
             --gpus-per-node="$SFT_GPUS" --cpus-per-task=$((16 * SFT_GPUS)) --mem=$((64 * SFT_GPUS))G \
@@ -99,8 +102,13 @@ sft_chain() (
             -J "pre-eval-$name" -t 04:00:00 ${export_pre:+--dependency=afterok:$export_pre} \
             --wrap 'srun --ntasks=1 ht-run bash ladder/sft/eval.sh') ;;
     esac
+    case ",$steps," in *,eval-t1,*)
+        eval_t1=$(TEMPERATURE=1 MODEL="$SFT_DIR/hf/iter_*" "${SBATCH_1GPU[@]}" $(qos eval) -J "sft-eval-T1-$name" \
+            -t 24:00:00 ${export_sft:+--dependency=afterok:$export_sft} \
+            --wrap 'srun --ntasks=1 ht-run bash ladder/sft/eval.sh') ;;
+    esac
     echo "== $name: $PRETRAIN_RUN/$PRETRAIN_TAG -> $SFT_DIR$( [ "$idle" = 0 ] || echo " (idle QoS: $idle)" )"
-    echo "   train ${train:--}  export ${export_sft:--} (pre ${export_pre:--})  eval ${eval_sft:--} (pre ${eval_pre:--})"
+    echo "   train ${train:--}  export ${export_sft:--} (pre ${export_pre:--})  eval ${eval_sft:--} (pre ${eval_pre:--}, T1 ${eval_t1:--})"
 )
 
 # ---- tests and smoke (once, before the real jobs; not submitted by this file) ---------------------------------
