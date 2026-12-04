@@ -1,0 +1,2 @@
+{"name": "m1_lr1.2e-2", "groups": "m1", "lr": "1.2e-2", "seed": 1234}
+{"name": "m1_lr2.4e-2", "groups": "m1", "lr": "2.4e-2", "seed": 1234}

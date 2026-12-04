@@ -11,6 +11,7 @@
 # mix_<name> and logs to logs/mix_<name>.out; names must be unique across lists, because a finished run is never
 # trained again. Environment (defaults in brackets):
 #   POOL    [/fast/users/zhuangxinlin/megatron_data/llama3/climbmix_pool_6e8]  from pool_polaris.sh fetch
+#   VALID_SETS [$POOL/valid_sets_fast.tsv]  2M tokens per set; runs validate once, at the end (~5 min)
 #   CONFIG  [llama3_mix]   OPT [muon]   QOS [polaris_idle]   TIME [24:00:00]
 #   OUT_ROOT [/fast/users/zhuangxinlin/ckpts/mix]   runs/<run>/{tb,DONE}; the checkpoints are deleted once a run is done
 # Jobs on the idle QoS can be preempted: they are requeued, skip their finished runs and resume the interrupted one.
@@ -22,9 +23,9 @@ MIX_TASK=${MIX_TASK:-${SLURM_ARRAY_TASK_ID:-}}   # SLURM_ARRAY_TASK_ID: jobs sub
 if [ -z "$MIX_TASK" ]; then   # submit
     LIST=$(realpath "${1:?run list (.jsonl)}")
     N=$(grep -c . "$LIST")
-    [ -f "$POOL/valid_sets.tsv" ] || { echo "no pool at $POOL: run pool_polaris.sh fetch first" >&2; exit 1; }
+    [ -f "${VALID_SETS:-$POOL/valid_sets_fast.tsv}" ] || { echo "no pool at $POOL: run pool_polaris.sh fetch first" >&2; exit 1; }
     mkdir -p logs
-    export MIX_LIST=$LIST VAL_GROUPS=1 VALID_SETS=$POOL/valid_sets.tsv GPUS_PER_NODE=1 ENTRY=data_mixing/mix_sweep.sh
+    export MIX_LIST=$LIST VAL_GROUPS=1 VALID_SETS=${VALID_SETS:-$POOL/valid_sets_fast.tsv} GPUS_PER_NODE=1 ENTRY=data_mixing/mix_sweep.sh
     JOBS=${JOBS:-8}; if [ "$JOBS" -gt "$N" ]; then JOBS=$N; fi
     for ((k = 0; k < JOBS; k++)); do
         CMD=(sbatch --qos="${QOS:-polaris_idle}" --requeue --gpus-per-node=1 --cpus-per-task=16 --mem=64G
@@ -46,6 +47,7 @@ for k, v in {"RUN": "mix_" + r["name"], "LR": r["lr"], "SEED": r["seed"], "MIX_G
     echo "$(date '+%F %T') $RUN -> logs/$RUN.out"
     TRAIN_DATA=$(python data_mixing/pool_weights.py --pool "$POOL" --train-tokens 1.05e9 --groups "$MIX_GROUPS" 2>> "logs/$RUN.out") || return 1
     export TRAIN_DATA
+    export EXTRA_ARGS="--start-eval-at-iter 1000000000 ${EXTRA_ARGS:-}"   # only the evaluation after training
     # train.sh also exits 0 when a preempted run has saved and stopped, so "done" means the last iteration was saved
     end=$(DRY_RUN=1 bash ladder/train.sh | sed -n 's/^== run .* target iteration \([0-9]*\),.*/\1/p') || return 1
     bash ladder/train.sh >> "logs/$RUN.out" 2>&1 || return 1

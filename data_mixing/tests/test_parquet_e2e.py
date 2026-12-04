@@ -396,6 +396,13 @@ def check_pool_tokenize(text: Path, tmp: Path, out: str, exp: dict) -> None:
         for ext in (".bin", ".idx"):
             assert (full / f"clusters/cluster_{cid:02d}{ext}").read_bytes() == (ref / f"tok/c/{cid}{ext}").read_bytes(), (cid, ext)
     assert (full / "val/all/val.bin").read_bytes() == (ref / "tok/v/val.bin").read_bytes()
+    # val_fast: the first documents of each set; with a cap above the set, the whole set
+    tool("pool_fetch.py", "--pool", out, "--out", full, "--tokens-per-cluster", 0, "--min-free-gb", 0, "--fast-val-tokens", 60)
+    sets = dict(x.split() for x in (full / "valid_sets_fast.tsv").read_text().splitlines())
+    a, b = IndexedDataset(str(full / "val/all/val")), IndexedDataset(sets["all"])
+    n = [len(a[i]) for i in range(len(a))]
+    assert set(sets) == set(domains["val"]) and 0 < len(b) < len(a) and sum(n[: len(b) - 1]) < 60 <= sum(n[: len(b)])
+    assert all((a[i] == b[i]).all() for i in range(len(b)))
     env = (full / "train_data_m1.txt").read_text().split()
     assert len(env) == 2 * len(exp) and all(Path(p + ".bin").is_file() for p in env[1::2])
     subprocess.run([sys.executable, str(REPO / "ladder/data/check_tokenizer.py"), "--tokenizer", TOKENIZER, "--expect-vocab",

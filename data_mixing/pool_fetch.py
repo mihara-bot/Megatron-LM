@@ -7,6 +7,9 @@ Every cluster becomes one prefix, OUT/clusters/cluster_XX, with the first docume
 --tokens-per-cluster is reached (that document included; 0 = the whole cluster). Smaller pools are therefore
 prefixes of larger ones. The validation sets are copied whole. Writes domains.json, valid_sets.tsv and, when all
 clusters were fetched, train_data_m1.txt. Re-running skips the finished clusters. --dry-run prints sizes only.
+
+val_fast/ holds the first --fast-val-tokens of every validation set (valid_sets_fast.tsv). Megatron's full validation
+runs one sample at a time, so the whole sets (~110M tokens) take ~30 min on one GPU, longer than training a small proxy.
 """
 
 from __future__ import annotations
@@ -67,12 +70,32 @@ def copy_bin(parts: List[Tuple[str, int]], itemsize: int, dst: str, workers: int
             list(ex.map(one, jobs))
 
 
+def write_fast_val(out: str, domains: Dict[str, Any], cap: float, workers: int) -> None:
+    """The first cap tokens of every (local) validation set, as val_fast/<name> and valid_sets_fast.tsv."""
+    dtype, rows = domains["tokenizer"]["dtype"], []
+    for name, v in domains["val"].items():
+        prefix, full = os.path.join(out, "val_fast", name), pt.stats_of(os.path.join(out, v["prefix"]))
+        parts, lengths = take(out, [v], cap)
+        tokens = int(lengths.sum())
+        # the text bytes of the kept documents are not stored: scaled, for bits per byte
+        stats = {"docs": len(lengths), "tokens": tokens, "bytes": round(full["bytes"] * tokens / full["tokens"]), "dtype": dtype}
+        if pt.stats_of(prefix) != stats:
+            copy_bin(parts, pt.DTYPES[dtype][1], prefix + ".bin", workers)
+            with storage.open_out(prefix + ".idx") as f:
+                for part in pt.idx_parts(lengths, dtype):
+                    f.write(part)
+            storage.write_bytes(prefix + ".json", json.dumps(stats).encode())
+        rows.append(f"{name} {prefix}\n")
+    storage.write_bytes(os.path.join(out, "valid_sets_fast.tsv"), "".join(rows).encode())
+
+
 def main(argv: Optional[List[str]] = None) -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--pool", required=True, help="OUT of pool_tokenize.py (s3:// or local)")
     p.add_argument("--out", required=True, help="local directory")
     p.add_argument("--tokens-per-cluster", type=float, required=True, help="0 = everything")
     p.add_argument("--sources", default="", help="comma-separated cluster ids (default: all)")
+    p.add_argument("--fast-val-tokens", type=float, default=2e6, help="per validation set, see above")
     p.add_argument("--workers", type=int, default=32)
     p.add_argument("--min-free-gb", type=float, default=100.0)
     p.add_argument("--dry-run", action="store_true")
@@ -119,6 +142,7 @@ def main(argv: Optional[List[str]] = None) -> None:
                 f.write(part)
         storage.write_bytes(prefix + ".json", json.dumps(stats).encode())
         print(f"[fetch] {rel}: {stats['tokens'] / 1e9:.3f}B tokens", flush=True)
+    write_fast_val(os.path.abspath(args.out), new, args.fast_val_tokens, args.workers)
     pt.finish(args.out, new)
 
 
