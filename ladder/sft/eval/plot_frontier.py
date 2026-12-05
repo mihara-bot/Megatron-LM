@@ -32,10 +32,13 @@ families of plot_passk.py; SFT-margin runs (protocol B, ``_B[_rev]_d<D>`` in the
 markers.
 
 Frontier gaps (printed and written to ``<out>_gap.csv``): each protocol B run is compared with its protocol A
-partner (the same name without the ``_B..`` part), and with --ref every run with that run. For every temperature
-point of the run: dy = its y minus the partner's curve at the same x (linear interpolation between the partner's
-points, no extrapolation: NaN outside its x range), and dx = its x minus the partner's x at the same y. 95%
-bootstrap CIs resample problems with the same indices for every run and temperature (paired).
+partner (the same name without the ``_B..`` part), and with --ref every run with that run. A run's frontier is its
+Pareto envelope: too high a temperature folds a curve back (fewer correct samples, so fewer distinct correct
+solutions and lower accuracy), and such dominated points are left out on both sides (marked ``dominated`` for the
+compared run). For every frontier point of the run: dy = its y minus the partner's envelope at the same x (linear
+interpolation, no extrapolation: NaN outside its x range), and dx = its x minus the envelope's x at the same y. 95%
+bootstrap CIs resample problems with the same indices for every run and temperature (paired); the envelope is
+recomputed in every draw.
 
 Output: ``<out>.pdf``, ``<out>.png``, ``<out>.csv`` (every point with CIs) and ``<out>_gap.csv``; default
 ``<eval root>/plots/frontier_<latest|iter<N>>``. Needs numpy and matplotlib (the Megatron environment).
@@ -198,11 +201,22 @@ def interp_or_nan(x: float, xs: Sequence[float], ys: Sequence[float]) -> float:
     return float(np.interp(x, xs, ys))
 
 
+def pareto(points: Sequence[Tuple[float, float]]) -> List[Tuple[float, float]]:
+    """The points no other point dominates (another point with x and y both >=, one of them >), sorted by x: the
+    upper-right envelope, along which y falls as x grows. Too high a temperature folds a curve back (fewer correct
+    samples, so fewer distinct correct solutions and lower accuracy); those points are dominated and drop out."""
+    pts = [(float(x), float(y)) for x, y in points if math.isfinite(x) and math.isfinite(y)]
+    keep = [p for p in pts
+            if not any(q[0] >= p[0] and q[1] >= p[1] and (q[0] > p[0] or q[1] > p[1]) for q in pts)]
+    return sorted(set(keep))
+
+
 def frontier_gap(point: Tuple[float, float], curve: Sequence[Tuple[float, float]]) -> Tuple[float, float]:
-    """(dy at equal x, dx at equal y) of a point against a curve of (x, y) points."""
+    """(dy at equal x, dx at equal y) of a point against the Pareto envelope of a curve of (x, y) points."""
     x, y = point
-    xs = [p[0] for p in curve]
-    ys = [p[1] for p in curve]
+    env = pareto(curve)
+    xs = [p[0] for p in env]
+    ys = [p[1] for p in env]
     return y - interp_or_nan(x, xs, ys), x - interp_or_nan(y, ys, xs)
 
 
@@ -379,10 +393,19 @@ def main(argv=None) -> str:
                 other_ts = [t for t in sorted(found[other]) if (other, t, task) in stats]
                 if len(other_ts) < 2:
                     continue
+                own = pareto([(stats[(run, u, task)][xm][0], stats[(run, u, task)][args.y][0])
+                              for u in sorted(found[run]) if (run, u, task) in stats])
                 for t in sorted(found[run]):
                     if (run, t, task) not in stats:
                         continue
                     s = stats[(run, t, task)]
+                    if (s[xm][0], s[args.y][0]) not in own:   # past the run's own fold: not on its frontier
+                        gap_rows.append({"task": task, "x": xm, "y": args.y, "run": run, "vs": other,
+                                         "temperature": t, "x_value": s[xm][0], "y_value": s[args.y][0],
+                                         "dominated": True})
+                        print(f"  {task:8s} {xm:5s} {labels[run][:40]:40s} vs {labels[other][:28]:28s} T={t:<4g} "
+                              "dominated by the run's own other temperatures")
+                        continue
                     dy, dx = frontier_gap((s[xm][0], s[args.y][0]),
                                           [(stats[(other, u, task)][xm][0], stats[(other, u, task)][args.y][0])
                                            for u in other_ts])
@@ -404,7 +427,8 @@ def main(argv=None) -> str:
                     (dy_lo, dy_hi), (dx_lo, dx_hi) = ci(bdy), ci(bdx)
                     row = {"task": task, "x": xm, "y": args.y, "run": run, "vs": other, "temperature": t,
                            "x_value": s[xm][0], "y_value": s[args.y][0],
-                           "dy": dy, "dy_lo": dy_lo, "dy_hi": dy_hi, "dx": dx, "dx_lo": dx_lo, "dx_hi": dx_hi}
+                           "dy": dy, "dy_lo": dy_lo, "dy_hi": dy_hi, "dx": dx, "dx_lo": dx_lo, "dx_hi": dx_hi,
+                           "dominated": False}
                     gap_rows.append(row)
 
                     def fmt(v, lo, hi, scale):
@@ -500,7 +524,7 @@ def main(argv=None) -> str:
         w.writerows(rows_csv)
     with open(f"{out}_gap.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=["task", "x", "y", "run", "vs", "temperature", "x_value", "y_value",
-                                          "dy", "dy_lo", "dy_hi", "dx", "dx_lo", "dx_hi"])
+                                          "dominated", "dy", "dy_lo", "dy_hi", "dx", "dx_lo", "dx_hi"])
         w.writeheader()
         w.writerows(gap_rows)
     print(f"wrote {out}.pdf, {out}.png, {out}.csv, {out}_gap.csv")

@@ -75,6 +75,18 @@ def test_interp_and_gap():
     assert pf.interp_or_nan(2.0, [3.0, 1.0], [0.3, 0.5]) == pytest.approx(0.4)   # unsorted input
 
 
+def test_pareto_drops_folded_points():
+    # T = 0.4, 0.6, 0.8, 1.0, 1.2 of a real run: at T = 1.2 the curve folds back (fewer correct samples).
+    curve = [(4.75, .3195), (6.47, .3159), (7.64, .3075), (8.11, .2853), (7.00, .2222)]
+    assert pf.pareto(curve) == sorted(curve[:4])
+    # Against the envelope, x = 7.2 lies between T = 0.6 and 0.8 (not between the folded T = 1.2 and T = 0.8).
+    dy, _ = pf.frontier_gap((7.20, .3165), curve)
+    assert dy == pytest.approx(.3165 - (.3159 + (.3075 - .3159) * (7.20 - 6.47) / (7.64 - 6.47)))
+    # Equal y below the envelope's lowest point: no comparison.
+    assert math.isnan(pf.frontier_gap((7.0, .25), curve)[1])
+    assert pf.pareto([(1.0, .5), (1.0, .5)]) == [(1.0, .5)]          # duplicates count once
+
+
 def test_partner_of():
     names = [PLAIN, PLAIN_B, HFN, f"{HFN}_B_d0.05"]
     assert pf.partner_of(PLAIN_B, names) == PLAIN
@@ -160,5 +172,9 @@ def test_main_end_to_end(tmp_path, capsys):
         gaps = list(csv.DictReader(f))
     assert {g["run"] for g in gaps} == {PLAIN_B} and {g["vs"] for g in gaps} == {PLAIN}
     assert len(gaps) == 3 * 3 * 2                         # B temperatures x x-metrics x tasks
+    for g in gaps:                                        # dominated points carry no gap
+        assert g["dominated"] in ("True", "False")
+        if g["dominated"] == "True":
+            assert g["dy"] == "" and g["dx"] == ""
     printed = capsys.readouterr().out
     assert "frontier gaps" in printed
