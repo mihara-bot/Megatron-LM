@@ -236,7 +236,7 @@ def test_objective():
 
 def test_mix_sweep_task():
     """Jobs of mix_sweep.sh with a fake train.sh: a preempted run (exit 0, not at its end) stops the job and is resumed;
-    a failed run does not stop the others."""
+    a failed run does not stop the others; a run stopped during its final validation is validated again (EVAL_ONLY)."""
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
         (root / "data_mixing").mkdir()
@@ -244,12 +244,20 @@ def test_mix_sweep_task():
         _write(root / "bin/python", f'#!/bin/bash\nexec "{sys.executable}" "$@"\n'.encode())
         os.chmod(root / "bin/python", 0o755)
         _write(root / "data_mixing/pool_weights.py", b"import sys; print('0.5 /p/a 0.5 /p/b' if sys.argv[-1] == '{\"education\": 1}' else 'bad')")
+        _write(root / "valid_sets.tsv", b"all /p/val\ng1 /p/g1\n")
         _write(root / "ladder/train.sh", b"""
 C=$OUT_ROOT/runs/$RUN/ckpt/main; F=$C/latest_checkpointed_iteration.txt
-if [ -f $F ] && [ $(cat $F) -ge 4000 ]; then echo "$RUN already reached iteration 4000; nothing to do"; exit 0; fi
-if [ "$RUN" = mix_bad ] && [ "${DRY_RUN:-0}" != 1 ]; then exit 7; fi
+validate() {   # the final validation of every set, unless NO_VAL names this run (stopped during it)
+    if [ "${NO_VAL:-}" = "$RUN" ]; then return; fi
+    for s in all g1; do echo " validation-$s loss at iteration $1 on validation set | lm loss value: 3.0E+00 | "; done
+}
+# as ladder/train.sh: at the target it stops before the "== run" line, dry run or not, unless EVAL_ONLY=1
+if [ -f $F ] && [ $(cat $F) -ge 4000 ] && [ "${EVAL_ONLY:-0}" != 1 ]; then echo "$RUN already reached iteration 4000; nothing to do"; exit 0; fi
 if [ "${DRY_RUN:-0}" = 1 ]; then echo "== run $OUT_ROOT/runs/$RUN, mode stable (main), target iteration 4000, 1 x 1 GPUs"; exit 0; fi
+if [ "${EVAL_ONLY:-0}" = 1 ]; then echo "$RUN $(cat $F)" >> $OUT_ROOT/evaluated; validate $(cat $F); exit 0; fi
+if [ "$RUN" = mix_bad ]; then exit 7; fi
 mkdir -p $C; echo "$RUN $LR $SEED $CONFIG $TRAIN_DATA" >> $OUT_ROOT/trained; echo $STOP_AT > $F
+if [ "$STOP_AT" = 4000 ]; then validate 4000; fi
 """)
         _write(root / "ladder/export/export_hf.sh", b"""
 mkdir -p $OUT; echo "$CONFIG $CKPT $ITER" >> $OUT_ROOT/exported
@@ -269,7 +277,7 @@ json.dump({"model": a["--model"], "items": a["--items"]}, open(a["--out"], "w"))
         def task(stop_at: int, rc: int = 0, **env) -> str:
             env = {**os.environ, "PATH": f"{root}/bin:{os.environ['PATH']}", "MIX_LIST": str(root / "list.jsonl"),
                    "OUT_ROOT": str(root / "out"), "POOL": "/p", "STOP_AT": str(stop_at), "BENCH_ITEMS": "/items.jsonl",
-                   **env}
+                   "VALID_SETS": str(root / "valid_sets.tsv"), **env}
             r = subprocess.run(["bash", "data_mixing/mix_sweep.sh"], cwd=root, env=env, capture_output=True, text=True)
             assert r.returncode == rc, r.stdout + r.stderr
             return r.stdout
@@ -278,6 +286,7 @@ json.dump({"model": a["--model"], "items": a["--items"]}, open(a["--out"], "w"))
         assert "preempted" in task(1600, **odd)                                 # after the first checkpoint of x-y
         assert not (runs / "mix_x-y/DONE").exists() and (runs / "mix_x-y/ckpt").exists() and not (runs / "mix_last").exists()
         task(4000, **odd)                                                       # the requeued job finishes both
+        assert not (root / "out/evaluated").exists()                            # their logs have the final validation
         assert (runs / "mix_x-y/DONE").exists() and (runs / "mix_last/DONE").exists() and not (runs / "mix_x-y/ckpt").exists()
         # the final weights are kept as a HF export and scored on BENCH_ITEMS; the Megatron checkpoints are gone
         assert json.loads((runs / "mix_x-y/bench.json").read_text()) == {
@@ -290,6 +299,33 @@ json.dump({"model": a["--model"], "items": a["--items"]}, open(a["--out"], "w"))
             f"llama3_mix {runs}/mix_{r}/ckpt/main 4000" for r in ("x-y", "last")]  # once per run, at its last iteration
         task(4000, MIX_TASK="0", MIX_TASKS="4", BENCH_ITEMS="")                # line 1 (m1): no benchmark score
         assert (runs / "mix_m1/DONE").exists() and (runs / "mix_m1/hf").exists() and not (runs / "mix_m1/bench.json").exists()
+
+        # a run stopped during its final validation: saved at 4000, no validation in its log
+        with open(root / "list.jsonl", "a") as f:
+            f.write(json.dumps({"name": "v", "groups": {"education": 1}, "lr": "3e-3", "seed": 7}) + "\n")
+        five = {"MIX_TASK": "4", "MIX_TASKS": "5"}                                # line 5: v
+        sweep = HERE.parent / "mix_sweep.sh"
+        # (the job dies with the preemption right after training: a stand-in, return before the check)
+        hooked = sweep.read_bytes().replace(b"\n    if ! final_validation ", b"\n    [ -z \"${DIE:-}\" ] || return 3\n    if ! final_validation ")
+        assert hooked != sweep.read_bytes()
+        _write(root / "data_mixing/mix_sweep.sh", hooked)
+        task(4000, NO_VAL="mix_v", DIE="1", **five)                             # trained to 4000; no validation printed
+        assert not (runs / "mix_v/DONE").exists() and not (root / "out/evaluated").exists()
+        shutil.copy(sweep, root / "data_mixing/mix_sweep.sh")
+        out = task(4000, **five)                                                 # requeued: validated, then exported
+        assert "no validation at iteration 4000" in out and (root / "out/evaluated").read_text() == "mix_v 4000\n"
+        assert (runs / "mix_v/DONE").exists() and (runs / "mix_v/bench.json").exists()
+        assert sum(1 for x in (root / "out/trained").read_text().splitlines() if x.startswith("mix_v ")) == 1
+        log = (root / "logs/mix_v.out").read_text()
+        assert log.index("validating that checkpoint") < log.index("validation-all loss at iteration 4000")
+        task(4000, **five)                                                       # done: nothing again
+        assert (root / "out/evaluated").read_text() == "mix_v 4000\n"
+        # the validation pass did not print it either: the run fails, the job reports it
+        with open(root / "list.jsonl", "a") as f:
+            f.write(json.dumps({"name": "w", "groups": {"education": 1}, "lr": "3e-3", "seed": 7}) + "\n")
+        out = task(4000, rc=1, NO_VAL="mix_w", MIX_TASK="5", MIX_TASKS="6")
+        assert "still no validation at iteration 4000" in out and "line 6 FAILED" in out
+        assert not (runs / "mix_w/DONE").exists() and (runs / "mix_w/ckpt").exists()
         assert "line 3 FAILED" in task(4000, rc=1, MIX_TASK="2", MIX_TASKS="4")
         task(4000, SLURM_ARRAY_TASK_ID="3")                                     # an old-style job: exactly its own line
 

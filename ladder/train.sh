@@ -34,6 +34,8 @@
 #   LR, MBS, SEED, RUN (run directory name, default <CONFIG>_<OPT>_lr<LR><HEAD_TAG>), WANDB_PROJECT, VENV
 #   NNODES, NODE_RANK, MASTER_ADDR, MASTER_PORT, GPUS_PER_NODE   (set by the launchers)
 #   DRY_RUN=1     print the plan and the command, launch nothing
+#   EVAL_ONLY=1   validate the run's last checkpoint (--skip-train): no training, nothing saved. For a run
+#                 stopped during the validation after its last save (data_mixing/mix_sweep.sh uses it)
 #   SKIP_TOKENIZER_CHECK=1   skip ladder/data/check_tokenizer.py (tokenizer vs config vs data)
 #   TORCH_ELASTIC_SHUTDOWN_TIMEOUT   seconds the ranks get to save after a SIGTERM (default 100)
 #   EXTRA_ARGS    appended to the Megatron arguments
@@ -180,8 +182,14 @@ branch)
     echo "MODE must be stable or branch, got $MODE" >&2; exit 1 ;;
 esac
 
+if [ "${EVAL_ONLY:-0}" = 1 ]; then   # the last checkpoint of this run (or branch), validated as it is
+    if [ "$(latest_iter "$CKPT")" -eq 0 ] && [ "${DRY_RUN:-0}" != 1 ]; then
+        echo "EVAL_ONLY=1: no checkpoint in $CKPT" >&2; exit 1
+    fi
+    LOAD_ARGS=(--load "$CKPT")
+    SAVE_ARGS=(--skip-train)
 # Already at the target: Megatron would load it and train past it, so stop here.
-if [ "$(latest_iter "$CKPT")" -ge "$TARGET" ]; then
+elif [ "$(latest_iter "$CKPT")" -ge "$TARGET" ]; then
     echo "$RUN/$TAG already reached iteration $TARGET ($CKPT); nothing to do"
     exit 0
 fi
@@ -267,9 +275,12 @@ if [ "$NODE_RANK" = 0 ]; then
 fi
 
 # Slurm sends SIGTERM to torchrun as well as to the ranks, and torchrun then gives the ranks this many
-# seconds before SIGKILL (torch's default is 30). A SIGTERM that lands in a validation is only acted on
-# after it (llama3_r1 on 8 GPUs validates for ~40 s), then the save takes ~1 s. Polaris idle QoS: SIGKILL
-# 120 s (GraceTime) after the preemption SIGTERM, so stay below that.
+# seconds before SIGKILL (torch's default is 30). A rank acts on it after its current training or
+# validation iteration (a validation stops there and reports nothing), then saves (~1 s for llama3_r1).
+# Polaris idle QoS: SIGKILL 120 s (GraceTime) after the preemption SIGTERM, so stay below that. But the
+# node epilog (/opt/polaris/gpu-handoff-v1) wants the GPUs free 30 s after the job ends, which on a
+# preemption is at once, and drains the node otherwise: a stop or save that takes longer than that
+# costs the cluster a node (on 2026-12-05 four, all from SIGTERMs during a 5-min final validation).
 export TORCH_ELASTIC_SHUTDOWN_TIMEOUT=${TORCH_ELASTIC_SHUTDOWN_TIMEOUT:-100}
 exec python -m torch.distributed.run \
     --nnodes "$NNODES" --node-rank "$NODE_RANK" --nproc-per-node "$GPUS_PER_NODE" \

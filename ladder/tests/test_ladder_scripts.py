@@ -133,6 +133,30 @@ def test_train_stop_tpp_exits_at_decay_start(tmp_path):
     assert arg(stop, "--lr-wsd-decay-iters") == arg(stable, "--lr-wsd-decay-iters")
 
 
+def test_train_eval_only(tmp_path):
+    """EVAL_ONLY=1 validates the run's own last checkpoint: --skip-train, --load of that checkpoint, no --save; without
+    it a run at its target stops before its "== run" line (data_mixing/mix_sweep.sh relies on both)."""
+    def header(res):
+        assert res.returncode == 0, res.stderr
+        m = re.search(r"^== run .* target iteration (\d+),", res.stdout, re.M)
+        return int(m.group(1)) if m else None
+
+    target = header(train_run("llama3_r1", tmp_path, RUN="r"))
+    ckpt = tmp_path / "runs/r/ckpt/main"
+    ckpt.mkdir(parents=True)
+    (ckpt / "latest_checkpointed_iteration.txt").write_text(str(target))
+    res = train_run("llama3_r1", tmp_path, RUN="r")
+    assert header(res) is None and "nothing to do" in res.stdout
+    assert header(train_run("llama3_r1", tmp_path, RUN="r", EVAL_ONLY=1)) == target
+    cmd = train_cmd("llama3_r1", tmp_path, RUN="r", EVAL_ONLY=1)
+    assert "--skip-train" in cmd and "--save" not in cmd and arg(cmd, "--load", str) == str(ckpt)
+    branch = train_cmd("llama3_r1", tmp_path, RUN="r", EVAL_ONLY=1, MODE="branch", TPP=20)
+    assert arg(branch, "--load", str) == str(tmp_path / "runs/r/ckpt/tpp20") and "--ckpt-step" not in branch
+    full = {**os.environ, **FAKE_ENV, "OUT_ROOT": str(tmp_path), "CONFIG": "llama3_r1", "RUN": "empty", "EVAL_ONLY": "1"}
+    res = subprocess.run(["bash", "ladder/train.sh"], cwd=REPO, env=full, capture_output=True, text=True)
+    assert res.returncode != 0 and "no checkpoint" in res.stderr
+
+
 def test_train_rejects_unknown_branch(tmp_path):
     full = {**os.environ, **FAKE_ENV, "OUT_ROOT": str(tmp_path), "CONFIG": "llama3_r1", "DRY_RUN": "1",
             "MODE": "branch", "TPP": "30"}

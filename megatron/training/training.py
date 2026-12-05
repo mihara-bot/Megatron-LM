@@ -5600,6 +5600,15 @@ def evaluate(
                     print_rank_0('Exiting during evaluation, timelimit reached')
                     return None, None, True
 
+            # A SIGTERM stops the evaluation as it stops training (the training loop only checks between
+            # iterations): a long validation would otherwise hold the GPUs well after a preemption, and a
+            # node epilog that waits only a few seconds for them drains the node. Nothing of the
+            # interrupted evaluation is reported; within training, the loop then saves and exits.
+            if cfg.train.exit_signal_handler and any(get_signal_handler().signals_received()):
+                rerun_state_machine.set_mode(rerun_mode)
+                print_rank_0('Exiting during evaluation, signal received')
+                return None, None, True
+
         collected_non_loss_data = None
         if non_loss_data_func is not None:
             collected_non_loss_data = non_loss_data_func(model)
