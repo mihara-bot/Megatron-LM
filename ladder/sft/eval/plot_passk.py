@@ -72,8 +72,10 @@ if SCRIPT_DIR not in sys.path:
 from math_grader import pass_at_k, pass_k_values  # noqa: E402
 
 DEFAULT_EVAL_ROOT = os.path.join(REPO, "logs", "sft_evals")   # eval.sh's EVAL_ROOT default
-TASK_TITLES = {"gsm8k": "GSM8K", "math500": "MATH-500", "amc23": "AMC23", "countdown": "Countdown"}
-TASK_GRADER = {"gsm8k": "gsm8k", "math500": "math", "amc23": "math", "countdown": "countdown"}  # math_passk.yaml
+TASK_TITLES = {"gsm8k": "GSM8K", "math": "MATH", "math500": "MATH-500", "amc23": "AMC23", "countdown": "Countdown",
+               "countdown_sft": "Countdown", "countdown_multi": "Countdown (multi-solution)"}
+TASK_GRADER = {"gsm8k": "gsm8k", "math": "math", "math500": "math", "amc23": "math", "countdown": "countdown",
+               "countdown_sft": "countdown", "countdown_multi": "countdown"}  # math_passk.yaml
 
 # Fixed color per head family (never re-assigned by rank or count): cool hues for a forward margin, warm hues for a
 # reverse one, a neutral gray for the plain baseline. plain/hfn/sfn and their reverse (or SFT-reverse) partners, six

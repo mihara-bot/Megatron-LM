@@ -1,5 +1,5 @@
 #!/bin/bash
-# Offline GSM8K / MATH-500 / AMC-2023 / Countdown pass@k of Hugging Face model directories with vLLM
+# Offline GSM8K / MATH / AMC-2023 / Countdown pass@k of Hugging Face model directories with vLLM
 # (ladder/sft/eval/eval_vllm.py; settings in ladder/sft/eval/math_passk.yaml: the pipeline's tasks, prompts and
 # graders, 64 samples + greedy per problem, all problems). Any HF causal LM works: the exports of
 # ladder/sft/export.sh, or a reference model. One GPU, an environment with vLLM:

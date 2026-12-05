@@ -9,6 +9,10 @@ bash hfd.sh nvidia/OpenMathInstruct-2 --dataset --include "data/train-*" --local
 # SFT evaluation set (gsm8k, math-500, amc23, Countdown)
 bash hfd.sh openai/gsm8k --dataset --include "main/test-*" --local-dir $DATA/gsm8k
 bash hfd.sh HuggingFaceH4/MATH-500 --dataset --local-dir $DATA/MATH-500
+# Full MATH test set (5000 problems; the eval's math task since 2026-12-05; MATH-500 is a subset of it)
+bash hfd.sh EleutherAI/hendrycks_math --dataset --include "*/test-*" --local-dir $DATA/hendrycks_math
+python ladder/sft/eval/prepare_math_eval.py --input $DATA/hendrycks_math --output $DATA/MATH/test.jsonl \
+    --math500 $DATA/MATH-500/test.jsonl
 bash hfd.sh math-ai/amc23 --dataset --local-dir $DATA/amc23
 bash hfd.sh Jiayi-Pan/Countdown-Tasks-3to4 --dataset --local-dir $DATA/Countdown-Tasks-3to4
 python ladder/sft/eval/prepare_countdown_eval.py --input $DATA/Countdown-Tasks-3to4 \

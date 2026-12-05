@@ -14,7 +14,9 @@ mkdir -p logs
 # ---- common ---------------------------------------------------------------------------------------------
 DATA=/fast/users/zhuangxinlin/data
 export OUT_ROOT=/fast/users/zhuangxinlin/ckpts
-export SFT_DATA_DIR=$DATA/sft_megatron/omi2_500k_ep10_llama3   # prepare_sft_data.py output, Llama3 tokenizer
+# prepare_sft_data.py output, Llama3 tokenizer; another data set (e.g. ladder/sft/countdown/run_countdown_sft.sh) sets
+# SFT_DATA_DIR and SFT_TAG (ladder/sft/common.sh) in the environment
+export SFT_DATA_DIR=${SFT_DATA_DIR:-$DATA/sft_megatron/omi2_500k_ep10_llama3}
 export DATA_ROOT=$DATA                                         # eval sets
 export VLLM_PYTHON=/fast/users/zhuangxinlin/envs/vllm/bin/python   # built by ladder/env/setup_vllm_env.sh
 # The pretraining runs, named as ladder/train.sh names them; the CONFIG / LR / HEAD vars of each chain pick the run.
@@ -48,11 +50,14 @@ SBATCH_1GPU=(sbatch --parsable -A polaris -p polaris -N 1 --ntasks-per-node=1 --
 #           Time scales as 1 / SFT_GPUS: R2 ~1 h on 8 GPUs (~0.8M tokens/s), so ~4 h on 2; R1 less
 #   export  1 GPU, Megatron env: every SFT checkpoint -> $SFT_DIR/hf/iter_<N> (head folded, Megatron vs HF logits
 #           checked); the pre-SFT reference, the tpp50 checkpoint -> <pretraining run>/hf/tpp50_iter<N>
-#   eval    1 GPU, vLLM env: GSM8K / MATH-500 / AMC23 / Countdown pass@k of every export ->
+#   eval    1 GPU, vLLM env: GSM8K / MATH / AMC23 / Countdown pass@k of every export (TASKS from the environment
+#           picks others, e.g. TASKS=countdown_sft) ->
 #           logs/sft_evals/<run>/<name>/summary.json for a model at <run dir>/hf/<name> (<run>: the SFT run, or the
 #           pretraining run for the reference), one line per model in logs/sft_evals/{<run>/,}summary.jsonl
 #   eval-t1 (not a default step) 1 GPU, vLLM env: the same eval of the SFT exports sampled at T = 1 instead of 0.6 ->
 #           logs/sft_evals/<run>/<name>_T1
+# PRE=0 (environment): no pre-SFT reference jobs (pre-export, pre-eval), e.g. for all but one of several chains from
+# the same pretraining run with the same TASKS, which would otherwise write the same reference eval at once.
 # AFTER: a job the chain waits for, e.g. the run's tpp50 branch job printed by run_margin_pretrain.sh (also read from
 # the environment, for a single chain picked with CHAINS); without it, submit once that branch has finished.
 # STEPS: which steps (also read from the environment), e.g. STEPS=eval to redo the eval of existing exports (it then has
@@ -92,15 +97,19 @@ sft_chain() (
     case ",$steps," in *,export,*)
         export_sft=$(ITERS=all "${SBATCH_1GPU[@]}" $(qos export) -J "sft-export-$name" -t 04:00:00 \
             ${train:+--dependency=afterok:$train} --wrap 'srun --ntasks=1 ht-run bash ladder/sft/export.sh')
-        export_pre=$(TARGET=pretrained "${SBATCH_1GPU[@]}" $(qos export) -J "pre-export-$name" -t 01:00:00 \
-            ${after:+--dependency=afterok:$after} --wrap 'srun --ntasks=1 ht-run bash ladder/sft/export.sh') ;;
+        if [ "${PRE:-1}" = 1 ]; then
+            export_pre=$(TARGET=pretrained "${SBATCH_1GPU[@]}" $(qos export) -J "pre-export-$name" -t 01:00:00 \
+                ${after:+--dependency=afterok:$after} --wrap 'srun --ntasks=1 ht-run bash ladder/sft/export.sh')
+        fi ;;
     esac
     case ",$steps," in *,eval,*)
         eval_sft=$(MODEL="$SFT_DIR/hf/iter_*" "${SBATCH_1GPU[@]}" $(qos eval) -J "sft-eval-$name" -t 24:00:00 \
             ${export_sft:+--dependency=afterok:$export_sft} --wrap 'srun --ntasks=1 ht-run bash ladder/sft/eval.sh')
-        eval_pre=$(MODEL="$OUT_ROOT/runs/$PRETRAIN_RUN/hf/${PRETRAIN_TAG}_iter*" "${SBATCH_1GPU[@]}" $(qos eval) \
-            -J "pre-eval-$name" -t 04:00:00 ${export_pre:+--dependency=afterok:$export_pre} \
-            --wrap 'srun --ntasks=1 ht-run bash ladder/sft/eval.sh') ;;
+        if [ "${PRE:-1}" = 1 ]; then
+            eval_pre=$(MODEL="$OUT_ROOT/runs/$PRETRAIN_RUN/hf/${PRETRAIN_TAG}_iter*" "${SBATCH_1GPU[@]}" $(qos eval) \
+                -J "pre-eval-$name" -t 04:00:00 ${export_pre:+--dependency=afterok:$export_pre} \
+                --wrap 'srun --ntasks=1 ht-run bash ladder/sft/eval.sh')
+        fi ;;
     esac
     case ",$steps," in *,eval-t1,*)
         eval_t1=$(TEMPERATURE=1 MODEL="$SFT_DIR/hf/iter_*" "${SBATCH_1GPU[@]}" $(qos eval) -J "sft-eval-T1-$name" \

@@ -1,6 +1,9 @@
-# Generation-based pass@k on GSM8K test, MATH-500, AMC-2023 and Countdown with vLLM (ladder/sft/eval/eval_vllm.py).
-# Same tasks, prompts, graders and offline settings as pretrain_LLM_pipeline configs/eval/math_passk.yaml; only the
-# backend differs (vLLM on the exported HF model instead of HF generate on the training model).
+# Generation-based pass@k on GSM8K test, MATH (full test set), AMC-2023 and Countdown with vLLM
+# (ladder/sft/eval/eval_vllm.py). Prompts, graders and offline settings follow pretrain_LLM_pipeline
+# configs/eval/math_passk.yaml; only the backend differs (vLLM on the exported HF model instead of HF generate on the
+# training model), and MATH replaced MATH-500 on 2026-12-05 (MATH-500 is 500 of its 5000 problems: too few to resolve
+# the ~1-2 pp differences between SFT variants).
+# default: false marks a task that runs only when named (eval.sh TASKS=... / eval_vllm.py --tasks ...).
 # Paths start with {data_root} (eval_vllm.py --data-root). The shared prompt is the SFT prompt template
 # (ladder/sft/prepare_sft_data.py PROMPT_TEMPLATE, {problem}); a task's prompt_template replaces it.
 
@@ -13,8 +16,18 @@ tasks:
     gold_field: answer                # number after "####"
     grader: gsm8k                     # last number in the last \boxed{} (else in the completion), numeric match
     max_new_tokens: 512
+  math:
+    # HF EleutherAI/hendrycks_math test splits (5000 problems), made with ladder/sft/eval/prepare_math_eval.py;
+    # answer = the last \boxed{} of the reference solution, as in MATH-500 (checked on its 500 problems)
+    path: "{data_root}/MATH/test.jsonl"
+    expected_size: 5000
+    problem_field: problem
+    gold_field: answer
+    grader: math                      # last \boxed{}, Minerva normalization + sympy equivalence
+    max_new_tokens: 1024
   math500:
-    # HF HuggingFaceH4/MATH-500, split test
+    # HF HuggingFaceH4/MATH-500, split test; the default MATH task until 2026-12-05 (a subset of math above)
+    default: false
     path: "{data_root}/MATH-500/test.jsonl"
     expected_size: 500
     problem_field: problem
@@ -66,6 +79,27 @@ tasks:
 
       Solution:
     stop: ["\nProblem:"]              # the model may go on with a new few-shot problem instead of EOS
+  countdown_sft:
+    # The same Countdown problems with the shared SFT prompt (no few-shot examples): for models SFT-trained on
+    # Countdown (ladder/sft/countdown/), whose training prompts are exactly these
+    default: false
+    path: "{data_root}/countdown/test_tinyzero_1024.jsonl"
+    expected_size: 1024
+    problem_template: "Using the numbers {nums}, create an equation that equals {target}. You can use the basic arithmetic operations (+, -, *, /) and parentheses, and each number must be used exactly once. The answer is the equation itself, for example (1 + 2) * 3, not its value."
+    gold_fields: [nums, target]
+    grader: countdown
+    max_new_tokens: 512
+  countdown_multi:
+    # Held-out Countdown problems with at least 4 integer solutions (rows >= 328704 of Countdown-Tasks-3to4, which
+    # TinyZero uses for neither training nor testing), made with ladder/sft/countdown/make_countdown_sft.py; the SFT
+    # prompt as in countdown_sft. For solution coverage (ladder/sft/eval/plot_frontier.py --x cover)
+    default: false
+    path: "{data_root}/countdown/test_multi_1024.jsonl"
+    expected_size: 1024
+    problem_template: "Using the numbers {nums}, create an equation that equals {target}. You can use the basic arithmetic operations (+, -, *, /) and parentheses, and each number must be used exactly once. The answer is the equation itself, for example (1 + 2) * 3, not its value."
+    gold_fields: [nums, target]
+    grader: countdown
+    max_new_tokens: 512
 
 sampling:
   temperature: 0.6
@@ -73,4 +107,4 @@ sampling:
   seed: 1234
 greedy: true                          # one extra greedy completion per problem -> greedy_acc
 num_samples: 64                       # pass@1, 2, 4, ..., 64 (the pipeline's offline setting)
-max_problems: 0                       # all: GSM8K 1319, MATH-500 500, AMC-2023 40, Countdown 1024
+max_problems: 0                       # all: GSM8K 1319, MATH 5000, AMC-2023 40, Countdown 1024

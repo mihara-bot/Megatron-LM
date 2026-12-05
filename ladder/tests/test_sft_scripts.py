@@ -6,6 +6,7 @@ No GPU, Megatron, vLLM or tokenizer needed. The design follows pretrain_LLM_pipe
 (subset draw, prompt template, epoch order, packing), the expected values below were computed once with that
 repository and are frozen here, so these tests do not need it.
 """
+import dataclasses
 import hashlib
 import json
 import os
@@ -22,6 +23,7 @@ sys.path.insert(0, str(REPO / "ladder" / "sft" / "eval"))
 
 import eval_vllm  # noqa: E402
 import make_sft_subset as subset  # noqa: E402
+import prepare_math_eval  # noqa: E402
 import prepare_sft_data as prep  # noqa: E402
 
 
@@ -192,12 +194,42 @@ def test_countdown_problem_uses_task_prompt():
 def test_eval_config_loads():
     pytest.importorskip("yaml")
     cfg = eval_vllm.load_config(str(REPO / "ladder/sft/eval/math_passk.yaml"), "/data")
-    names = [t.name for t in cfg["tasks"]]
-    assert names == ["gsm8k", "math500", "amc23", "countdown"]
-    assert cfg["tasks"][0].path == "/data/gsm8k/main/test-00000-of-00001.parquet"
+    tasks = {t.name: t for t in cfg["tasks"]}
+    assert list(tasks) == ["gsm8k", "math", "math500", "amc23", "countdown", "countdown_sft", "countdown_multi"]
+    assert [t.name for t in cfg["tasks"] if t.default] == ["gsm8k", "math", "amc23", "countdown"]
+    assert tasks["gsm8k"].path == "/data/gsm8k/main/test-00000-of-00001.parquet"
+    assert tasks["math"].path == "/data/MATH/test.jsonl" and tasks["math"].expected_size == 5000
     assert cfg["prompt_template"] == prep.PROMPT_TEMPLATE
     assert cfg["num_samples"] == 64 and cfg["greedy"] and cfg["max_problems"] == 0
-    assert cfg["tasks"][3].stop == ("\nProblem:",)
+    assert tasks["countdown"].stop == ("\nProblem:",)
+    # countdown_sft: the same problems with the shared SFT prompt (what Countdown SFT data trains on)
+    cd, cd_sft = tasks["countdown"], tasks["countdown_sft"]
+    assert (cd_sft.path, cd_sft.problem_template, cd_sft.gold_fields) == (cd.path, cd.problem_template, cd.gold_fields)
+    assert cd_sft.prompt_template == "" and cd_sft.stop == ()
+    cd_multi = tasks["countdown_multi"]
+    assert (cd_multi.problem_template, cd_multi.prompt_template, cd_multi.default) == (cd.problem_template, "", False)
+    one = dataclasses.replace(cd_sft, expected_size=0)               # one problem instead of the 1024
+    (p,) = eval_vllm.problems_from_docs(one, [{"nums": [3, 5, 7], "target": 22}], cfg["prompt_template"], 0)
+    assert p.prompt.startswith("Solve the following math problem.") and "[3, 5, 7]" in p.prompt
+
+
+def test_prepare_math_eval_records_and_math500_check():
+    rows = {"geometry": [{"problem": "Area?", "level": "Level 2", "type": "Geometry",
+                          "solution": "So it is $\\boxed{4}$, not \\boxed{5}... the area is $\\boxed{\\frac{1}{2}}$."}],
+            "algebra": [{"problem": "Solve  x.", "level": "Level 5", "type": "Algebra", "solution": "$x=\\boxed{3}$"},
+                        {"problem": "y?", "level": "Level ?", "type": "Algebra", "solution": "\\boxed{y}"}]}
+    recs = prepare_math_eval.math_records(rows)
+    assert [r["id"] for r in recs] == ["algebra/0", "algebra/1", "geometry/0"]      # subjects sorted, file order
+    assert [r["answer"] for r in recs] == ["3", "y", "\\frac{1}{2}"]               # last boxed of the solution
+    assert [r["level"] for r in recs] == [5, None, 2]
+    assert prepare_math_eval.mark_math500(recs, [{"problem": "Solve x.", "answer": "3"}]) == 1   # whitespace-insensitive
+    assert [r["in_math500"] for r in recs] == [True, False, False]
+    with pytest.raises(ValueError, match="answer differs"):
+        prepare_math_eval.mark_math500(recs, [{"problem": "Solve x.", "answer": "4"}])
+    with pytest.raises(ValueError, match="not in the MATH test set"):
+        prepare_math_eval.mark_math500(recs, [{"problem": "Other?", "answer": "1"}])
+    with pytest.raises(ValueError, match="no"):
+        prepare_math_eval.math_records({"a": [{"problem": "p", "level": "Level 1", "solution": "no box"}]})
 
 
 def test_compare_hf_versions(tmp_path):

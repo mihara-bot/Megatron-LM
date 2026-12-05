@@ -44,8 +44,13 @@ def test_signatures():
     e = row(0, 0, True, "x = 2.50 and y = $3", "5", task="math500")
     assert pf.result_signature("math500", e) == frozenset([2.5, 3.0])
     cd = row(0, 0, True, "...", "(8 + 2) * 3", task="countdown")
-    assert pf.solution_signature("countdown", cd) == ("(8+2)*3",)
-    assert pf.result_signature("countdown", cd) == frozenset(["(8+2)*3"])
+    same = row(0, 1, True, "...", "3 * (2 + 8)", task="countdown")       # operand order does not count
+    other = row(0, 2, True, "...", "8 * 3 + 2 * 3", task="countdown")    # distributed: another solution
+    for task in ("countdown", "countdown_sft", "countdown_multi"):
+        assert pf.solution_signature(task, cd) == pf.solution_signature(task, same) == ("P(*3,*S(+2,+8))",)
+        assert pf.solution_signature(task, other) != pf.solution_signature(task, cd)
+        assert pf.result_signature(task, cd) == frozenset(["P(*3,*S(+2,+8))"])
+    assert pf.solution_signature("countdown", row(0, 3, True, "...", "8 +* 2", task="countdown")) == ("8+*2",)
 
 
 def test_problem_metrics():
@@ -54,7 +59,7 @@ def test_problem_metrics():
             row(0, 2, True, "4 + 3 = 7 \\boxed{7}", "7"),
             row(0, 3, False, "3 * 4 = 12 \\boxed{12}", "12")]
     names = pf.metric_names(4)
-    assert names == ["pass@1", "pass@2", "pass@4", "maj@4", "sol", "res", "ans", "wrong"]
+    assert names == ["pass@1", "pass@2", "pass@4", "maj@4", "sol", "res", "ans", "wrong", "cover"]
     v = dict(zip(names, pf.problem_metrics("gsm8k", rows, "gsm8k")))
     assert v["pass@1"] == pytest.approx(0.75)
     assert v["pass@4"] == 1.0
@@ -62,6 +67,20 @@ def test_problem_metrics():
     assert v["sol"] == 2          # (3,4,7,7) twice, (4,3,7,7) once
     assert v["res"] == 1          # {7} for all three
     assert v["ans"] == 2 and v["wrong"] == 1
+    assert math.isnan(v["cover"])                                    # not a countdown task
+
+
+def test_countdown_coverage():
+    gold = json.dumps({"nums": [8, 3, 6, 2], "target": 30}, sort_keys=True)
+    total = pf.countdown_solution_count(gold)
+    assert total >= 3                                                # (8+2)*(6-3), 3*(8*2-6), 3*(6+8/2), ...
+    def cd(i, eq, ok=True):
+        r = row(0, i, ok, "...", eq, task="countdown_multi")
+        r["gold"] = gold
+        return r
+    rows = [cd(0, "(8 + 2) * (6 - 3)"), cd(1, "(6 - 3) * (2 + 8)"), cd(2, "3 * (8 * 2 - 6)"), cd(3, "8 * 3", False)]
+    v = dict(zip(pf.metric_names(4), pf.problem_metrics("countdown_multi", rows, "countdown")))
+    assert v["sol"] == 2 and v["cover"] == pytest.approx(2 / total)
 
 
 def test_interp_and_gap():

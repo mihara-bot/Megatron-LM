@@ -1,4 +1,4 @@
-"""Offline pass@k on GSM8K / MATH-500 / AMC-2023 / Countdown of an exported HF model, with vLLM.
+"""Offline pass@k on GSM8K / MATH / AMC-2023 / Countdown of an exported HF model, with vLLM.
 
 The vLLM counterpart of pretrain_LLM_pipeline's offline eval (src/eval/math_passk.py, src/cli/eval_math_passk.py):
 same tasks, prompts, graders (math_grader.py, copied), pass@k estimator and summary keys; settings in
@@ -6,7 +6,10 @@ math_passk.yaml next to this file. Run on the HF directory written by ladder/exp
 Llama / Qwen3; a feature-norm head is already folded into lm_head):
 
     python ladder/sft/eval/eval_vllm.py --model <hf dir> --data-root /fast/users/zhuangxinlin/data \\
-        --output-dir <dir> [--tasks gsm8k math500] [--num-samples 16] [--max-problems 100] [--temperature 1]
+        --output-dir <dir> [--tasks gsm8k math] [--num-samples 16] [--max-problems 100] [--temperature 1]
+
+Without --tasks it runs the config's default tasks (those without ``default: false``: gsm8k, math, amc23,
+countdown); --tasks names any of them, e.g. math500 or countdown_sft.
 
 Prompts are tokenized here without special tokens (no BOS), as in SFT training and in the pipeline, and given
 to vLLM as token ids, so the tokenizer's own BOS default never applies. Each problem gets num_samples sampled
@@ -47,6 +50,7 @@ class EvalTask:
     gold_fields: Tuple[str, ...] = ()
     prompt_template: str = ""
     stop: Tuple[str, ...] = ()
+    default: bool = True      # run without --tasks; false: only when named
 
 
 @dataclass(frozen=True)
@@ -82,6 +86,7 @@ def load_config(path: str, data_root: str) -> Dict[str, Any]:
             gold_fields=gold_fields,
             prompt_template=str(t.get("prompt_template") or ""),
             stop=tuple(str(s) for s in (t.get("stop") or ()) if str(s)),
+            default=bool(t.get("default", True)),
         ))
     sampling = raw.get("sampling") or {}
     return {
@@ -227,7 +232,8 @@ def main(argv=None) -> None:
     parser.add_argument("--config", default=os.path.join(HERE, "math_passk.yaml"))
     parser.add_argument("--data-root", required=True, help="replaces {data_root} in the task paths")
     parser.add_argument("--output-dir", required=True)
-    parser.add_argument("--tasks", nargs="+", default=None, help="subset of the config's tasks")
+    parser.add_argument("--tasks", nargs="+", default=None,
+                        help="tasks of the config to run (default: its default tasks)")
     parser.add_argument("--num-samples", type=int, default=None)
     parser.add_argument("--max-problems", type=int, default=None)
     parser.add_argument("--temperature", type=float, default=None, help="of the sampled completions")
@@ -256,7 +262,7 @@ def main(argv=None) -> None:
     cfg = load_config(args.config, args.data_root)
     if args.temperature is not None:
         cfg["temperature"] = args.temperature
-    tasks = [t for t in cfg["tasks"] if args.tasks is None or t.name in args.tasks]
+    tasks = [t for t in cfg["tasks"] if (t.name in args.tasks if args.tasks else t.default)]
     if args.tasks and len(tasks) != len(set(args.tasks)):
         raise SystemExit(f"unknown task in {args.tasks}; the config has {[t.name for t in cfg['tasks']]}")
     num_samples = cfg["num_samples"] if args.num_samples is None else args.num_samples

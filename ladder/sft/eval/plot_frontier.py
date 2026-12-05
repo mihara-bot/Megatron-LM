@@ -24,7 +24,11 @@ Per problem, from the sampled completions (greedy rows skipped):
   ans      distinct answers (the grader's extracted answers grouped as in plot_passk.py: numbers by value, the
            correct ones as one); samples without a finished boxed answer do not count.
   wrong    distinct wrong answers.
-For countdown, sol and res are the boxed equation without spaces. Every metric is the mean over problems.
+  cover    countdown tasks only: the share of the problem's solutions that the correct samples found, all solutions
+           enumerated with any rational steps (ladder/sft/countdown/countdown_solver.py); NaN for other tasks.
+For countdown tasks (countdown, countdown_sft, countdown_multi), sol and res are the canonical form of the correct
+equation (countdown_solver.canonical: operand order and grouping of + and * do not count). Every metric is the mean
+over problems.
 
 Figure: rows = --x metrics, columns = --tasks, y = --y (default pass@1); one line per run through its temperatures
 (the lowest temperature is the leftmost point), labeled with T on the first run of each panel. Colors follow
@@ -54,6 +58,7 @@ import math
 import os
 import re
 import sys
+from functools import lru_cache
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -64,11 +69,17 @@ if SCRIPT_DIR not in sys.path:
 import plot_passk as pp  # noqa: E402
 from math_grader import pass_at_k, pass_k_values  # noqa: E402
 
+COUNTDOWN_DIR = os.path.join(os.path.dirname(SCRIPT_DIR), "countdown")
+if COUNTDOWN_DIR not in sys.path:
+    sys.path.insert(0, COUNTDOWN_DIR)
+import countdown_solver  # noqa: E402
+
 X_METRICS = {
     "sol": "Distinct correct solutions",
     "res": "Distinct correct result sets",
     "ans": "Distinct answers",
     "wrong": "Distinct wrong answers",
+    "cover": "Share of all solutions found",
 }
 _NUMBER = re.compile(r"-?\d+(?:\.\d+)?")
 _RESULT = re.compile(r"=\s*\$?\s*(-?\d+(?:\.\d+)?)")
@@ -84,17 +95,37 @@ def _number_value(text: str) -> float:
     return float(text)
 
 
+def is_countdown(task: str) -> bool:
+    return task == "countdown" or task.startswith("countdown_")
+
+
+def countdown_class(row: Dict) -> str:
+    """Canonical form of the graded equation (the raw text without spaces if it does not parse)."""
+    expr = str(row.get("extracted") or "")
+    try:
+        return countdown_solver.canonical(countdown_solver.parse(expr))
+    except (SyntaxError, ValueError, ZeroDivisionError, RecursionError):
+        return "".join(expr.split())
+
+
+@lru_cache(maxsize=None)
+def countdown_solution_count(gold: str) -> int:
+    """All solutions (canonical classes, any rational steps) of a countdown problem; gold = countdown_gold JSON."""
+    spec = json.loads(gold)
+    return len(countdown_solver.solve(spec["nums"], spec["target"], integer=False))
+
+
 def solution_signature(task: str, row: Dict) -> Tuple:
-    """sol: the numbers of the completion in order (countdown: the boxed equation)."""
-    if task == "countdown":
-        return ("".join(str(row.get("extracted") or "").split()),)
+    """sol: the numbers of the completion in order (countdown: the equation's canonical form)."""
+    if is_countdown(task):
+        return (countdown_class(row),)
     return tuple(_NUMBER.findall(str(row.get("text") or "").replace(",", "")))
 
 
 def result_signature(task: str, row: Dict) -> frozenset:
-    """res: the set of values right after an "=" (countdown: the boxed equation)."""
-    if task == "countdown":
-        return frozenset(["".join(str(row.get("extracted") or "").split())])
+    """res: the set of values right after an "=" (countdown: the equation's canonical form)."""
+    if is_countdown(task):
+        return frozenset([countdown_class(row)])
     return frozenset(_number_value(v) for v in _RESULT.findall(str(row.get("text") or "").replace(",", "")))
 
 
@@ -110,8 +141,13 @@ def problem_metrics(task: str, rows: Sequence[Dict], grader: str) -> List[float]
     correct = [r for r in rows if r.get("correct")]
     answers = {k for k in keys if k is not None}
     values = [pass_at_k(n, c, k) for k in pass_k_values(n)] + [pp._vote(keys)]
-    values += [len({solution_signature(task, r) for r in correct}), len({result_signature(task, r) for r in correct}),
-               len(answers), len(answers - {pp.CORRECT})]
+    sols = {solution_signature(task, r) for r in correct}
+    values += [len(sols), len({result_signature(task, r) for r in correct}), len(answers), len(answers - {pp.CORRECT})]
+    cover = math.nan
+    if is_countdown(task) and rows and rows[0].get("gold"):
+        total = countdown_solution_count(str(rows[0]["gold"]))
+        cover = len(sols) / total if total else math.nan
+    values.append(cover)
     return [float(v) for v in values]
 
 
