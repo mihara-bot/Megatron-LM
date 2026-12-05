@@ -1,19 +1,21 @@
 #!/bin/bash
-# Train one small model per mixture: every line of a run list is one run on one GPU.
+# Train one small model per mixture: every line of a run list is one run on GPUS GPUs of one node (default 1).
 #
 #   bash data_mixing/mix_sweep.sh data_mixing/configs/sweeps/m1_lr.jsonl        # submit from the repo root, env activated
 #   JOBS=8 bash data_mixing/mix_sweep.sh LIST                                   # at most 8 jobs (default: one per run)
+#   CONFIG=llama3_mix_r1 GPUS=4 POOL=... bash data_mixing/mix_sweep.sh LIST     # the R1-sized proxy, 4 GPUs per run
 #   DRY_RUN=1 bash data_mixing/mix_sweep.sh LIST                                # print the sbatch commands only
 #   python data_mixing/objective.py --pool "$POOL" logs/mix_*.out               # results
 #
-# The runs are dealt to JOBS ordinary 1-GPU jobs (Polaris refuses job arrays); a job trains its runs one after the other.
-# The default, one job per run, lets every run start as soon as any one GPU is free on the idle QoS.
+# The runs are dealt to JOBS ordinary GPUS-GPU jobs (Polaris refuses job arrays); a job trains its runs one after the other.
+# The default, one job per run, lets every run start as soon as GPUS GPUs of a node are free on the idle QoS.
 # LIST: JSON lines {"name": ..., "groups": "m1" or {group: weight}, "lr": "3e-3", "seed": 1234}. A run is called
 # mix_<name> and logs to logs/mix_<name>.out; names must be unique across lists, because a finished run is never
 # trained again. Environment (defaults in brackets):
 #   POOL    [/fast/users/zhuangxinlin/megatron_data/llama3/climbmix_pool_6e8]  from pool_polaris.sh fetch
 #   VALID_SETS [$POOL/valid_sets_fast.tsv]  2M tokens per set; runs validate once, at the end (~5 min)
 #   CONFIG  [llama3_mix]   OPT [muon]   QOS [polaris_idle]   TIME [24:00:00]
+#   GPUS    [1]  GPUs per run (one node); 16 CPUs and 64 GB per GPU
 #   BENCH_ITEMS [/fast/users/zhuangxinlin/data/bench_items/small_train_n1000.jsonl]  from bench_items.sh; empty = no
 #           benchmark score
 #   OUT_ROOT [/fast/users/zhuangxinlin/ckpts/mix]   runs/<run>/{tb,hf,bench.json,DONE}
@@ -40,10 +42,11 @@ if [ -z "$MIX_TASK" ]; then   # submit
         exit 1
     fi
     mkdir -p logs
-    export MIX_LIST=$LIST VAL_GROUPS=1 VALID_SETS=${VALID_SETS:-$POOL/valid_sets_fast.tsv} GPUS_PER_NODE=1 ENTRY=data_mixing/mix_sweep.sh
+    GPUS=${GPUS:-1}
+    export MIX_LIST=$LIST VAL_GROUPS=1 VALID_SETS=${VALID_SETS:-$POOL/valid_sets_fast.tsv} GPUS_PER_NODE=$GPUS ENTRY=data_mixing/mix_sweep.sh
     JOBS=${JOBS:-$N}; if [ "$JOBS" -gt "$N" ]; then JOBS=$N; fi
     for ((k = 0; k < JOBS; k++)); do
-        CMD=(sbatch --qos="${QOS:-polaris_idle}" --requeue --gpus-per-node=1 --cpus-per-task=16 --mem=64G
+        CMD=(sbatch --qos="${QOS:-polaris_idle}" --requeue --gpus-per-node="$GPUS" --cpus-per-task=$((16 * GPUS)) --mem=$((64 * GPUS))G
              --time="${TIME:-24:00:00}" --job-name="mix-$(basename "$LIST" .jsonl)-$k" ladder/launch/slurm.sbatch)
         if [ "${DRY_RUN:-0}" = 1 ]; then echo "MIX_TASK=$k MIX_TASKS=$JOBS ${CMD[*]}"; else MIX_TASK=$k MIX_TASKS=$JOBS "${CMD[@]}"; fi
     done
@@ -83,13 +86,19 @@ for k, v in {"RUN": "mix_" + r["name"], "LR": r["lr"], "SEED": r["seed"], "MIX_G
     local dir=$OUT_ROOT/runs/$RUN end
     if [ -f "$dir/DONE" ]; then echo "$RUN is done"; return 0; fi
     echo "$(date '+%F %T') $RUN -> logs/$RUN.out"
-    TRAIN_DATA=$(python data_mixing/pool_weights.py --pool "$POOL" --train-tokens 1.05e9 --groups "$MIX_GROUPS" 2>> "logs/$RUN.out") || return 1
-    export TRAIN_DATA
     export EXTRA_ARGS="--start-eval-at-iter 1000000000 ${EXTRA_ARGS:-}"   # only the evaluation after training
     # train.sh also exits 0 when a preempted run has saved and stopped, so "done" means the last iteration was saved.
-    # The target from a dry run; EVAL_ONLY=1, because train.sh stops before printing it when the run is at its target.
-    end=$(EVAL_ONLY=1 DRY_RUN=1 bash ladder/train.sh | sed -n 's/^== run .* target iteration \([0-9]*\),.*/\1/p') || return 1
+    # The target from a dry run (it reads no data); EVAL_ONLY=1, because train.sh stops before printing it when the run
+    # is at its target.
+    end=$(TRAIN_DATA=dry-run EVAL_ONLY=1 DRY_RUN=1 bash ladder/train.sh | sed -n 's/^== run .* target iteration \([0-9]*\),.*/\1/p') \
+        || return 1
     if [ -z "$end" ]; then echo "$RUN: no target iteration from a dry run of ladder/train.sh" | tee -a "logs/$RUN.out"; return 1; fi
+    # the run's tokens (iterations x GBS x SEQ_LEN of its config): pool_weights checks how often it reads each cluster
+    local tokens
+    tokens=$(bash -c 'source "ladder/configs/$CONFIG.sh" && echo $((GBS * SEQ_LEN))') || return 1
+    TRAIN_DATA=$(python data_mixing/pool_weights.py --pool "$POOL" --train-tokens $((end * tokens)) --groups "$MIX_GROUPS" \
+        2>> "logs/$RUN.out") || return 1
+    export TRAIN_DATA
     bash ladder/train.sh >> "logs/$RUN.out" 2>&1 || return 1
     if [ "$(cat "$dir/ckpt/main/latest_checkpointed_iteration.txt" 2>/dev/null)" != "$end" ]; then return 3; fi
     if ! final_validation "logs/$RUN.out" "$end"; then   # stopped during the validation after the last save

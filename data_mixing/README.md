@@ -78,7 +78,10 @@ FAMILY=llama3 TOKENS=1e9 bash data_mixing/pool_polaris.sh fetch     # first 1B t
   mean, no `choice`) or from other items (`DRY_RUN=1` lists them; ~1 min a run, `JOBS` 1-GPU jobs); `objective.py`
   leaves out, with a warning, the scores of another version. `regmix.py` samples the mixtures (`--start K` continues a
   sweep with new ones) and fits the results: `fit --list A --list B --target group|cluster|bench|choice` also reports
-  what the other targets predict for the chosen mixtures. `configs/sweeps/m1_seeds_bench.jsonl` trains m1 with 3 more
+  what the other targets predict for the chosen mixtures. Whether a choice holds at a larger scale:
+  `CONFIG=llama3_mix_r1 GPUS=4 POOL=.../climbmix_pool_2e9 bash data_mixing/mix_sweep.sh LIST`, the llama3_r1 model in
+  one run to TPP 20 (7000 iterations, 7.34B tokens, the schedule of the R1 TPP20 branch; ~3.7 h on 4 GPUs). Its pool
+  needs `TOKENS=2e9` per cluster: with 6e8, m1 and the group-best mixture read some clusters up to twice. `configs/sweeps/m1_seeds_bench.jsonl` trains m1 with 3 more
   seeds, for the seed noise of the benchmark targets (the first m1 seed runs kept no weights); seeds 1235 and 1236 are
   also reruns of `m1_s1235` / `m1_s1236`, so they show the GPU nondeterminism of one seed.
 - **Fetched pools are nested:** `TOKENS=1e9` holds the first documents of `TOKENS=2e9`. A cluster smaller than

@@ -133,6 +133,22 @@ def test_train_stop_tpp_exits_at_decay_start(tmp_path):
     assert arg(stop, "--lr-wsd-decay-iters") == arg(stable, "--lr-wsd-decay-iters")
 
 
+def test_mix_r1_config_is_the_r1_tpp20_branch(tmp_path):
+    """llama3_mix_r1 (data_mixing proxy): the llama3_r1 model and batch in one WSD run to TPP 20, with the schedule
+    of the R1 TPP20 branch (which runs, on its own data order, after a stable run to TPP 100)."""
+    mix = train_cmd("llama3_mix_r1", tmp_path, OPT="muon")
+    br = train_cmd("llama3_r1", tmp_path, OPT="muon", MODE="branch", TPP=20)
+    for flag in ("--num-layers", "--hidden-size", "--ffn-hidden-size", "--num-attention-heads", "--num-query-groups",
+                 "--seq-length", "--global-batch-size", "--micro-batch-size", "--lr-warmup-iters"):
+        assert arg(mix, flag) == arg(br, flag), flag
+    assert arg(mix, "--train-iters") == arg(mix, "--lr-decay-iters") == arg(br, "--lr-decay-iters") == 7000
+    assert arg(mix, "--lr-wsd-decay-iters") == arg(br, "--lr-wsd-decay-iters") == 1400
+    assert "--exit-interval" not in mix and "--ckpt-step" not in mix
+    assert arg(mix, "--lr", float) == 3.4e-3                                    # its own default, not R1's
+    assert arg(train_cmd("llama3_mix_r1", tmp_path, OPT="muon", LR="2e-3"), "--lr", float) == 2e-3
+    assert arg(train_cmd("llama3_r1", tmp_path, OPT="muon"), "--lr", float) == 1e-3
+
+
 def test_train_eval_only(tmp_path):
     """EVAL_ONLY=1 validates the run's own last checkpoint: --skip-train, --load of that checkpoint, no --save; without
     it a run at its target stops before its "== run" line (data_mixing/mix_sweep.sh relies on both)."""

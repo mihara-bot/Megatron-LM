@@ -243,7 +243,12 @@ def test_mix_sweep_task():
         shutil.copy(HERE.parent / "mix_sweep.sh", root / "data_mixing")
         _write(root / "bin/python", f'#!/bin/bash\nexec "{sys.executable}" "$@"\n'.encode())
         os.chmod(root / "bin/python", 0o755)
-        _write(root / "data_mixing/pool_weights.py", b"import sys; print('0.5 /p/a 0.5 /p/b' if sys.argv[-1] == '{\"education\": 1}' else 'bad')")
+        _write(root / "data_mixing/pool_weights.py", b"""import sys
+a = sys.argv[1:]
+open("pool_weights.calls", "a").write(a[a.index("--train-tokens") + 1] + "\\n")   # the cwd: the test root
+print('0.5 /p/a 0.5 /p/b' if a[-1] == '{"education": 1}' else 'bad')
+""")
+        _write(root / "ladder/configs/llama3_mix.sh", (HERE.parents[1] / "ladder/configs/llama3_mix.sh").read_bytes())
         _write(root / "valid_sets.tsv", b"all /p/val\ng1 /p/g1\n")
         _write(root / "ladder/train.sh", b"""
 C=$OUT_ROOT/runs/$RUN/ckpt/main; F=$C/latest_checkpointed_iteration.txt
@@ -287,6 +292,8 @@ json.dump({"model": a["--model"], "items": a["--items"]}, open(a["--out"], "w"))
         assert not (runs / "mix_x-y/DONE").exists() and (runs / "mix_x-y/ckpt").exists() and not (runs / "mix_last").exists()
         task(4000, **odd)                                                       # the requeued job finishes both
         assert not (root / "out/evaluated").exists()                            # their logs have the final validation
+        # the read check sees the run's tokens: 4000 iterations x 64 x 4096 (llama3_mix)
+        assert set((root / "pool_weights.calls").read_text().split()) == {str(4000 * 64 * 4096)}
         assert (runs / "mix_x-y/DONE").exists() and (runs / "mix_last/DONE").exists() and not (runs / "mix_x-y/ckpt").exists()
         # the final weights are kept as a HF export and scored on BENCH_ITEMS; the Megatron checkpoints are gone
         assert json.loads((runs / "mix_x-y/bench.json").read_text()) == {
@@ -424,6 +431,9 @@ def test_mix_sweep_submit_needs_bench_items():
         for items in (str(root / "items.jsonl"), ""):
             r = submit(BENCH_ITEMS=items)
             assert r.returncode == 0 and "sbatch" in r.stdout, r.stderr
+            assert "--gpus-per-node=1 --cpus-per-task=16 --mem=64G" in r.stdout
+        r = submit(BENCH_ITEMS="", GPUS="4")                                      # the R1-sized proxy
+        assert r.returncode == 0 and "--gpus-per-node=4 --cpus-per-task=64 --mem=256G" in r.stdout, r.stdout
 
 
 def test_regmix_sample_continues():

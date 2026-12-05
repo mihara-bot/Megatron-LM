@@ -1,0 +1,6 @@
+{"name": "r1_m1_s1234", "groups": "m1", "lr": "3.4e-3", "seed": 1234}
+{"name": "r1_m1_s1235", "groups": "m1", "lr": "3.4e-3", "seed": 1235}
+{"name": "r1_m1_s1236", "groups": "m1", "lr": "3.4e-3", "seed": 1236}
+{"name": "r1_group_s1234", "groups": {"business": 0.098, "computing": 0.1604, "consumer": 0.1613, "education": 0.1354, "games_arts": 0.128, "health": 0.1131, "science_nature": 0.0793, "society": 0.1245}, "lr": "3.4e-3", "seed": 1234}
+{"name": "r1_group_s1235", "groups": {"business": 0.098, "computing": 0.1604, "consumer": 0.1613, "education": 0.1354, "games_arts": 0.128, "health": 0.1131, "science_nature": 0.0793, "society": 0.1245}, "lr": "3.4e-3", "seed": 1235}
+{"name": "r1_group_s1236", "groups": {"business": 0.098, "computing": 0.1604, "consumer": 0.1613, "education": 0.1354, "games_arts": 0.128, "health": 0.1131, "science_nature": 0.0793, "society": 0.1245}, "lr": "3.4e-3", "seed": 1236}
