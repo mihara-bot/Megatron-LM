@@ -51,10 +51,23 @@ FAMILY=llama3 TOKENS=1e9 bash data_mixing/pool_polaris.sh fetch     # first 1B t
   their m1 proportions) and checks how often a run of `--train-tokens` reads each cluster:
   `export TRAIN_DATA="$(python data_mixing/pool_weights.py --pool DIR --train-tokens 2e9 --groups '{"education": 0.4, "computing": 0.6}')"`.
 - **Objective of a mixture:** `python data_mixing/objective.py --pool DIR logs/*.out` reads the training logs and prints,
-  per run, the mean loss over the 8 groups (primary), the cluster-weighted mean (robustness check) and bits per byte.
+  per run, the mean loss over the 8 groups (primary), the cluster-weighted mean (robustness check), bits per byte, and
+  `bench` when the run has a benchmark score (below).
+- **Benchmark target (`bench`):** bits per byte of the right answers of the 11 multiple-choice tasks of lm-eval's `small`
+  set (lambada_openai has no training split and is skipped), 0-shot, on up to 1000 documents per task from their
+  training splits, so the documents that choose a mixture are not the ones `ladder/eval/lm_eval.sh` reports. Every task
+  counts the same. `bench_items.sh` builds the items once (vLLM env, lm-eval, offline; ~30 s, 10,400 items):
+  `VLLM_PYTHON=/fast/users/zhuangxinlin/envs/vllm/bin/python bash data_mixing/bench_items.sh`
+  -> `/fast/users/zhuangxinlin/data/bench_items/small_train_n1000.jsonl`. `bench_bpb.py` scores a Hugging Face model on
+  them exactly as lm-eval encodes a loglikelihood request under the ladder convention (no BOS, EOS as the prefix token),
+  which `tests/test_bench.py` checks against lm-eval itself.
 - **Sweeps:** `bash data_mixing/mix_sweep.sh LIST.jsonl` trains one small model (`ladder/configs/llama3_mix.sh`, 1.05B
-  tokens, 1 GPU) per line of a run list (mixture, LR, seed). The runs are dealt to a few 1-GPU jobs on the idle QoS;
-  preempted runs resume. `regmix.py` samples the mixtures and fits the results.
+  tokens, 1 GPU) per line of a run list (mixture, LR, seed). By default every run is its own 1-GPU job on the idle QoS,
+  which starts as soon as one GPU is free (`JOBS=8` deals the runs to 8 jobs instead); preempted runs resume. At its last iteration a run is exported to
+  `runs/<run>/hf/main_iter4000` (kept, ~0.25 GB, so it can be scored on a later target) and scored on `BENCH_ITEMS`
+  (`runs/<run>/bench.json`); then its Megatron checkpoints are deleted. `regmix.py` samples the mixtures
+  (`--start K` continues a sweep with new ones) and fits the results: `fit --list A --list B --target group|cluster|bench`
+  also reports what the other targets predict for the chosen mixtures.
 - **Fetched pools are nested:** `TOKENS=1e9` holds the first documents of `TOKENS=2e9`. A cluster smaller than
   `TOKENS` is taken whole. BlendedDataset repeats a cluster when the mixture asks for more than it holds.
 - **Resuming:** run the same step again. On disk, `tok` and `fetch` stop before leaving less than `MIN_FREE_GB` (100).
@@ -244,6 +257,8 @@ losses are comparable.
 python data_mixing/tests/test_mixlib.py         # stdlib: plans vs a brute-force reading (mix and pool), frozen numbers
 python data_mixing/tests/test_polaris_tools.py  # stdlib: verify_files, report_tokenized, check_download, pool layout
 python data_mixing/tests/test_parquet_e2e.py    # pyarrow + numpy: plan/build/verify/resume on synthetic parquet
+python data_mixing/tests/test_bench.py          # stdlib parts of the bench target; DM_TOKENIZER=... adds torch scoring,
+# DM_TOKENIZER=... DM_EVAL_DATA_DIR=... <vllm python> also checks the scores against lm-eval and builds real items
 DM_TOKENIZER=/path/to/tokenizer python data_mixing/tests/test_parquet_e2e.py   # + tokenize, compared with ladder/data
 # DM_S3_ROOT=s3://bucket/users/<you>/dev/<new name> also runs the pool part on the object store
 ```

@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -194,7 +195,7 @@ def test_objective():
         _write(pool / "val/g2/val.json", json.dumps({"tokens": 100, "bytes": 500}).encode())
 
         def log(name, run, evals):
-            lines = [f"== run /x/runs/{run}, mode stable (main), target iteration 20, 1 x 8 GPUs"]
+            lines = [f"== run {d}/runs/{run}, mode stable (main), target iteration 20, 1 x 8 GPUs"]
             for it, d_ in evals.items():
                 lines += [f" validation-{k} loss at iteration {it} | lm loss value: {v:.6E} | lm loss PPL: 1.0E+01 | " for k, v in d_.items()]
             _write(Path(d) / name, "\n".join(lines).encode())
@@ -215,6 +216,12 @@ def test_objective():
         assert r["iteration"] == 20 and abs(r["group"] - 2.0) < 1e-12 and abs(r["cluster"] - (1 * 1.0 + 3 * 3.0) / 4) < 1e-12
         assert abs(r["bpb"] - (1.0 * 100 / 400 + 3.0 * 100 / 500) / 2 / 0.6931471805599453) < 1e-12 and r["all"] == 2.9
         assert [r["run"] for r in json.loads(out.read_text())] == ["B", "A"]  # best first
+        assert r["bench"] is None and r["bench_tasks"] == {}                  # no bench.json: no benchmark score
+        _write(Path(d) / "runs/A/bench.json", json.dumps({"bench": 1.25, "items_sha256": "s",
+                                                           "tasks": {"t1": {"bpb": 1.0}, "t2": {"bpb": 1.5}}}).encode())
+        objective.main(["--pool", str(pool), a, a2, b, "--json", str(out)])
+        rows = {r["run"]: r for r in json.loads(out.read_text())}
+        assert rows["A"]["bench"] == 1.25 and rows["A"]["bench_tasks"] == {"t1": 1.0, "t2": 1.5} and rows["B"]["bench"] is None
 
 
 def test_mix_sweep_task():
@@ -234,6 +241,14 @@ if [ "$RUN" = mix_bad ] && [ "${DRY_RUN:-0}" != 1 ]; then exit 7; fi
 if [ "${DRY_RUN:-0}" = 1 ]; then echo "== run $OUT_ROOT/runs/$RUN, mode stable (main), target iteration 4000, 1 x 1 GPUs"; exit 0; fi
 mkdir -p $C; echo "$RUN $LR $SEED $CONFIG $TRAIN_DATA" >> $OUT_ROOT/trained; echo $STOP_AT > $F
 """)
+        _write(root / "ladder/export/export_hf.sh", b"""
+mkdir -p $OUT; echo "$CONFIG $CKPT $ITER" >> $OUT_ROOT/exported
+echo '{"validation": {"passed": true}}' > $OUT/export_meta.json
+""")
+        _write(root / "data_mixing/bench_bpb.py", b"""import json, sys
+a = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+json.dump({"model": a["--model"], "items": a["--items"]}, open(a["--out"], "w"))
+""")
         _write(root / "list.jsonl", json.dumps({"name": "m1", "groups": "m1", "lr": "1e-3", "seed": 1}).encode() + b"\n"
                + json.dumps({"name": "x-y", "groups": {"education": 1}, "lr": "3e-3", "seed": 7}).encode() + b"\n")
 
@@ -243,7 +258,8 @@ mkdir -p $C; echo "$RUN $LR $SEED $CONFIG $TRAIN_DATA" >> $OUT_ROOT/trained; ech
 
         def task(stop_at: int, rc: int = 0, **env) -> str:
             env = {**os.environ, "PATH": f"{root}/bin:{os.environ['PATH']}", "MIX_LIST": str(root / "list.jsonl"),
-                   "OUT_ROOT": str(root / "out"), "POOL": "/p", "STOP_AT": str(stop_at), **env}
+                   "OUT_ROOT": str(root / "out"), "POOL": "/p", "STOP_AT": str(stop_at), "BENCH_ITEMS": "/items.jsonl",
+                   **env}
             r = subprocess.run(["bash", "data_mixing/mix_sweep.sh"], cwd=root, env=env, capture_output=True, text=True)
             assert r.returncode == rc, r.stdout + r.stderr
             return r.stdout
@@ -253,9 +269,17 @@ mkdir -p $C; echo "$RUN $LR $SEED $CONFIG $TRAIN_DATA" >> $OUT_ROOT/trained; ech
         assert not (runs / "mix_x-y/DONE").exists() and (runs / "mix_x-y/ckpt").exists() and not (runs / "mix_last").exists()
         task(4000, **odd)                                                       # the requeued job finishes both
         assert (runs / "mix_x-y/DONE").exists() and (runs / "mix_last/DONE").exists() and not (runs / "mix_x-y/ckpt").exists()
+        # the final weights are kept as a HF export and scored on BENCH_ITEMS; the Megatron checkpoints are gone
+        assert json.loads((runs / "mix_x-y/bench.json").read_text()) == {
+            "model": str(runs / "mix_x-y/hf/main_iter4000"), "items": "/items.jsonl"}
+        assert (runs / "mix_last/hf/main_iter4000/export_meta.json").exists()
         task(4000, **odd)                                                       # submitted again: nothing is trained
         trained = (root / "out/trained").read_text().splitlines()
         assert trained == ["mix_x-y 3e-3 7 llama3_mix 0.5 /p/a 0.5 /p/b"] * 2 + ["mix_last 3e-3 7 llama3_mix 0.5 /p/a 0.5 /p/b"]
+        assert (root / "out/exported").read_text().splitlines() == [
+            f"llama3_mix {runs}/mix_{r}/ckpt/main 4000" for r in ("x-y", "last")]  # once per run, at its last iteration
+        task(4000, MIX_TASK="0", MIX_TASKS="4", BENCH_ITEMS="")                # line 1 (m1): no benchmark score
+        assert (runs / "mix_m1/DONE").exists() and (runs / "mix_m1/hf").exists() and not (runs / "mix_m1/bench.json").exists()
         assert "line 3 FAILED" in task(4000, rc=1, MIX_TASK="2", MIX_TASKS="4")
         task(4000, SLURM_ARRAY_TASK_ID="3")                                     # an old-style job: exactly its own line
 
@@ -273,6 +297,85 @@ def test_regmix_sample():
         for g in regmix.m1_groups():                                # every group is covered on both sides of its equal share
             w = [r["groups"][g] for r in rows]
             assert min(w) < 0.06 and max(w) > 0.2, g
+
+
+def test_mix_sweep_submit_needs_bench_items():
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        (root / "data_mixing").mkdir()
+        shutil.copy(HERE.parent / "mix_sweep.sh", root / "data_mixing")
+        _write(root / "pool/valid_sets_fast.tsv", b"all /p/val\n")
+        _write(root / "list.jsonl", json.dumps({"name": "a", "groups": "m1", "lr": "1e-3", "seed": 1}).encode() + b"\n")
+
+        def submit(**env):
+            env = {**os.environ, "POOL": str(root / "pool"), "DRY_RUN": "1", **env}
+            return subprocess.run(["bash", "data_mixing/mix_sweep.sh", "list.jsonl"], cwd=root, env=env,
+                                  capture_output=True, text=True)
+
+        r = submit(BENCH_ITEMS=str(root / "missing.jsonl"))
+        assert r.returncode == 1 and "bench_items.sh" in r.stderr
+        _write(root / "items.jsonl", b"{}\n")
+        for items in (str(root / "items.jsonl"), ""):
+            r = submit(BENCH_ITEMS=items)
+            assert r.returncode == 0 and "sbatch" in r.stdout, r.stderr
+
+
+def test_regmix_sample_continues():
+    with tempfile.TemporaryDirectory() as d:
+        whole, first, rest = (Path(d) / f"{n}.jsonl" for n in ("whole", "first", "rest"))
+        regmix.main(["sample", "--n", "128", "--lr", "6e-3", "--out", str(whole)])
+        regmix.main(["sample", "--n", "64", "--lr", "6e-3", "--out", str(first)])
+        regmix.main(["sample", "--start", "64", "--n", "64", "--lr", "6e-3", "--out", str(rest)])
+        assert first.read_text() + rest.read_text() == whole.read_text()
+        assert json.loads(rest.read_text().splitlines()[0])["name"] == "rm064"
+
+
+def test_regmix_fit():
+    """Fit on two lists, a target that only some runs have (bench), and the cross-target report (needs numpy)."""
+    try:
+        import numpy  # noqa: F401
+    except ImportError:
+        print("skip test_regmix_fit: no numpy")
+        return
+    import contextlib
+    import io
+    import random as _random
+
+    groups = sorted(regmix.m1_groups())
+    rng = _random.Random(0)
+    with tempfile.TemporaryDirectory() as d:
+        lists, results = [Path(d) / "a.jsonl", Path(d) / "b.jsonl"], []
+        for k, path in enumerate(lists):
+            with open(path, "w") as f:
+                for i in range(30):
+                    w = regmix.dirichlet({g: 3.0 for g in groups}, rng)
+                    name = f"x{k}_{i}"
+                    f.write(json.dumps({"name": name, "groups": w, "lr": "6e-3", "seed": 1234}) + "\n")
+                    loss = 3 + sum((w[g] - 0.125) ** 2 for g in groups) + 0.5 * w[groups[0]]
+                    results.append({"run": "mix_" + name, "group": loss, "cluster": loss + 0.1 * w[groups[1]],
+                                    "bench": (1 - w[groups[2]]) if k == 1 else None})
+            if k == 0:
+                with open(path, "a") as f:   # an m1 run in a list: no weights to regress on
+                    f.write(json.dumps({"name": "m1_s1", "groups": "m1", "lr": "6e-3", "seed": 1}) + "\n")
+        res = Path(d) / "res.json"
+        res.write_text(json.dumps(results))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            regmix.main(["fit", "--list", str(lists[0]), "--list", str(lists[1]), "--results", str(res),
+                         "--out", str(Path(d) / "best.jsonl")])
+        text = out.getvalue()
+        assert text.startswith("60 runs, group") and re.search(r"cluster +60 runs", text) and re.search(r"bench +30 runs", text), text
+        assert len((Path(d) / "best.jsonl").read_text().splitlines()) == 3
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            regmix.main(["fit", "--list", str(lists[0]), "--list", str(lists[1]), "--results", str(res),
+                         "--target", "bench"])
+        assert out.getvalue().startswith("30 runs, bench") and re.search(r"group +60 runs", out.getvalue())
+        try:
+            regmix.main(["fit", "--list", str(lists[0]), "--results", str(res), "--target", "bench"])
+            raise AssertionError("fit on a target no run has")
+        except SystemExit as e:
+            assert "only 0 of 30 runs have bench" in str(e)
 
 
 def test_pool_needs_a_finished_pool_text():

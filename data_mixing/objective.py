@@ -9,6 +9,8 @@ the last evaluation that has all validation sets (or at --iteration):
            A robustness check: a conclusion should hold under both.
   bpb      mean over the groups of bits per UTF-8 byte, comparable between tokenizers
   all      the loss on val/all (the v1 validation set), for comparison with R1/R2
+  bench    benchmark bits per byte (data_mixing/bench_bpb.py): mean over the lm-eval tasks of the gold answers' bpb,
+           from <run dir>/bench.json (the run directory is in the log's "== run" line); empty for runs without it
 Lower is better everywhere. Logs of one run (a resumed job) are merged. Stdlib only.
 """
 
@@ -42,18 +44,29 @@ def read_pool(root: str) -> Dict[str, Any]:
     return out
 
 
-def parse_log(path: str) -> Tuple[Optional[Tuple[str, str]], Dict[int, Dict[str, float]]]:
-    """((run name, tag), {iteration: {validation set: loss}})"""
-    run, losses = None, {}
+def parse_log(path: str) -> Tuple[Optional[Tuple[str, str]], Dict[int, Dict[str, float]], str]:
+    """((run name, tag), {iteration: {validation set: loss}}, run directory)"""
+    run, losses, run_dir = None, {}, ""
     with open(path, errors="ignore") as f:
         for line in f:
             m = RUN.match(line)
             if m and run is None:
-                run = (os.path.basename(m.group(1)), m.group(2))
+                run, run_dir = (os.path.basename(m.group(1)), m.group(2)), m.group(1)
             m = LOSS.search(line)
             if m:
                 losses.setdefault(int(m.group(2)), {})[m.group(1)] = float(m.group(3))
-    return run, losses
+    return run, losses, run_dir
+
+
+def read_bench(run_dir: str) -> Dict[str, Any]:
+    """{"bench": mean task bpb or None, "bench_tasks": {task: bpb}, "bench_items": sha256 of the items scored}"""
+    path = os.path.join(run_dir, "bench.json")
+    if not run_dir or not os.path.isfile(path):
+        return {"bench": None, "bench_tasks": {}, "bench_items": None}
+    with open(path, encoding="utf-8") as f:
+        b = json.load(f)
+    return {"bench": b["bench"], "bench_tasks": {t: d["bpb"] for t, d in b["tasks"].items()},
+            "bench_items": b.get("items_sha256")}
 
 
 def objective(losses: Dict[str, float], groups: Dict[str, Tuple[int, float]]) -> Dict[str, float]:
@@ -74,11 +87,13 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     groups = read_pool(args.pool)
     runs: Dict[Tuple[str, str], Dict[int, Dict[str, float]]] = {}
+    dirs: Dict[Tuple[str, str], str] = {}
     for path in args.logs:
-        run, losses = parse_log(path)
+        run, losses, run_dir = parse_log(path)
         if run is None:
             print(f"skip {path}: no train.sh header", file=sys.stderr)
             continue
+        dirs[run] = run_dir
         for it, d in losses.items():
             runs.setdefault(run, {}).setdefault(it, {}).update(d)
     rows = []
@@ -88,11 +103,18 @@ def main(argv: Optional[List[str]] = None) -> None:
             print(f"skip {run} ({tag}): no evaluation with all of {sorted(groups)}", file=sys.stderr)
             continue
         it = max(done)
-        rows.append({"run": run, "tag": tag, "iteration": it, **objective(by_iter[it], groups), "groups": by_iter[it]})
+        rows.append({"run": run, "tag": tag, "iteration": it, **objective(by_iter[it], groups), "groups": by_iter[it],
+                     **read_bench(dirs[(run, tag)])})
     rows.sort(key=lambda r: r["group"])
-    print(f"{'run':44} {'tag':6} {'iter':>7} {'group':>8} {'cluster':>8} {'bpb':>8} {'all':>8}")
+    shas = {r["bench_items"] for r in rows if r["bench"] is not None}
+    if len(shas) > 1:
+        print(f"warning: the bench scores come from {len(shas)} different item files; they are not comparable",
+              file=sys.stderr)
+    print(f"{'run':44} {'tag':6} {'iter':>7} {'group':>8} {'cluster':>8} {'bpb':>8} {'all':>8} {'bench':>8}")
     for r in rows:
-        print(f"{r['run'][:44]:44} {r['tag']:6} {r['iteration']:7d} {r['group']:8.4f} {r['cluster']:8.4f} {r['bpb']:8.4f} {r['all']:8.4f}")
+        bench = f"{r['bench']:8.4f}" if r["bench"] is not None else f"{'-':>8}"
+        print(f"{r['run'][:44]:44} {r['tag']:6} {r['iteration']:7d} {r['group']:8.4f} {r['cluster']:8.4f} {r['bpb']:8.4f} "
+              f"{r['all']:8.4f} {bench}")
     if args.json:
         with open(args.json, "w", encoding="utf-8") as f:
             json.dump(rows, f, indent=1)
