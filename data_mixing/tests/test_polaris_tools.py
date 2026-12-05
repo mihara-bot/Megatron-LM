@@ -7,7 +7,9 @@ check_download.py (stdlib only).
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
 import os
 import re
@@ -216,12 +218,20 @@ def test_objective():
         assert r["iteration"] == 20 and abs(r["group"] - 2.0) < 1e-12 and abs(r["cluster"] - (1 * 1.0 + 3 * 3.0) / 4) < 1e-12
         assert abs(r["bpb"] - (1.0 * 100 / 400 + 3.0 * 100 / 500) / 2 / 0.6931471805599453) < 1e-12 and r["all"] == 2.9
         assert [r["run"] for r in json.loads(out.read_text())] == ["B", "A"]  # best first
-        assert r["bench"] is None and r["bench_tasks"] == {}                  # no bench.json: no benchmark score
-        _write(Path(d) / "runs/A/bench.json", json.dumps({"bench": 1.25, "items_sha256": "s",
-                                                           "tasks": {"t1": {"bpb": 1.0}, "t2": {"bpb": 1.5}}}).encode())
-        objective.main(["--pool", str(pool), a, a2, b, "--json", str(out)])
+        assert r["bench"] is None and r["bench_tasks"] == {} and r["bench_version"] is None   # no bench.json
+        _write(Path(d) / "runs/A/bench.json", json.dumps({
+            "version": 2, "bench": 1.25, "choice": 0.75, "items_sha256": "s",
+            "tasks": {"t1": {"bpb": 1.0, "choice_nll": 0.5}, "t2": {"bpb": 1.5}}}).encode())
+        _write(Path(d) / "runs/B/bench.json", json.dumps({"bench": 9.0, "items_sha256": "s",       # version 1
+                                                           "tasks": {"t1": {"bpb": 9.0}}}).encode())
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            objective.main(["--pool", str(pool), a, a2, b, "--json", str(out)])
         rows = {r["run"]: r for r in json.loads(out.read_text())}
-        assert rows["A"]["bench"] == 1.25 and rows["A"]["bench_tasks"] == {"t1": 1.0, "t2": 1.5} and rows["B"]["bench"] is None
+        assert rows["A"]["bench"] == 1.25 and rows["A"]["bench_tasks"] == {"t1": 1.0, "t2": 1.5}
+        assert rows["A"]["choice"] == 0.75 and rows["A"]["choice_tasks"] == {"t1": 0.5}
+        assert rows["B"]["bench"] is None and rows["B"]["choice"] is None and rows["B"]["bench_version"] == 1
+        assert "1 runs have a bench.json of another version" in err.getvalue() and "bench_rescore.sh" in err.getvalue()
 
 
 def test_mix_sweep_task():
@@ -282,6 +292,66 @@ json.dump({"model": a["--model"], "items": a["--items"]}, open(a["--out"], "w"))
         assert (runs / "mix_m1/DONE").exists() and (runs / "mix_m1/hf").exists() and not (runs / "mix_m1/bench.json").exists()
         assert "line 3 FAILED" in task(4000, rc=1, MIX_TASK="2", MIX_TASKS="4")
         task(4000, SLURM_ARRAY_TASK_ID="3")                                     # an old-style job: exactly its own line
+
+
+def test_bench_rescore():
+    """bench_rescore.sh: which runs it scores again (real bench_bpb.is_current), the jobs it submits, a job's share."""
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        (root / "data_mixing").mkdir()
+        for f in ("bench_rescore.sh", "bench_bpb.py"):
+            shutil.copy(HERE.parent / f, root / "data_mixing")
+        _write(root / "items.jsonl", b'{"task": "t", "context": "a", "continuation": " b"}\n')
+        sha = hashlib.sha256((root / "items.jsonl").read_bytes()).hexdigest()
+        runs = root / "out/runs"
+        for run, done, iters, bench in [("A", 1, [4000], None), ("B", 1, [4000], {"version": 2, "items_sha256": sha}),
+                                        ("C", 1, [2000, 10000], {"items_sha256": sha}),          # version 1
+                                        ("D", 1, [4000], {"version": 2, "items_sha256": "other items"}),
+                                        ("E", 0, [4000], None), ("F", 1, [], None)]:             # not done; no hf
+            (runs / run).mkdir(parents=True)
+            if done:
+                (runs / run / "DONE").touch()
+            for it in iters:
+                _write(runs / run / f"hf/main_iter{it}/config.json", b"{}")
+            if bench:
+                _write(runs / run / "bench.json", json.dumps(bench).encode())
+        _write(root / "bin/python", f'#!/bin/bash\nexec "{sys.executable}" "$@"\n'.encode())
+        _write(root / "bin/sbatch", b'#!/bin/bash\necho "$RESCORE_TASK/$RESCORE_TASKS $ENTRY $GPUS_PER_NODE $RESCORE_LIST $*" >> "$SBATCH_LOG"\n')
+        for f in ("python", "sbatch"):
+            os.chmod(root / "bin" / f, 0o755)
+        env0 = {**os.environ, "PATH": f"{root}/bin:{os.environ['PATH']}", "OUT_ROOT": str(root / "out"),
+                "BENCH_ITEMS": str(root / "items.jsonl"), "SBATCH_LOG": str(root / "sbatch.log")}
+
+        def rescore(*args, **env):
+            r = subprocess.run(["bash", "data_mixing/bench_rescore.sh", *args], cwd=root, env={**env0, **env},
+                               capture_output=True, text=True)
+            assert r.returncode == 0, r.stdout + r.stderr
+            return r.stdout
+
+        real = lambda p: os.path.realpath(p)  # noqa: E731
+        out = rescore(DRY_RUN="1")
+        assert out.splitlines()[1:] == [f"{real(runs / r)} {real(runs / r)}/hf/main_iter{i}"
+                                        for r, i in (("A", 4000), ("C", 10000), ("D", 4000))], out
+        assert len(rescore(DRY_RUN="1", FORCE="1").splitlines()) == 1 + 4
+        assert rescore(str(runs / "B"), DRY_RUN="1").startswith("0 runs")
+        assert not list((root / "logs").glob("bench_rescore_*.txt"))           # a dry run keeps no list
+        rescore(JOBS="2")
+        jobs = (root / "sbatch.log").read_text().splitlines()
+        lst = next((root / "logs").glob("bench_rescore_*.txt"))
+        assert [j.split()[:4] for j in jobs] == [[f"{k}/2", "data_mixing/bench_rescore.sh", "1", real(lst)] for k in (0, 1)], jobs
+        assert all("--gpus-per-node=1" in j and "--requeue" in j and "ladder/launch/slurm.sbatch" in j for j in jobs)
+
+        _write(root / "data_mixing/bench_bpb.py", b"""import json, sys
+a = sys.argv[1:]
+open(a[a.index("--out") + 1], "w").write(json.dumps(a))
+""")
+        out = rescore(RESCORE_TASK="0", RESCORE_TASKS="2", RESCORE_LIST=str(lst))    # lines 1 and 3: A and D
+        assert [json.loads((runs / r / "bench.json").read_text()) for r in ("A", "D")] == [
+            ["--model", f"{real(runs / r)}/hf/main_iter4000", "--items", str(root / "items.jsonl"), "--out",
+             f"{real(runs / r)}/bench.json", "--skip-current"] for r in ("A", "D")]
+        assert json.loads((runs / "C/bench.json").read_text()) == {"items_sha256": sha}   # the other job's
+        rescore(RESCORE_TASK="1", RESCORE_TASKS="2", RESCORE_LIST=str(lst), FORCE="1")
+        assert json.loads((runs / "C/bench.json").read_text())[-1] == f"{real(runs / 'C')}/bench.json"   # no --skip-current
 
 
 def test_regmix_sample():

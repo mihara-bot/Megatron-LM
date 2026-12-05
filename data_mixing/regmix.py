@@ -9,14 +9,14 @@ sample  mixtures ~ Dirichlet around the midpoint of m1 and equal group weights: 
         the optimum is expected between the two, and the small groups get covered. Same seed for every run.
         --start K continues a sweep: the mixtures K, K+1, ... of the same random sequence (the first K are drawn and
         dropped), named from <prefix>K on, so "--n 64" and then "--start 64 --n 128" give 192 distinct mixtures.
-fit     ridge regression of the objective (--target: the group-macro loss by default, or cluster, bpb, all, bench) on the
-        group weights, linear or with squares and products, whichever has the lower leave-one-out error. Reports the
-        leave-one-out error and rank correlation (is the ranking of unseen mixtures predicted?), the predicted value of
-        m1, and the best predicted mixtures within the range of weights the runs covered; then, for every other
-        target with enough runs, its own model's prediction for m1 and those mixtures (does the choice hold there?).
-        --list is repeatable (sweeps of several lists); runs without the target (bench of runs from before it) are
-        left out of that target's fit. --out writes the best mixtures as a run list. The optimum is a prediction: train
-        it, and m1 with it, before believing it. fit needs numpy.
+fit     ridge regression of the objective (--target: the group-macro loss by default, or cluster, bpb, all, bench,
+        choice: objective.py) on the group weights, linear or with squares and products, whichever has the lower
+        leave-one-out error. Reports the leave-one-out error and rank correlation (is the ranking of unseen mixtures
+        predicted?), the predicted value of m1, and the best predicted mixtures within the range of weights the runs
+        covered; then, for every other target with enough runs, its own model's prediction for m1 and those mixtures
+        (does the choice hold there?). --list is repeatable (sweeps of several lists); runs without the target (bench
+        and choice of runs from before them) are left out of that target's fit. --out writes the best mixtures as a
+        run list. The optimum is a prediction: train it, and m1 with it, before believing it. fit needs numpy.
 """
 
 from __future__ import annotations
@@ -92,7 +92,7 @@ def spearman(a, b) -> float:
     return float(np.corrcoef(rank(a), rank(b))[0, 1])
 
 
-TARGETS = ("group", "cluster", "bpb", "all", "bench")
+TARGETS = ("group", "cluster", "bpb", "all", "bench", "choice")
 
 
 def best_ridge(W, y) -> Ridge:

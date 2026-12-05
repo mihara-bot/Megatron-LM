@@ -10,7 +10,11 @@ the last evaluation that has all validation sets (or at --iteration):
   bpb      mean over the groups of bits per UTF-8 byte, comparable between tokenizers
   all      the loss on val/all (the v1 validation set), for comparison with R1/R2
   bench    benchmark bits per byte (data_mixing/bench_bpb.py): mean over the lm-eval tasks of the gold answers' bpb,
-           from <run dir>/bench.json (the run directory is in the log's "== run" line); empty for runs without it
+           without the label tasks (boolq, commonsense_qa: one-token labels, whose bpb is mostly the label prior)
+  choice   mean over the lm-eval tasks of -log(the gold answer's share of the choices), a choice weighing
+           exp(log-likelihood per byte)
+bench and choice come from <run dir>/bench.json (the run directory is in the log's "== run" line); empty for runs
+without one, or with one from before bench.json version 2 (data_mixing/bench_rescore.sh scores those again).
 Lower is better everywhere. Logs of one run (a resumed job) are merged. Stdlib only.
 """
 
@@ -23,6 +27,8 @@ import os
 import re
 import sys
 from typing import Any, Dict, List, Optional, Tuple
+
+from bench_bpb import VERSION as BENCH_VERSION
 
 LOSS = re.compile(r"validation-(\S+) loss at iteration\s+(\d+)\b(?! on test set).*?lm loss value: ([0-9.Ee+-]+)")
 RUN = re.compile(r"^== run (\S+), mode \w+ \((\w+)\)")
@@ -59,14 +65,21 @@ def parse_log(path: str) -> Tuple[Optional[Tuple[str, str]], Dict[int, Dict[str,
 
 
 def read_bench(run_dir: str) -> Dict[str, Any]:
-    """{"bench": mean task bpb or None, "bench_tasks": {task: bpb}, "bench_items": sha256 of the items scored}"""
+    """{"bench", "choice": the summary scores or None, "bench_tasks": {task: bpb}, "choice_tasks": {task: choice_nll},
+    "bench_items": sha256 of the items scored, "bench_version": of bench.json, None without one}"""
     path = os.path.join(run_dir, "bench.json")
+    out = {"bench": None, "choice": None, "bench_tasks": {}, "choice_tasks": {}, "bench_items": None,
+           "bench_version": None}
     if not run_dir or not os.path.isfile(path):
-        return {"bench": None, "bench_tasks": {}, "bench_items": None}
+        return out
     with open(path, encoding="utf-8") as f:
         b = json.load(f)
-    return {"bench": b["bench"], "bench_tasks": {t: d["bpb"] for t, d in b["tasks"].items()},
-            "bench_items": b.get("items_sha256")}
+    out["bench_version"] = b.get("version", 1)
+    if out["bench_version"] != BENCH_VERSION:   # another definition of "bench": not comparable
+        return out
+    return {**out, "bench": b["bench"], "choice": b["choice"], "bench_items": b["items_sha256"],
+            "bench_tasks": {t: d["bpb"] for t, d in b["tasks"].items()},
+            "choice_tasks": {t: d["choice_nll"] for t, d in b["tasks"].items() if "choice_nll" in d}}
 
 
 def objective(losses: Dict[str, float], groups: Dict[str, Tuple[int, float]]) -> Dict[str, float]:
@@ -110,11 +123,15 @@ def main(argv: Optional[List[str]] = None) -> None:
     if len(shas) > 1:
         print(f"warning: the bench scores come from {len(shas)} different item files; they are not comparable",
               file=sys.stderr)
-    print(f"{'run':44} {'tag':6} {'iter':>7} {'group':>8} {'cluster':>8} {'bpb':>8} {'all':>8} {'bench':>8}")
+    old = [r["run"] for r in rows if r["bench_version"] not in (None, BENCH_VERSION)]
+    if old:
+        print(f"warning: {len(old)} runs have a bench.json of another version (not shown; data_mixing/bench_rescore.sh "
+              f"scores them again): {' '.join(old[:5])}{' ...' if len(old) > 5 else ''}", file=sys.stderr)
+    print(f"{'run':44} {'tag':6} {'iter':>7} {'group':>8} {'cluster':>8} {'bpb':>8} {'all':>8} {'bench':>8} {'choice':>8}")
     for r in rows:
-        bench = f"{r['bench']:8.4f}" if r["bench"] is not None else f"{'-':>8}"
+        bench, choice = (f"{r[k]:8.4f}" if r[k] is not None else f"{'-':>8}" for k in ("bench", "choice"))
         print(f"{r['run'][:44]:44} {r['tag']:6} {r['iteration']:7d} {r['group']:8.4f} {r['cluster']:8.4f} {r['bpb']:8.4f} "
-              f"{r['all']:8.4f} {bench}")
+              f"{r['all']:8.4f} {bench} {choice}")
     if args.json:
         with open(args.json, "w", encoding="utf-8") as f:
             json.dump(rows, f, indent=1)

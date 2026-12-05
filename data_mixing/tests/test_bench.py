@@ -5,7 +5,7 @@
         # + torch / transformers (Megatron env): a tiny random Llama, batched scoring vs one sequence at a time
     DM_TOKENIZER=... DM_EVAL_DATA_DIR=/fast/users/zhuangxinlin/data/lm_eval_hf <vllm env>/bin/python data_mixing/tests/test_bench.py
         # + lm-eval (vLLM env): the scores equal lm-eval's loglikelihood (its pair encoding, ladder "eos" convention),
-        #   and bench_items.py builds real items offline (lambada_openai skipped)
+        #   and bench_items.py builds real items offline (lambada_openai skipped, boolq a label task)
 Also runs under pytest (-p no:cacheprovider -o addopts="").
 """
 
@@ -76,11 +76,55 @@ def test_batches():
 
 def test_aggregate():
     items = [{"task": "b"}, {"task": "a"}, {"task": "b"}]
-    r = bench_bpb.aggregate(items, nll=[1.0, 2.0, 3.0], nbytes=[10, 20, 30], ntokens=[1, 2, 3])
+    recs = [{"nll": 1.0, "bytes": 10, "tokens": 1}, {"nll": 2.0, "bytes": 20, "tokens": 2},
+            {"nll": 3.0, "bytes": 30, "tokens": 3}]
+    r = bench_bpb.aggregate(items, recs)
     ln2 = math.log(2)
     assert list(r["tasks"]) == ["a", "b"]
-    assert r["tasks"]["b"] == {"docs": 2, "nll": 4.0, "bytes": 40, "tokens": 4, "bpb": 4 / ln2 / 40}
+    assert r["tasks"]["b"] == {"docs": 2, "nll": 4.0, "bytes": 40, "tokens": 4, "bpb": 4 / ln2 / 40, "label": False}
     assert abs(r["bench"] - (2 / ln2 / 20 + 4 / ln2 / 40) / 2) < 1e-15                  # every task counts the same
+    assert r["bench_all"] == r["bench"] and r["choice"] is None and r["acc"] is None and r["label_tasks"] == []
+
+
+def test_choice_metrics():
+    m = bench_bpb.choice_metrics([-1.0, -2.0, -3.0], [2, 1, 10], gold=1)                  # per byte -0.5, -2, -0.3
+    assert abs(m["choice_nll"] - (math.log(math.exp(-0.5) + math.exp(-2) + math.exp(-0.3)) + 2)) < 1e-12
+    assert m["acc"] == 0.0 and m["acc_byte"] == 0.0 and abs(m["chance"] - math.log(3)) < 1e-15
+    m = bench_bpb.choice_metrics([-4.0, -2.0], [4, 1], gold=0)
+    assert m["acc"] == 0.0 and m["acc_byte"] == 1.0                                         # -1 per byte beats -2
+    assert abs(m["choice_nll"] - (math.log(math.exp(-1) + math.exp(-2)) + 1)) < 1e-12        # long gold: no penalty
+    assert bench_bpb.choice_metrics([-1.0, -1.0], [1, 1], gold=1)["acc"] == 0.0            # a tie goes to the first
+    assert abs(bench_bpb.choice_metrics([-1.0, -1.0], [1, 1], gold=1)["choice_nll"] - math.log(2)) < 1e-15
+    assert abs(bench_bpb.choice_metrics([-1e4, 0.0], [1, 1], gold=0)["choice_nll"] - 1e4) < 1e-9   # no underflow
+
+
+def test_aggregate_choices():
+    """Label tasks (the same continuations in every document) leave the bench mean; choice covers every task."""
+    def item(task, conts, gold):
+        return {"task": task, "context": "c", "continuation": conts[gold], "choices": [["c", x] for x in conts],
+                "gold": gold}
+
+    items = [item("yn", [" no", " yes"], 0), item("yn", [" no", " yes"], 1),            # a label task
+             item("qa", [" red", " blue"], 1), item("qa", [" cat", " dog"], 0),          # an answer task
+             item("one", [" x", " y"], 0),                                               # one document: not a label task
+             {"task": "plain", "context": "c", "continuation": " z"}]                    # no choices: bpb only
+    logps = [[-1.0, -2.0], [-1.0, -2.0], [-3.0, -1.0], [-2.0, -2.0], [-1.0, -1.0], [-1.0]]
+    recs = []
+    for it, lp in zip(items, logps):
+        nbytes = [len(x.encode()) for _, x in it.get("choices", [[None, it["continuation"]]])]
+        g = it.get("gold", 0)
+        recs.append({"nll": -lp[g], "bytes": nbytes[g], "tokens": 1,
+                     **(bench_bpb.choice_metrics(lp, nbytes, g) if len(lp) > 1 else {})})
+    r = bench_bpb.aggregate(items, recs)
+    t = r["tasks"]
+    assert r["label_tasks"] == ["yn"] and [k for k in t if t[k]["label"]] == ["yn"]
+    assert "choice_nll" not in t["plain"] and t["yn"]["acc"] == 0.5 and t["qa"]["acc"] == 1.0
+    ln2 = math.log(2)
+    # qa: " red" / " blue" (4 / 5 bytes, gold " blue"), then " cat" / " dog" with equal log-likelihoods
+    assert abs(t["qa"]["choice_nll"] - (math.log(math.exp(-3 / 4) + math.exp(-1 / 5)) + 1 / 5 + ln2) / 2) < 1e-12
+    assert abs(r["bench"] - (t["qa"]["bpb"] + t["one"]["bpb"] + t["plain"]["bpb"]) / 3) < 1e-15
+    assert abs(r["bench_all"] - sum(d["bpb"] for d in t.values()) / 4) < 1e-15
+    assert abs(r["choice"] - (t["yn"]["choice_nll"] + t["qa"]["choice_nll"] + ln2) / 3) < 1e-15
 
 
 def test_gold_index():
@@ -106,6 +150,21 @@ ITEMS = [
     {"task": "t2", "context": "", "continuation": "An empty context starts from the prefix token."},
     {"task": "t2", "context": "word " * 80, "continuation": " — and a long context, cut from the left: é"},
     {"task": "t2", "context": "Short", "continuation": " answer"},
+]
+
+
+def with_choices(context, conts, gold, task):
+    return {"task": task, "context": context, "continuation": conts[gold], "choices": [[context, x] for x in conts],
+            "gold": gold}
+
+
+CHOICE_ITEMS = [
+    with_choices("Is the sky blue?\nAnswer:", [" no", " yes"], 1, "yn"),
+    with_choices("Is fire cold?\nAnswer:", [" no", " yes"], 0, "yn"),
+    with_choices("The capital of France is", [" Paris.", " a large city in the south of Spain.", " Rome"], 0, "qa"),
+    {"task": "qa", "context": "", "continuation": " Hm", "choices": [["The A", " Hm"], ["The B", " Hm"], ["", " Hm"]],
+     "gold": 2},                                       # winogrande-like: the choices differ in the context
+    with_choices("word " * 80, [" end.", " a much longer ending of this long sentence."], 1, "qa"),
 ]
 
 
@@ -166,6 +225,42 @@ def test_score_tiny_model():
         bench_bpb.main(["--model", d, "--items", str(items), "--out", str(out), "--batch-tokens", "100"])
         r = json.loads(out.read_text())
         assert set(r["tasks"]) == {"t1", "t2"} and abs(r["bench"] - big["bench"]) < 1e-4 and r["items_sha256"]
+        assert r["version"] == bench_bpb.VERSION and r["choice"] is None and bench_bpb.is_current(str(out), str(items))
+        out.write_text(json.dumps({**r, "bench": -1.0}))                       # current: --skip-current leaves it
+        bench_bpb.main(["--model", d, "--items", str(items), "--out", str(out), "--skip-current"])
+        assert json.loads(out.read_text())["bench"] == -1.0
+        out.write_text(json.dumps({**r, "version": 1}))                        # an old version is scored again
+        assert not bench_bpb.is_current(str(out), str(items))
+        bench_bpb.main(["--model", d, "--items", str(items), "--out", str(out), "--skip-current"])
+        assert json.loads(out.read_text())["version"] == bench_bpb.VERSION
+
+        # every choice is scored as its own pair: choice_nll and acc from those NLLs; the gold NLL is unchanged
+        res = bench_bpb.run(d, CHOICE_ITEMS, batch_tokens=128)
+        assert res["pairs"] == 2 + 2 + 3 + 3 + 2 and not res["skipped"] and res["label_tasks"] == ["yn"]
+        recs = []
+        for it in CHOICE_ITEMS:
+            lp, nb = [], []
+            for c, x in it["choices"]:
+                ctx, cont, text = bench_bpb.encode_pair(enc, c, x, tok.eos_token_id)
+                seq = (ctx + cont)[-65:]
+                with torch.no_grad():
+                    logits = model(input_ids=torch.tensor([seq[:-1]])).logits[0]
+                lp.append(-F.cross_entropy(logits[-len(cont):], torch.tensor(cont), reduction="sum").item())
+                nb.append(len(text.encode()))
+            g = it["gold"]
+            recs.append({"nll": -lp[g], "bytes": nb[g], "tokens": 1, **bench_bpb.choice_metrics(lp, nb, g)})
+        ref = bench_bpb.aggregate(CHOICE_ITEMS, recs)
+        for t in ("yn", "qa"):
+            for k in ("bpb", "choice_nll", "acc", "acc_byte"):
+                assert abs(res["tasks"][t][k] - ref["tasks"][t][k]) < 1e-4, (t, k, res["tasks"][t], ref["tasks"][t])
+        assert res["bench"] == res["tasks"]["qa"]["bpb"] and abs(res["choice"] - ref["choice"]) < 1e-4
+        gold_only = bench_bpb.run(d, [{k: v for k, v in it.items() if k not in ("choices", "gold")}
+                                      for it in CHOICE_ITEMS], batch_tokens=128)
+        assert all(abs(a - b) < 1e-4 for a, b in zip(res["nll"], gold_only["nll"]))
+        bad = [*CHOICE_ITEMS, with_choices("Q", [" ok", ""], 0, "qa")]          # a choice that encodes to nothing
+        res = bench_bpb.run(d, bad, batch_tokens=128)
+        assert res["skipped"] == [{"item": 5, "task": "qa", "choice": 1, "reason": "empty continuation"}]
+        assert res["tasks"]["qa"]["docs"] == 3
 
 
 def test_matches_lm_eval():
@@ -232,7 +327,7 @@ def test_items_from_lm_eval():
     with tempfile.TemporaryDirectory() as d:
         out = Path(d) / "items.jsonl"
         try:
-            bench_items.main(["--tasks", "hellaswag,winogrande,copa,lambada_openai", "--per-task", "5",
+            bench_items.main(["--tasks", "hellaswag,winogrande,copa,boolq,lambada_openai", "--per-task", "5",
                               "--data-dir", data, "--out", str(out)])
         finally:
             os.chdir(cwd)
@@ -240,13 +335,17 @@ def test_items_from_lm_eval():
         meta = json.loads((Path(d) / "items.meta.json").read_text())
         assert set(meta["skipped"]) == {"lambada_openai"}, meta["skipped"]    # not multiple choice, no training split
         assert {t: i["split"] for t, i in meta["tasks"].items()} == {"hellaswag": "train", "winogrande": "train",
-                                                                     "copa": "train"}
+                                                                     "copa": "train", "boolq": "train"}
         by = {}
         for it in items:
             by.setdefault(it["task"], []).append(it)
             assert it["choices"][it["gold"]] == [it["context"], it["continuation"]]
             assert it["context"] and it["continuation"].startswith(" ")
-        assert {t: len(v) for t, v in by.items()} == {"hellaswag": 5, "winogrande": 5, "copa": 5}
+        assert {t: len(v) for t, v in by.items()} == {"hellaswag": 5, "winogrande": 5, "copa": 5, "boolq": 5}
+        recs = [{"nll": 1.0, "bytes": 1, "tokens": 1,
+                 **bench_bpb.choice_metrics([0.0] * len(it["choices"]), [1] * len(it["choices"]), it["gold"])}
+                for it in items]
+        assert bench_bpb.aggregate(items, recs)["label_tasks"] == ["boolq"]       # " no" / " yes" in every document
         for it in by["hellaswag"] + by["copa"]:      # one context, the choices are continuations
             assert len({c for c, _ in it["choices"]}) == 1 and len({x for _, x in it["choices"]}) == len(it["choices"])
         for it in by["winogrande"]:                  # the choices fill the blank in the context; one continuation

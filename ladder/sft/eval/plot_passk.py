@@ -22,9 +22,12 @@ re-eval of the same checkpoint (eval.sh TASKS=..., directory ``iter_<N>_<tasks>`
 least as many samples, so the plot shows the latest evaluation of each task. The source of every (run, task) is
 printed, and a note when the eval settings (samples, temperature, top_p, seed, vLLM version) differ between runs.
 
-Style: Times New Roman (math in STIX), thin lines, recessive grid, one shared legend. Colors are fixed per pretraining
-head family (plain = baseline dark gray, hfn blue, sfn orange, reverse hfn aqua, reverse sfn magenta, nfn violet), the
-margin d is encoded by line style and marker as well, and pre-SFT references have hollow markers. Labels add the
+Style: Times New Roman (math in STIX), thin lines, recessive grid, one shared legend. Colors are fixed per head
+family, cool for a forward margin and warm for a reverse one (the legend puts the cool runs on its first row and the
+warm ones on the second, a reverse run under its head): plain = baseline dark gray, hfn blue, sfn aqua, nfn
+violet; reverse hfn red, reverse sfn yellow, reverse nfn orange; a protocol B run with a reverse SFT margin is warm
+as well (plain brown, hfn red, sfn yellow, nfn orange). The margin d is encoded by line style and marker as well,
+and pre-SFT references have hollow markers. Labels add the
 parts of the run name that differ between the plotted runs (pretraining run, start checkpoint, SFT data, protocol B
 margin, SFT optimizer); --label RUN=TEXT replaces a label. Runs that still look alike get lighter tints.
 The "Average" panel is the unweighted mean over the plotted tasks minus --average-exclude (default amc23: 40
@@ -72,14 +75,25 @@ DEFAULT_EVAL_ROOT = os.path.join(REPO, "logs", "sft_evals")   # eval.sh's EVAL_R
 TASK_TITLES = {"gsm8k": "GSM8K", "math500": "MATH-500", "amc23": "AMC23", "countdown": "Countdown"}
 TASK_GRADER = {"gsm8k": "gsm8k", "math500": "math", "amc23": "math", "countdown": "countdown"}  # math_passk.yaml
 
-# Fixed color per pretraining head family (never re-assigned by rank or count).
+# Fixed color per head family (never re-assigned by rank or count): cool hues for a forward margin, warm hues for a
+# reverse one, a neutral gray for the plain baseline. plain/hfn/sfn and their reverse (or SFT-reverse) partners, six
+# colors with plain-B brown, pass the dataviz validator on all pairs in light mode (worst CVD Delta E 9.4, normal
+# vision 16.0); aqua and yellow sit below 3:1 on white, so the legend carries the identity.
 FAMILY_COLORS = {
     "plain": "#3d3d3a",         # neutral reference
-    "hfn": "#2a78d6",           # blue
-    "sfn": "#eb6834",           # orange
-    "reverse_hfn": "#1baf7a",   # aqua
-    "reverse_sfn": "#e87ba4",   # magenta
-    "nfn": "#6250d6",           # violet
+    "hfn": "#257de0",           # blue (cool)
+    "sfn": "#00b894",           # aqua (cool)
+    "nfn": "#6a4ce2",           # violet (cool)
+    "reverse_hfn": "#ec4647",   # red (warm)
+    "reverse_sfn": "#f2a600",   # yellow (warm)
+    "reverse_nfn": "#f47230",   # orange (warm)
+}
+# Protocol B runs with a reverse SFT margin are reverse-margin models too: warm, by pretraining head.
+SFT_REVERSE_COLORS = {
+    "plain": "#8c4a1f",         # brown (warm neutral)
+    "hfn": "#ec4647",
+    "sfn": "#f2a600",
+    "nfn": "#f47230",
 }
 OTHER_COLOR = "#8a8986"
 FAMILY_LABELS = {"plain": "Baseline", "hfn": "HFN", "sfn": "SFN", "nfn": "NFN", "reverse_hfn": "Reverse HFN",
@@ -114,6 +128,7 @@ class RunInfo:
     d: Optional[float]      # pretraining token margin; None for the plain head and unparsed names
     stage: str              # sft | pre (the pretraining run itself: a pre-SFT reference) | other
     fields: Dict[str, str] = field(default_factory=dict)   # LABEL_FIELDS that the name has
+    sft_margin: Optional[str] = None   # protocol B: forward | reverse (the SFT margin's sign); None without one
 
 
 def sft_optimizers() -> List[str]:
@@ -144,7 +159,8 @@ def parse_run_name(name: str, sft_opts: Optional[Sequence[str]] = None) -> RunIn
         fields["sft_loss"] = f"SFT margin{' rev' if s['brev'] else ''} $d$={float(s['bd']):g}"
     if opts and s["opt"]:
         fields["sft_opt"] = f"SFT {s['opt']}"
-    return RunInfo(name, family, d, "sft", fields)
+    sft_margin = ("reverse" if s["brev"] else "forward") if s["b"] else None
+    return RunInfo(name, family, d, "sft", fields, sft_margin)
 
 
 def run_sort_key(info: RunInfo):
@@ -178,15 +194,33 @@ def _tint(color: str, amount: float) -> str:
     return "#" + "".join(f"{round(c + (255 - c) * amount):02x}" for c in rgb)
 
 
+def run_color(info: RunInfo) -> str:
+    """Head-family color; a reverse SFT margin (protocol B) makes the run warm, by its pretraining head."""
+    if info.sft_margin == "reverse" and not info.family.startswith("reverse_"):
+        return SFT_REVERSE_COLORS.get(info.family, OTHER_COLOR)
+    return FAMILY_COLORS.get(info.family, OTHER_COLOR)
+
+
+def is_reverse(info: RunInfo) -> bool:
+    """A reverse margin, in pretraining or (protocol B) in SFT: the warm colors."""
+    return info.family.startswith("reverse_") or info.sft_margin == "reverse"
+
+
+def partner_key(info: RunInfo):
+    """Runs with the same key share a legend column: a head and its reverse (or SFT-reverse) partner."""
+    return info.family.replace("reverse_", ""), info.d
+
+
 def run_styles(infos: Sequence[RunInfo], labels: Dict[str, str]) -> Dict[str, Dict]:
-    """Color by family, line style + marker by d, hollow markers for pre-SFT; look-alikes get lighter tints."""
+    """Color by family (run_color), line style + marker by d, hollow markers for pre-SFT; look-alikes get lighter
+    tints."""
     seen: Counter = Counter()
     styles = {}
     for info in infos:
-        key = (info.family, info.d, info.stage)
+        color = run_color(info)
+        key = (color, info.d, info.stage)
         j = seen[key]
         seen[key] += 1
-        color = FAMILY_COLORS.get(info.family, OTHER_COLOR)
         if j:
             color = _tint(color, min(0.3 + 0.2 * (j - 1), 0.7))
         linestyle, marker = D_STYLES.get(info.d, ("-", "D")) if info.d is not None else ("-", "o")
@@ -440,6 +474,37 @@ def legend_row_major(handles, labels, ncol):
     labels = list(labels) + [""] * pad
     order = [r * ncol + c for c in range(ncol) for r in range(nrows)]
     return [handles[i] for i in order], [labels[i] for i in order]
+
+
+def legend_grouped(handles, labels, reverse, keys, max_cols):
+    """(handles, labels, ncol) for fig.legend: the no-margin / forward-margin runs (cool colors) on the first row,
+    the reverse-margin runs (warm colors) on the second, each under the run with the same partner key when there is
+    one. When either group needs more than max_cols columns, one sequence in the given order."""
+    from matplotlib.lines import Line2D
+
+    cool = [(h, l, k) for h, l, r, k in zip(handles, labels, reverse, keys) if not r]
+    warm = [(h, l, k) for h, l, r, k in zip(handles, labels, reverse, keys) if r]
+    if not cool or not warm or max(len(cool), len(warm)) > max_cols:
+        ncol = max(1, min(len(handles), max_cols))
+        h, l = legend_row_major(handles, labels, ncol)
+        return h, l, ncol
+    ncol = max(len(cool), len(warm))
+    blank = (Line2D([], [], alpha=0), "")
+    first = [(h, l) for h, l, _ in cool] + [blank] * (ncol - len(cool))
+    second: List = [None] * ncol
+    rest = []
+    for h, l, k in warm:
+        cols = [i for i, (_, _, ck) in enumerate(cool) if ck == k and second[i] is None]
+        if cols:
+            second[cols[0]] = (h, l)
+        else:
+            rest.append((h, l))
+    for entry in rest:
+        second[second.index(None)] = entry
+    second = [e if e is not None else blank for e in second]
+    entries = first + second
+    h, l = legend_row_major([e[0] for e in entries], [e[1] for e in entries], ncol)
+    return h, l, ncol
 
 
 # --------------------------------------------------------------------------------------------
@@ -761,10 +826,12 @@ def main(argv=None) -> str:
     for ax in axes.flat:
         for handle, label in zip(*ax.get_legend_handles_labels()):
             by_label.setdefault(label, handle)
-    legend_labels = [labels[n] for n in runs if labels[n] in by_label]
+    legend_runs = [n for n in runs if labels[n] in by_label]
+    legend_labels = [labels[n] for n in legend_runs]
     handles = [by_label[label] for label in legend_labels]
-    legend_cols = max(1, min(len(legend_labels), 4))
-    handles, legend_labels = legend_row_major(handles, legend_labels, legend_cols)
+    handles, legend_labels, legend_cols = legend_grouped(
+        handles, legend_labels, [is_reverse(infos[n]) for n in legend_runs],
+        [partner_key(infos[n]) for n in legend_runs], max_cols=4)
     fig.tight_layout(w_pad=1.0, h_pad=1.0)
     fig.legend(handles, legend_labels, loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=legend_cols,
                frameon=False, handlelength=2.6, columnspacing=1.4, handletextpad=0.5, borderaxespad=0.2)

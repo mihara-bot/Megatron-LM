@@ -120,6 +120,51 @@ def test_labels_and_styles():
     assert styles[f"{PRE}_hfn_d0.02"]["color"] == pp.FAMILY_COLORS["hfn"] and styles[f"{PRE}_hfn_d0.02"]["hollow"]
 
 
+def test_run_color_cool_forward_warm_reverse():
+    def color(name):
+        return pp.run_color(pp.parse_run_name(name, ["adamw"]))
+    cool = {pp.FAMILY_COLORS[f] for f in ("hfn", "sfn", "nfn")}
+    warm = {pp.FAMILY_COLORS[f] for f in ("reverse_hfn", "reverse_sfn", "reverse_nfn")}
+    warm |= set(pp.SFT_REVERSE_COLORS.values())
+    assert not cool & warm and pp.FAMILY_COLORS["plain"] not in cool | warm
+    assert color(PLAIN) == pp.FAMILY_COLORS["plain"]
+    assert color(HFN) == pp.FAMILY_COLORS["hfn"] and color(SFN) == pp.FAMILY_COLORS["sfn"]
+    assert color(f"{PRE}_hfn_rev_d0.02_tpp50_sft_omi2_500k_ep10") == pp.FAMILY_COLORS["reverse_hfn"]
+    # protocol B with a reverse SFT margin is warm, by pretraining head; a forward SFT margin keeps the head color
+    assert color(f"{PLAIN}_B_rev_d0.02") == pp.SFT_REVERSE_COLORS["plain"]
+    assert color(f"{HFN}_B_rev_d0.02") == pp.SFT_REVERSE_COLORS["hfn"]
+    assert color(f"{SFN}_B_d0.02") == pp.FAMILY_COLORS["sfn"]
+    assert pp.parse_run_name(f"{HFN}_B_rev_d0.02", ["adamw"]).sft_margin == "reverse"
+    assert pp.parse_run_name(f"{HFN}_B_d0.02", ["adamw"]).sft_margin == "forward"
+    assert pp.parse_run_name(HFN, ["adamw"]).sft_margin is None
+    # look-alikes are keyed by color: a B-rev run does not tint its A partner's color
+    infos = [pp.parse_run_name(n, ["adamw"]) for n in (HFN, f"{HFN}_B_rev_d0.02")]
+    styles = pp.run_styles(infos, {i.name: i.name for i in infos})
+    assert styles[HFN]["color"] == pp.FAMILY_COLORS["hfn"]
+    assert styles[f"{HFN}_B_rev_d0.02"]["color"] == pp.SFT_REVERSE_COLORS["hfn"]
+
+
+def test_legend_grouped_cool_row_then_warm_row():
+    pytest.importorskip("matplotlib")
+    names = [PLAIN, HFN, f"{PRE}_hfn_rev_d0.02_tpp50_sft_omi2_500k_ep10", SFN,
+             f"{PRE}_sfn_rev_d0.02_tpp50_sft_omi2_500k_ep10"]
+    infos = [pp.parse_run_name(n, ["adamw"]) for n in names]
+    labels = ["Baseline", "HFN", "Reverse HFN", "SFN", "Reverse SFN"]
+    _, out, ncol = pp.legend_grouped(labels, labels, [pp.is_reverse(i) for i in infos],
+                                     [pp.partner_key(i) for i in infos], max_cols=4)
+    # rows [Baseline, HFN, SFN] / [-, Reverse HFN, Reverse SFN], in matplotlib's column-major fill order
+    assert ncol == 3 and out == ["Baseline", "", "HFN", "Reverse HFN", "SFN", "Reverse SFN"]
+    # protocol B partners line up under their A runs
+    names = [PLAIN, f"{PLAIN}_B_rev_d0.02", HFN, f"{HFN}_B_rev_d0.02"]
+    infos = [pp.parse_run_name(n, ["adamw"]) for n in names]
+    _, out, ncol = pp.legend_grouped(names, names, [pp.is_reverse(i) for i in infos],
+                                     [pp.partner_key(i) for i in infos], max_cols=4)
+    assert ncol == 2 and out == [PLAIN, f"{PLAIN}_B_rev_d0.02", HFN, f"{HFN}_B_rev_d0.02"]
+    # no reverse runs: one sequence
+    _, out, ncol = pp.legend_grouped(["a", "b"], ["a", "b"], [False, False], [1, 2], max_cols=4)
+    assert ncol == 2 and out == ["a", "b"]
+
+
 # ---- eval results ---------------------------------------------------------------------------------
 def test_load_run_selects_full_evals(eval_root):
     assert pp.discover_runs(str(eval_root)) == sorted([PLAIN, HFN, SFN, PRE])

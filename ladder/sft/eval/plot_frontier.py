@@ -27,9 +27,10 @@ Per problem, from the sampled completions (greedy rows skipped):
 For countdown, sol and res are the boxed equation without spaces. Every metric is the mean over problems.
 
 Figure: rows = --x metrics, columns = --tasks, y = --y (default pass@1); one line per run through its temperatures
-(the lowest temperature is the leftmost point), labeled with T on the first run of each panel. Colors are the pretraining head
-families of plot_passk.py; SFT-margin runs (protocol B, ``_B[_rev]_d<D>`` in the name) are dashed with hollow
-markers.
+(the lowest temperature is the leftmost point), labeled with T on the first run of each panel. Colors follow
+plot_passk.py (run_color): cool for a forward margin, warm for a reverse one, a reverse SFT margin included;
+SFT-margin runs (protocol B, ``_B[_rev]_d<D>`` in the name) are dashed with hollow markers as well. The legend puts
+the cool runs on its first row and the warm ones on the second, each under its partner.
 
 Frontier gaps (printed and written to ``<out>_gap.csv``): each protocol B run is compared with its protocol A
 partner (the same name without the ``_B..`` part), and with --ref every run with that run. A run's frontier is its
@@ -273,15 +274,16 @@ def frontier_labels(infos: Sequence[pp.RunInfo], overrides: Optional[Dict[str, s
 
 
 def frontier_styles(infos: Sequence[pp.RunInfo], labels: Dict[str, str]) -> Dict[str, Dict]:
-    """Family color; protocol B (SFT margin) dashed with hollow markers; look-alikes get lighter tints."""
+    """plot_passk.run_color (cool = forward margin, warm = reverse, including a reverse SFT margin); protocol B
+    (SFT margin) dashed with hollow markers; look-alikes get lighter tints."""
     seen: Dict[Tuple, int] = {}
     styles = {}
     for info in infos:
         protocol_b = "sft_loss" in info.fields
-        key = (info.family, info.d, protocol_b)
+        color = pp.run_color(info)
+        key = (color, info.d, protocol_b)
         j = seen.get(key, 0)
         seen[key] = j + 1
-        color = pp.FAMILY_COLORS.get(info.family, pp.OTHER_COLOR)
         if j:
             color = pp._tint(color, min(0.3 + 0.2 * (j - 1), 0.7))
         styles[info.name] = {"color": color, "linestyle": (0, (3.2, 1.6)) if protocol_b else "-",
@@ -411,9 +413,9 @@ def main(argv=None) -> str:
                                            for u in other_ts])
                     bdy, bdx = [], []
                     for b in range(args.ci_iters):
-                        gy, gx = frontier_gap((s[xm][1][b], s[args.y][1][b]),
-                                              [(stats[(other, u, task)][xm][1][b], stats[(other, u, task)][args.y][1][b])
-                                               for u in other_ts])
+                        ref_pts = [(stats[(other, u, task)][xm][1][b], stats[(other, u, task)][args.y][1][b])
+                                   for u in other_ts]
+                        gy, gx = frontier_gap((s[xm][1][b], s[args.y][1][b]), ref_pts)
                         bdy.append(gy)
                         bdx.append(gx)
                     bdy, bdx = np.array(bdy), np.array(bdx)
@@ -501,10 +503,11 @@ def main(argv=None) -> str:
                 seen_labels.add(lab)
                 handles.append(h)
                 legend_labels.append(lab)
-    order = [labels[n] for n in runs if labels[n] in seen_labels]
+    legend_runs = [n for n in runs if labels[n] in seen_labels]
+    order = [labels[n] for n in legend_runs]
     handles = [handles[legend_labels.index(lab)] for lab in order]
-    ncol = max(1, min(len(order), 3))
-    handles, order = pp.legend_row_major(handles, order, ncol)
+    handles, order, ncol = pp.legend_grouped(handles, order, [pp.is_reverse(infos[n]) for n in legend_runs],
+                                             [pp.partner_key(infos[n]) for n in legend_runs], max_cols=4)
     fig.legend(handles, order, loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=ncol, frameon=False,
                handlelength=2.6, columnspacing=1.4)
     fig.tight_layout(h_pad=1.0, w_pad=1.2)

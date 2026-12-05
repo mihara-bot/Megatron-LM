@@ -52,11 +52,19 @@ FAMILY=llama3 TOKENS=1e9 bash data_mixing/pool_polaris.sh fetch     # first 1B t
   `export TRAIN_DATA="$(python data_mixing/pool_weights.py --pool DIR --train-tokens 2e9 --groups '{"education": 0.4, "computing": 0.6}')"`.
 - **Objective of a mixture:** `python data_mixing/objective.py --pool DIR logs/*.out` reads the training logs and prints,
   per run, the mean loss over the 8 groups (primary), the cluster-weighted mean (robustness check), bits per byte, and
-  `bench` when the run has a benchmark score (below).
-- **Benchmark target (`bench`):** bits per byte of the right answers of the 11 multiple-choice tasks of lm-eval's `small`
-  set (lambada_openai has no training split and is skipped), 0-shot, on up to 1000 documents per task from their
-  training splits, so the documents that choose a mixture are not the ones `ladder/eval/lm_eval.sh` reports. Every task
-  counts the same. `bench_items.sh` builds the items once (vLLM env, lm-eval, offline; ~30 s, 10,400 items):
+  `bench` and `choice` when the run has a benchmark score (below).
+- **Benchmark targets (`bench`, `choice`):** the 11 multiple-choice tasks of lm-eval's `small` set (lambada_openai has
+  no training split and is skipped), 0-shot, on up to 1000 documents per task from their training splits, so the
+  documents that choose a mixture are not the ones `ladder/eval/lm_eval.sh` reports. Every choice of every document is
+  scored. `bench` = bits per byte of the right answers, mean over the tasks except the label tasks; `choice` = minus
+  the log of the right answer's share of the choices, a choice weighing exp(its log-likelihood per byte), mean over
+  all 11 tasks (per byte: with whole log-likelihoods the shortest choice takes the share, ~37 nats on hellaswag). The label tasks are boolq
+  (" yes" / " no") and commonsense_qa (" A" .. " E"): their answer is one token, the same few in every document, so its
+  bpb is mostly the model's prior for the label; across the first 12 regmix2 runs its spread was 10-60x that of the
+  other tasks (sd 0.44 and 0.22 against 0.007-0.04) and decided most of the 11-task mean. `choice` is not affected by
+  that prior. `bench.json` also has every task's accuracy (`acc`, `acc_byte`) and the old 11-task mean (`bench_all`).
+  Every task counts the same in both targets. `bench_items.sh` builds the items once (vLLM env, lm-eval, offline;
+  ~30 s, 10,400 items):
   `VLLM_PYTHON=/fast/users/zhuangxinlin/envs/vllm/bin/python bash data_mixing/bench_items.sh`
   -> `/fast/users/zhuangxinlin/data/bench_items/small_train_n1000.jsonl`. `bench_bpb.py` scores a Hugging Face model on
   them exactly as lm-eval encodes a loglikelihood request under the ladder convention (no BOS, EOS as the prefix token),
@@ -65,9 +73,14 @@ FAMILY=llama3 TOKENS=1e9 bash data_mixing/pool_polaris.sh fetch     # first 1B t
   tokens, 1 GPU) per line of a run list (mixture, LR, seed). By default every run is its own 1-GPU job on the idle QoS,
   which starts as soon as one GPU is free (`JOBS=8` deals the runs to 8 jobs instead); preempted runs resume. At its last iteration a run is exported to
   `runs/<run>/hf/main_iter4000` (kept, ~0.25 GB, so it can be scored on a later target) and scored on `BENCH_ITEMS`
-  (`runs/<run>/bench.json`); then its Megatron checkpoints are deleted. `regmix.py` samples the mixtures
-  (`--start K` continues a sweep with new ones) and fits the results: `fit --list A --list B --target group|cluster|bench`
-  also reports what the other targets predict for the chosen mixtures.
+  (`runs/<run>/bench.json`); then its Megatron checkpoints are deleted. `bench_rescore.sh` scores the kept weights of
+  finished runs again when `bench.json` is missing, from an older `bench_bpb.py` (`bench.json` version 1: the 11-task
+  mean, no `choice`) or from other items (`DRY_RUN=1` lists them; ~1 min a run, `JOBS` 1-GPU jobs); `objective.py`
+  leaves out, with a warning, the scores of another version. `regmix.py` samples the mixtures (`--start K` continues a
+  sweep with new ones) and fits the results: `fit --list A --list B --target group|cluster|bench|choice` also reports
+  what the other targets predict for the chosen mixtures. `configs/sweeps/m1_seeds_bench.jsonl` trains m1 with 3 more
+  seeds, for the seed noise of the benchmark targets (the first m1 seed runs kept no weights); seeds 1235 and 1236 are
+  also reruns of `m1_s1235` / `m1_s1236`, so they show the GPU nondeterminism of one seed.
 - **Fetched pools are nested:** `TOKENS=1e9` holds the first documents of `TOKENS=2e9`. A cluster smaller than
   `TOKENS` is taken whole. BlendedDataset repeats a cluster when the mixture asks for more than it holds.
 - **Resuming:** run the same step again. On disk, `tok` and `fetch` stop before leaving less than `MIN_FREE_GB` (100).

@@ -102,6 +102,11 @@ def test_labels_mark_protocol_b():
     assert labels[PLAIN_B] == "Baseline, SFT margin rev $d$=0.02"
     assert labels[HFN] == "HFN ($d$=0.02)"
     assert pf.frontier_labels(infos, {PLAIN: "A"})[PLAIN] == "A"
+    styles = pf.frontier_styles(infos, labels)
+    assert styles[PLAIN]["color"] == pf.pp.FAMILY_COLORS["plain"] and styles[PLAIN]["linestyle"] == "-"
+    assert styles[PLAIN_B]["color"] == pf.pp.SFT_REVERSE_COLORS["plain"]     # reverse SFT margin: warm
+    assert styles[PLAIN_B]["hollow"] and styles[PLAIN_B]["linestyle"] != "-"
+    assert styles[HFN]["color"] == pf.pp.FAMILY_COLORS["hfn"]
 
 
 def write_eval(root, run, name, temperature, quality, spread, tasks=("gsm8k", "math500"), problems=40, n=8,
