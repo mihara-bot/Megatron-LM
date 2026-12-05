@@ -134,24 +134,63 @@ def test_select_sft_problems():
         mk.select_sft_problems(rows, 0, 10, 50, seed=0, excluded=())
 
 
-def test_make_countdown_sft_end_to_end(tmp_path):
+def test_split_by_composition():
+    # (row, number of solutions): every 3rd candidate has several, every 7th has 2 (between at min 3)
+    cands = [(i, 5 if i % 3 == 0 else (2 if i % 7 == 0 else 1)) for i in range(1000)]
+    splits, seen = mk.split_by_composition(iter(cands), 10, 40, 0.5, 3)
+    n = dict(cands)
+    assert [n[i] >= 3 for i in splits["validation"]].count(True) == 5 and len(splits["validation"]) == 10
+    assert [n[i] >= 3 for i in splits["train"]].count(True) == 20 and len(splits["train"]) == 40
+    assert all(n[i] in (1, 5) for i in splits["validation"] + splits["train"])           # 2 is neither group
+    assert not set(splits["validation"]) & set(splits["train"])
+    assert seen["unused_between"] > 0 and seen["candidates"] < 1000                       # stops when full
+    ordered = [i for i, _ in cands if i in set(splits["validation"]) | set(splits["train"])]
+    assert sorted(splits["validation"] + splits["train"]) == ordered                     # candidate order kept
+    with pytest.raises(ValueError):
+        mk.split_by_composition(iter(cands[:20]), 10, 40, 0.5, 3)
+
+
+def make_source(tmp_path):
+    """A synthetic Countdown-Tasks-3to4 parquet (328704 + 3000 rows): mostly random problems with a reachable
+    target, every 50th row a many-solution one ([1, 2, 3, 4] -> 10)."""
     pa = pytest.importorskip("pyarrow")
     pq = pytest.importorskip("pyarrow.parquet")
-    pytest.importorskip("yaml")
     import random
     rng = random.Random(0)
     n = 328704 + 3000
-    # mostly random problems; every 50th row a many-solution one ([1, 2, 3, 4] -> 10)
     nums = [[1, 2, 3, 4] if i % 50 == 0 else [rng.randint(1, 30) for _ in range(rng.choice((3, 4)))] for i in range(n)]
     target = [10 if i % 50 == 0 else None for i in range(n)]
     for i in range(n):
-        if target[i] is None:   # a reachable target: the value of a random left-to-right expression
+        if target[i] is None:   # the value of a random left-to-right expression
             v = nums[i][0]
             for x in nums[i][1:]:
                 v = v + x if rng.random() < 0.6 or v <= x else v - x
             target[i] = v
     src = tmp_path / "src.parquet"
     pq.write_table(pa.table({"target": target, "nums": nums}), str(src))
+    return src, nums, target
+
+
+def test_make_countdown_sft_multi_fraction(tmp_path):
+    pytest.importorskip("yaml")
+    src, nums, target = make_source(tmp_path)
+    tiny = tmp_path / "tiny.jsonl"
+    tiny.write_text(json.dumps({"nums": nums[5], "target": target[5]}) + "\n")
+    out = tmp_path / "half"
+    mk.main(["--input", str(src), "--output", str(out), "--exclude", str(tiny), "--multi-fraction", "0.5",
+             "--train-problems", "200", "--valid-problems", "20", "--workers", "2"])
+    manifest = json.loads((out / "manifest.json").read_text())
+    assert "eval" not in manifest and manifest["train_problems_with_several_solutions"] == 100
+    for split, total in (("train", 200), ("validation", 20)):
+        rows = [json.loads(l) for l in (out / f"multi/{split}/{split}.jsonl").read_text().splitlines()]
+        per = {r["source_row"]: r["num_solutions"] for r in rows}
+        assert len(per) == total and sum(c > 1 for c in per.values()) == total // 2
+    assert manifest["rows_differing_between_variants"]["train"] > 0
+
+
+def test_make_countdown_sft_end_to_end(tmp_path):
+    pytest.importorskip("yaml")
+    src, nums, target = make_source(tmp_path)
     tiny = tmp_path / "tiny.jsonl"
     tiny.write_text(json.dumps({"nums": nums[5], "target": target[5]}) + "\n")
     out, ev = tmp_path / "out", tmp_path / "multi.jsonl"
@@ -190,3 +229,9 @@ def test_run_countdown_sft_plan(tmp_path):
             assert f"llama3_r1_muon_lr2.8e-3_sfn_d0.02_tpp50_sft_cd50k_{v}_ep3{b}" in names
     pre = [("pre dry" in line) for line in out.splitlines() if line.startswith("   train")]
     assert pre == [True, True] + [False] * 6                         # one pre-SFT reference per start
+    assert all("sweep dry" in line for line in out.splitlines() if line.startswith("   train"))
+    env["DATA_TAG"] = "half50k"
+    out = subprocess.run(["bash", "ladder/sft/countdown/run_countdown_sft.sh"], cwd=REPO, env=env, check=True,
+                         capture_output=True, text=True).stdout
+    names = [os.path.basename(line.split(" -> ")[1].split(" ")[0]) for line in out.splitlines() if line.startswith("== ")]
+    assert len(set(names)) == 8 and all("_sft_cdhalf50k_" in n for n in names)

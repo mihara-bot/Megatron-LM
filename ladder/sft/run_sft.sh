@@ -56,6 +56,9 @@ SBATCH_1GPU=(sbatch --parsable -A polaris -p polaris -N 1 --ntasks-per-node=1 --
 #           pretraining run for the reference), one line per model in logs/sft_evals/{<run>/,}summary.jsonl
 #   eval-t1 (not a default step) 1 GPU, vLLM env: the same eval of the SFT exports sampled at T = 1 instead of 0.6 ->
 #           logs/sft_evals/<run>/<name>_T1
+#   eval-sweep (not a default step) 1 GPU, vLLM env: the last SFT export (highest iteration) at each temperature of
+#           TSWEEP (default "0.4 0.8 1.2 1.4"), in that order -> logs/sft_evals/<run>/<name>_T<T>; with T = 0.6 and
+#           T = 1 from eval and eval-t1 this gives the temperature curves of ladder/sft/eval/plot_frontier.py
 # PRE=0 (environment): no pre-SFT reference jobs (pre-export, pre-eval), e.g. for all but one of several chains from
 # the same pretraining run with the same TASKS, which would otherwise write the same reference eval at once.
 # AFTER: a job the chain waits for, e.g. the run's tpp50 branch job printed by run_margin_pretrain.sh (also read from
@@ -88,7 +91,7 @@ sft_chain() (
     : "${CONFIG:?sft_chain $name: pass CONFIG=..}" "${LR:?sft_chain $name: pass LR=.., the pretraining LR}"
     source ladder/sft/common.sh               # -> PRETRAIN_RUN, SFT_DIR: the names train_sft.sh / export.sh use
     name+=$SFT_MARGIN_TAG                     # job names of protocol B chains: ..._B[_rev]_d<SFT_MARGIN_D>
-    local train="" export_sft="" export_pre="" eval_sft="" eval_pre="" eval_t1=""
+    local train="" export_sft="" export_pre="" eval_sft="" eval_pre="" eval_t1="" eval_sweep=""
     case ",$steps," in *,train,*)
         train=$(ENTRY=ladder/sft/train_sft.sh GPUS_PER_NODE=$SFT_GPUS sbatch --parsable --nodes=1 $(qos train) \
             --gpus-per-node="$SFT_GPUS" --cpus-per-task=$((16 * SFT_GPUS)) --mem=$((64 * SFT_GPUS))G \
@@ -116,8 +119,14 @@ sft_chain() (
             -t 24:00:00 ${export_sft:+--dependency=afterok:$export_sft} \
             --wrap 'srun --ntasks=1 ht-run bash ladder/sft/eval.sh') ;;
     esac
+    case ",$steps," in *,eval-sweep,*)
+        eval_sweep=$(TLIST="${TSWEEP:-0.4 0.8 1.2 1.4}" SWEEP_RUN_DIR="$SFT_DIR" "${SBATCH_1GPU[@]}" $(qos eval) \
+            -J "sft-eval-sweep-$name" -t 12:00:00 ${export_sft:+--dependency=afterok:$export_sft} \
+            --wrap 'm=$(ls -d "$SWEEP_RUN_DIR"/hf/iter_* | sort -V | tail -n 1)
+                    for T in $TLIST; do TEMPERATURE=$T MODEL=$m srun --ntasks=1 ht-run bash ladder/sft/eval.sh || exit 1; done') ;;
+    esac
     echo "== $name: $PRETRAIN_RUN/$PRETRAIN_TAG -> $SFT_DIR$( [ "$idle" = 0 ] || echo " (idle QoS: $idle)" )"
-    echo "   train ${train:--}  export ${export_sft:--} (pre ${export_pre:--})  eval ${eval_sft:--} (pre ${eval_pre:--}, T1 ${eval_t1:--})"
+    echo "   train ${train:--}  export ${export_sft:--} (pre ${export_pre:--})  eval ${eval_sft:--} (pre ${eval_pre:--}, T1 ${eval_t1:--}, sweep ${eval_sweep:--})"
 )
 
 # ---- tests and smoke (once, before the real jobs; not submitted by this file) ---------------------------------
