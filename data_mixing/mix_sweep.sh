@@ -118,6 +118,9 @@ for k, v in {"RUN": "mix_" + r["name"], "LR": r["lr"], "SEED": r["seed"], "MIX_G
 : "${VALID_SETS:?not set: jobs get it from the submission}"
 N=$(grep -c . "$MIX_LIST")
 PORT=${MASTER_PORT:-29500}
+# job_env.sh already assigned each Slurm job its own port. Start its first run
+# there, regardless of its row in the list, including when two sweeps share a node.
+if [ -n "${SLURM_JOB_ID:-}" ]; then PORT=$((PORT - MIX_TASK)); fi
 FAILED=0
 mkdir -p logs
 for ((i = MIX_TASK; i < N; i += ${MIX_TASKS:-$N})); do

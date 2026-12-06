@@ -1,0 +1,8 @@
+{"name": "r1pool_v1_rm152", "groups": {"science_nature": 0.128, "consumer": 0.0134, "games_arts": 0.2864, "health": 0.2517, "education": 0.0647, "society": 0.0018, "business": 0.1179, "computing": 0.136}, "lr": "3.4e-3", "seed": 1234}
+{"name": "r1pool_v1_rm017", "groups": {"science_nature": 0.0184, "consumer": 0.0497, "games_arts": 0.0126, "health": 0.1195, "education": 0.2771, "society": 0.2935, "business": 0.1309, "computing": 0.0982}, "lr": "3.4e-3", "seed": 1234}
+{"name": "r1pool_v1_rm069", "groups": {"science_nature": 0.2818, "consumer": 0.177, "games_arts": 0.1222, "health": 0.0874, "education": 0.0399, "society": 0.069, "business": 0.0845, "computing": 0.1383}, "lr": "3.4e-3", "seed": 1234}
+{"name": "r1pool_v1_rm167", "groups": {"science_nature": 0.0827, "consumer": 0.1173, "games_arts": 0.0164, "health": 0.5532, "education": 0.0375, "society": 0.0015, "business": 0.0221, "computing": 0.1694}, "lr": "3.4e-3", "seed": 1234}
+{"name": "r1pool_v1_rm081", "groups": {"science_nature": 0.2356, "consumer": 0.0184, "games_arts": 0.1324, "health": 0.2154, "education": 0.1714, "society": 0.0488, "business": 0.0533, "computing": 0.1247}, "lr": "3.4e-3", "seed": 1234}
+{"name": "r1pool_v1_rm139", "groups": {"science_nature": 0.1456, "consumer": 0.1817, "games_arts": 0.0089, "health": 0.2628, "education": 0.0325, "society": 0.0207, "business": 0.0638, "computing": 0.2841}, "lr": "3.4e-3", "seed": 1234}
+{"name": "r1pool_v1_m1", "groups": "m1", "lr": "3.4e-3", "seed": 1234}
+{"name": "r1pool_v1_group", "groups": {"business": 0.098, "computing": 0.1604, "consumer": 0.1613, "education": 0.1354, "games_arts": 0.128, "health": 0.1131, "science_nature": 0.0793, "society": 0.1245}, "lr": "3.4e-3", "seed": 1234}
