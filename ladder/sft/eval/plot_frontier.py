@@ -515,7 +515,7 @@ def main(argv=None) -> str:
             ax.set_xlabel(X_METRICS[xm] + " / problem")
             if c == 0:
                 ax.set_ylabel(args.y)
-            ax.yaxis.set_major_formatter(PercentFormatter(decimals=0))
+            ax.yaxis.set_major_formatter(PercentFormatter(decimals=None))   # decimals follow the axis range
     for name in runs:
         for task in args.tasks:
             for t in sorted(found[name]):
