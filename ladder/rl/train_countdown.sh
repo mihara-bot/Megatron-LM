@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Per-node entry for run_countdown.sh, using the R1 plain Countdown SFT checkpoint.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+source ladder/configs/llama3_r1.sh
+: "${RL_PRESET:?use ladder/rl/run_countdown.sh}" "${RL_PROMPTS:?}" "${GPUS_PER_NODE:?}" "${RL_STEPS:?}"
+OUT_ROOT=${OUT_ROOT:-/fast/users/zhuangxinlin/ckpts}
+TOKENIZER=${TOKENIZER:-/fast/users/zhuangxinlin/tokenizers/llama-3}
+SFT_RUN=${SFT_RUN:-llama3_r1_muon_lr2.8e-3_tpp50_sft_cd50k_multi_ep3}
+SFT_CKPT="$OUT_ROOT/sft/$SFT_RUN/ckpt"
+export RL_DATA=${RL_DATA:-/fast/users/zhuangxinlin/data/rlvr/countdown_mix50k.json}
+RL_MARGIN=${RL_MARGIN:-0}  # signed logit units, m = +/-d*s
+RL_LR=${RL_LR:-1e-6}
+RL_SEQ_LEN=${RL_SEQ_LEN:-512}
+SEED=${SEED:-1234}
+RUN="$OUT_ROOT/rlvr/$SFT_RUN/$(basename "$RL_DATA" .json)/${RL_PRESET}_m${RL_MARGIN}_lr${RL_LR}_s${RL_SEQ_LEN}_seed${SEED}"
+INTERVAL=20
+if [[ "$RL_PRESET" == smoke ]]; then INTERVAL=5; fi
+# Single-node jobs can share a node. Use separate ports for torchrun, HTTP and the coordinator.
+port_offset=$((${SLURM_JOB_ID:-0} % 8000))
+export MEGATRON_RL_INFERENCE_SERVER_PORT=$((41000 + port_offset))
+export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1
+# Preserve the checkpoint's position limit while shortening each RL trajectory.
+for i in "${!MODEL_ARGS[@]}"; do
+    if [[ ${MODEL_ARGS[i]} == --seq-length ]]; then MODEL_ARGS[i+1]=$RL_SEQ_LEN; fi
+done
+
+args=(
+    "${MODEL_ARGS[@]}" --inference-max-seq-length "$RL_SEQ_LEN"
+    --tokenizer-type HuggingFaceTokenizer --tokenizer-model "$TOKENIZER"
+    --no-use-tokenizer-model-from-checkpoint-args --tokenizer-hf-no-include-special-tokens --rl-skip-bos-token
+    --vocab-size "$TOKENIZER_VOCAB" --make-vocab-size-divisible-by 128
+    --bf16 --transformer-impl transformer_engine --attention-backend flash
+    --tensor-model-parallel-size 1 --pipeline-model-parallel-size 1
+    --perform-rl-step --mock-data --langrl-env-config ladder/rl/countdown.yaml
+    --grpo-prompts-per-step "$RL_PROMPTS" --grpo-group-size 8 --grpo-iterations 1
+    --global-batch-size "$((RL_PROMPTS * 8))" --micro-batch-size 1 --rl-use-sequence-packing
+    --grpo-clamp-eps-lower 0.2 --grpo-clamp-eps-upper 0.2
+    --grpo-kl-beta 0 --grpo-entropy-term-weight 0 --grpo-logit-margin "$RL_MARGIN"
+    --rl-default-temperature 1 --rl-default-top-p 1 --rl-default-top-k 0
+    --no-rl-partial-rollouts --rl-generation-lag 0
+    --inference-coordinator-port "$((50000 + port_offset))"
+    --inference-dynamic-batching-buffer-size-gb 4 --inference-dynamic-batching-num-cuda-graphs 1
+    --inference-dynamic-batching-max-requests 32 --inference-kv-cache-management-mode persist
+    --inference-static-kv-memory-pointers
+    --cuda-graph-impl local --te-rng-tracker
+    --optimizer adam --adam-beta1 0.9 --adam-beta2 0.999 --adam-eps 1e-8
+    --lr "$RL_LR" --min-lr "$RL_LR" --lr-decay-style constant --override-opt-param-scheduler
+    --clip-grad 1 --weight-decay 0
+    --calculate-per-token-loss --no-create-attention-mask-in-dataloader --use-distributed-optimizer
+    --pretrained-checkpoint "$SFT_CKPT" --load "$RUN/ckpt" --save "$RUN/ckpt" --ckpt-format torch_dist
+    --train-iters "$RL_STEPS" --save-interval "$INTERVAL" --eval-interval "$INTERVAL" --eval-iters 1
+    --rl-prompts-per-eval 16 --seed "$SEED" --log-interval 1 --rl-profile --timing-log-level 1
+    --log-throughput --tensorboard-dir "$RUN/tb" --log-memory-to-tensorboard
+)
+cmd=(python -m torch.distributed.run --nnodes 1 --node-rank 0 --nproc-per-node "$GPUS_PER_NODE"
+     --master-addr "${MASTER_ADDR:-localhost}" --master-port "${MASTER_PORT:-29500}" train_rl.py "${args[@]}")
+if [[ ${DRY_RUN:-0} == 1 ]]; then printf '%q ' "${cmd[@]}"; echo; exit 0; fi
+if [[ -n ${VENV:-} ]]; then source "$VENV/bin/activate"; fi
+source ladder/env/cuda_env.sh
+[[ -s "$SFT_CKPT/latest_train_state.pt" || -s "$SFT_CKPT/latest_checkpointed_iteration.txt" ]] || {
+    echo "Missing SFT checkpoint: $SFT_CKPT" >&2; exit 1
+}
+[[ -s "$RL_DATA" ]] || { echo "Missing question pool: $RL_DATA (see ladder/rl/README.md)" >&2; exit 1; }
+mkdir -p "$RUN/ckpt"
+if [[ -s "$RUN/ckpt/latest_checkpointed_iteration.txt" ]]; then
+    read -r completed < "$RUN/ckpt/latest_checkpointed_iteration.txt" || true
+    if [[ $completed =~ ^[0-9]+$ ]] && (( completed >= RL_STEPS )); then
+        echo "$RUN already reached step $completed"; exit 0
+    fi
+fi
+echo "RLVR $RUN from $SFT_CKPT, question pool $RL_DATA, target $RL_STEPS updates"
+exec "${cmd[@]}"

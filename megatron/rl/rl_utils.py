@@ -57,6 +57,7 @@ from megatron.core.inference.unified_memory import (
 from megatron.core.inference.utils import device_memory_summary, set_decode_expert_padding
 from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
 from megatron.core.models.common.language_module.language_module import LanguageModule
+from megatron.core.models.gpt.token_margin import token_margin_scale
 from megatron.core.num_microbatches_calculator import reconfigure_num_microbatches_calculator
 from megatron.core.optimizer import MegatronOptimizer
 from megatron.core.packed_seq_params import PackedSeqParams
@@ -697,7 +698,7 @@ def get_inference_interface(args, loop, model):
             MegatronLocal.launch(
                 model[0],
                 host='0.0.0.0',
-                port=8294,
+                port=int(os.environ.get("MEGATRON_RL_INFERENCE_SERVER_PORT", 8294)),
                 verbose=args.inference_text_gen_server_logging)
         )
     return _INFERENCE_INTERFACE
@@ -2156,6 +2157,14 @@ def maybe_log_training_metrics(
     tb_writer = get_tensorboard_writer()
     if tb_writer:
         tb_writer.add_scalar('mean_reward', np.mean([np.mean(g) for g in group_stats.rewards]), current_iteration)
+        mixed = sum(
+            len({reward for reward, turns in zip(rewards, turn_counts) if turns > 0}) > 1
+            for rewards, turn_counts in zip(group_stats.rewards, group_stats.num_turns)
+        )
+        if group_stats.rewards:
+            tb_writer.add_scalar(
+                'rl/mixed_reward_group_fraction', mixed / len(group_stats.rewards), current_iteration
+            )
 
     # Pipeline instrumentation lives on rank 0 (the only rank that drives
     # rollout generation), while the wandb writer lives on the last rank.
@@ -3136,7 +3145,10 @@ def calculate_grpo_loss(
     is_truncation_coef: float | None = None,
     seq_starts: list | None = None,
     seq_lengths: list | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    grpo_logit_margin: float = 0.0,
+    response_mask: torch.Tensor | None = None,
+    margin_stats: dict[str, torch.Tensor] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Get GRPO loss, the kl term of the loss and the pi/pi_{old} ratios.
 
     Args:
@@ -3153,6 +3165,10 @@ def calculate_grpo_loss(
         is_truncation_coef: importance sampling truncation coefficient. Will be applied if it is not None and inference_logprobs are present.
         seq_starts: (optional) For packed sequences: start positions of each sequence in the bin.
         seq_lengths: (optional) For packed sequences: original lengths of each sequence.
+        grpo_logit_margin: signed logit margin for weighting the policy surrogate by the
+            margin-CE gradient factor evaluated at the frozen old policy.
+        response_mask: scored tokens for reporting margin weights.
+        margin_stats: optional output of [weight sum, token count] for each advantage sign.
 
     Returns:
         total per-token GRPO loss [batch, seq] or [1, bin_size],
@@ -3207,6 +3223,19 @@ def calculate_grpo_loss(
                 is_weights,
                 torch.tensor(is_truncation_coef, dtype=old_logprobs.dtype).to(old_logprobs.device),
             )
+
+    if grpo_logit_margin != 0.0:
+        old_ce = (-old_logprobs.detach().double()).clamp_min(0)
+        weights = token_margin_scale(old_ce, grpo_logit_margin).float()
+        is_weights = is_weights * weights
+        if margin_stats is not None:
+            if response_mask is None:
+                raise ValueError("response_mask is required when reporting GRPO margin weights")
+            for name, selected in (("positive", advantages > 0), ("negative", advantages < 0)):
+                scored = selected & response_mask.bool()
+                margin_stats[f"rl/margin_weight_{name}"] = torch.stack(
+                    ((weights * scored).sum(), scored.sum())
+                )
 
     loss = (
         -is_weights * torch.min(ratios * advantages, clamped_ratios * advantages)

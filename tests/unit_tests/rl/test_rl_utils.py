@@ -1304,6 +1304,54 @@ class TestRLUtils:
         for name, want in expected.items():
             torch.testing.assert_close(outputs[name], torch.full_like(outputs[name], want))
 
+    @pytest.mark.parametrize("margin", [-1.2, 0.0, 1.2])
+    @pytest.mark.parametrize("packed", [False, True])
+    def test_grpo_logit_margin(self, margin, packed):
+        """Only the clipped response-token surrogate receives the frozen margin-CE gradient factor."""
+        old = torch.tensor([[.3, .8, .5], [.4, .2, .9]]).log()
+        current = torch.tensor([[.45, .72, .51], [.28, .22, .81]]).log()
+        mask = torch.tensor([[False, True, True], [True, True, False]])
+        advantages = torch.tensor([1., -1.])
+        token_adv = advantages[:, None].expand_as(old)
+        layout = {}
+        if packed:
+            # Last slot in each span carries no next-token prediction.
+            old, current, mask = (x.reshape(1, -1) for x in (old, current, mask))
+            token_adv = torch.tensor([[1., 1., 0., -1., -1., 0.]])
+            layout = dict(seq_starts=[0, 3], seq_lengths=[3, 3])
+        current.requires_grad_()
+        old.requires_grad_()
+        ref = old.detach() - .2
+        # The odds of the sampled token shrink by exp(-m) after a target-logit shift.
+        # The CE gradient w.r.t. that token's logit is -(1 - p).
+        p = old.detach().exp()
+        shifted = (p.logit() - margin).sigmoid()
+        weights = (1 - shifted) / (1 - p)
+        ratio = (current - old).exp()
+        pg = -torch.minimum(ratio * token_adv, ratio.clamp(.8, 1.2) * token_adv)
+        kl = (ref - current).expm1() - (ref - current)
+        entropy = -current.exp() * current
+        expected = pg * weights + .1 * kl - .03 * entropy
+        stats = {}
+        loss, got_kl, got_ratio, got_entropy, *_ = rl_utils.calculate_grpo_loss(
+            current, old, ref, advantages, .2, .2, .1, .03, grpo_logit_margin=margin,
+            response_mask=mask, margin_stats=stats, **layout
+        )
+        if margin:
+            for sign, valid in (("positive", token_adv > 0), ("negative", token_adv < 0)):
+                selected = weights[mask & valid]
+                total, count = stats[f"rl/margin_weight_{sign}"]
+                torch.testing.assert_close(total, selected.sum())
+                assert count.item() == len(selected) and not total.requires_grad
+        else:
+            assert stats == {}
+        for actual, want in [(loss, expected), (got_kl, kl), (got_ratio, ratio), (got_entropy, entropy)]:
+            torch.testing.assert_close(actual, want)
+        expected_grads = torch.autograd.grad(expected[mask].sum(), (current, old))
+        grads = torch.autograd.grad(loss[mask].sum(), (current, old))
+        for actual, want in zip(grads, expected_grads):
+            torch.testing.assert_close(actual, want)
+
     @pytest.mark.parametrize(
         "current, old, expected_above, expected_below",
         [

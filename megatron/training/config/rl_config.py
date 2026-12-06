@@ -1,8 +1,11 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
 import argparse
+import math
 from dataclasses import dataclass, field
 from typing import Literal
+
+import torch
 
 from megatron.core.inference.shards_spec import spec_declares_disaggregation
 
@@ -81,6 +84,10 @@ class RLConfig:
 
     grpo_kl_beta: float = 0.001
     """KL term weight in the GRPO loss."""
+
+    grpo_logit_margin: float = 0.0
+    """Signed logit margin for detached old-policy token weighting of the clipped surrogate.
+    Positive values upweight confident tokens, negative values downweight them. Zero is vanilla."""
 
     grpo_entropy_term_weight: float = 0.0
     """Entropy term weight in the GRPO loss."""
@@ -187,6 +194,9 @@ class RLConfig:
 
     def __post_init__(self):
         self.grpo_samples_per_iteration = self.grpo_prompts_per_step * self.grpo_group_size
+        max_margin = math.log(torch.finfo(torch.float32).max)
+        if not math.isfinite(self.grpo_logit_margin) or self.grpo_logit_margin > max_margin:
+            raise ValueError("grpo_logit_margin must be finite with exp(m) representable in fp32")
 
         if self.refit_execution_batch_bytes is not None:
             assert self.refit_execution_batch_bytes > 0, (

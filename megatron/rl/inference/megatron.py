@@ -132,7 +132,8 @@ class MegatronLocal(MegatronChatInterface, InferenceServer):
                 max_requests=inference_engine.context.max_requests,
             )
         dp_addr = await inference_engine.start_listening_to_data_parallel_coordinator(
-            inference_coordinator_port=41521, launch_inference_coordinator=True,
+            inference_coordinator_port=args.inference_coordinator_port or 41521,
+            launch_inference_coordinator=True,
         )
 
         if dist.get_rank() == 0:

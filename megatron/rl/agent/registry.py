@@ -10,6 +10,7 @@ from typing import Type
 AGENT_REGISTRY: dict[str, str] = {
     "RemoteAgent": "megatron.rl.agent.remote_agent:RemoteAgent",
     "CountdownAgent": "examples.rl.environments.countdown.countdown_agent:CountdownAgent",
+    "LadderCountdownAgent": "ladder.rl.countdown_agent:LadderCountdownAgent",
     "OpenMathInstructAgent": "examples.rl.environments.math.openmath_agent:OpenMathInstructAgent",
     "BigMathAgent": "examples.rl.environments.math.bigmath_agent:BigMathAgent",
     "DAPOAgent": "examples.rl.environments.math.dapo_agent:DAPOAgent",

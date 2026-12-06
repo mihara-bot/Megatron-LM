@@ -99,6 +99,7 @@ def loss_func(
     truncated_from_below: torch.Tensor,
     num_sequences: int,
     output_tensor: torch.Tensor,
+    margin_stats: dict | None = None,
 ):
     """Loss function.
 
@@ -189,6 +190,8 @@ def loss_func(
         'rl/truncated_from_below': reporting_truncated_from_below,
         '_samples_seen': torch.tensor(num_sequences, device=device),
     }
+    if margin_stats:
+        output_dict.update(margin_stats)
 
     return (loss[0].clone(), total_tokens.int(), output_dict)
 
@@ -292,6 +295,7 @@ def forward_step(data_iterator, model: GPTModel, loss_only: bool = False):
         pass
 
     # Get current logprobs and calculate loss with straggler detection
+    margin_stats = {}
     with stimer:
         logprobs_or_hidden_states = get_logprobs(
             model_to_use, tokens, position_ids, no_grad=False,
@@ -319,6 +323,9 @@ def forward_step(data_iterator, model: GPTModel, loss_only: bool = False):
                     clamp_eps_lower=cfg.rl.grpo_clamp_eps_lower,
                     clamp_eps_upper=cfg.rl.grpo_clamp_eps_upper,
                     kl_beta=cfg.rl.grpo_kl_beta,
+                    grpo_logit_margin=cfg.rl.grpo_logit_margin,
+                    response_mask=loss_mask,
+                    margin_stats=margin_stats,
                     entropy_weight=cfg.rl.grpo_entropy_term_weight,
                     inference_logprobs=inference_logprobs,
                     is_truncation_coef=cfg.rl.rl_importance_sampling_truncation_coef,
@@ -338,6 +345,7 @@ def forward_step(data_iterator, model: GPTModel, loss_only: bool = False):
         truncated_from_above,
         truncated_from_below,
         num_sequences,
+        margin_stats=margin_stats,
     )
 
 

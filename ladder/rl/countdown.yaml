@@ -1,0 +1,4 @@
+- agent_type: LadderCountdownAgent
+  agent_args:
+    max_k: 1
+  weight: 1.0

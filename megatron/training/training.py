@@ -3347,8 +3347,9 @@ def train_step(
                         local_sum / local_count.clamp(min=1),
                         torch.zeros_like(local_sum),
                     )
-                elif args.sft:
-                    # Average over the total number of tokens across the global batch.
+                elif args.sft or cfg.rl.perform_rl_step:
+                    # Average over scored tokens. A GRPO batch can have no positive or
+                    # negative advantages when all answers to each prompt tie.
                     val = torch.vstack(val).sum(dim=0)
                     torch.distributed.all_reduce(val, group=dp_cp_group)
                     loss_reduced[key] = torch.where(
