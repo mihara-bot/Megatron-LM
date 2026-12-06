@@ -283,3 +283,70 @@ On Polaris, `FAMILY=llama3 sbatch data_mixing/test_polaris.sbatch` (or `STEP=tes
 data_mixing/pool_polaris.sbatch`) runs all of them in the Megatron environment, including the real tokenize;
 the log ends with `all data_mixing tests passed`. All of them also run under pytest
 (`-p no:cacheprovider -o addopts=""`).
+
+## Paired R1 continuations on the v1 50B m1 merged stream
+
+A follows the original sampler. E redistributes the same packed blocks within each
+window to balance the target label-token count per global optimizer step, preserving
+the relative order within target-bearing and background blocks. B uses A's
+exact order and multiplies the per-token CE by a fixed target/background coefficient.
+C replaces a random subset of target-free blocks with additional pure-target blocks.
+Their documents come from the same 50B corpus and have never appeared in the parent
+prefix, the baseline branch or the common suffix. C rounds its cumulative target quota
+to the nearest complete block at each window boundary. The four arms then read the
+same target-free suffix at unit weight.
+
+The default fork is the full Llama3 R1 m1 Muon checkpoint at iteration 5600,
+LR 2.8e-3, seed 1234, GBS 256 and context 4096. It continues the parent's stable LR,
+optimizer state and 35000-iteration shuffle. The default treatment is 960 steps
+(1.007B tokens per arm), with 32-step windows and 160 additional common background
+steps (168M tokens). Evaluate target, val_all and all eight v1 groups every 160 steps,
+including 6560 before and 6720 after the common suffix. Validation uses unweighted CE
+and masks padding of the final data-parallel batch.
+
+On Polaris, activate the Megatron environment and run the following from the repo root.
+
+```bash
+mkdir -p logs
+export PILOT_PLAN=/fast/users/$USER/ckpts/pilot_plans/r1_c11_code_v1
+sbatch data_mixing/pilot_prepare.sbatch
+# After preparation, inspect effective exposure and the size of the held-out target.
+cat "$PILOT_PLAN/plan.json"
+head "$PILOT_PLAN/exposure.tsv"
+python -m pytest -q -o addopts= -p no:cacheprovider data_mixing/tests/test_pilot.py
+python -m data_mixing.pilot_submit all --plan "$PILOT_PLAN" --dry-run
+# Optional short GPU integration check for all arms, with separate checkpoints.
+python -m data_mixing.pilot_submit all --plan "$PILOT_PLAN" --smoke-steps 2
+# Production submissions. The second command reuses the queued or completed A.
+python -m data_mixing.pilot_submit ae --plan "$PILOT_PLAN"
+python -m data_mixing.pilot_submit abc --plan "$PILOT_PLAN"
+# Or submit both phases together, B/C depending on A/E.
+# python -m data_mixing.pilot_submit all --plan "$PILOT_PLAN"
+# Set RUN_PREFIX to the absolute run prefix printed at submission.
+python data_mixing/pilot_report.py "$RUN_PREFIX"
+```
+
+The planner reads the original train cache and pairs each tokenized piece with the
+same parquet row groups listed in its tokenizer manifest. Set `PILOT_RAW_ROOT` if
+the original text tree has moved. The default target selects c11 documents containing
+a recognized fenced code language or a Python function definition. Alternatives are
+`PILOT_TARGET=c01-qa` (question/solution documents) and `PILOT_TARGET=c05-business`
+(the entire business cluster). The target metric measures document-level language
+modeling on independently held-out v1 documents selected by the same rule.
+After training, run the secondary task on one evaluation GPU in the Megatron environment:
+`bash data_mixing/pilot_eval.sh "$RUN_PREFIX" AE` (or `ABC` or `AEBC`).
+This exports the treatment and common-background endpoints and saves zero-shot lm-eval
+results and individual examples under `$RUN_PREFIX/benchmark`. The preselected tasks
+are MMLU high-school computer science for c11, GSM8K for c01 and MMLU professional
+accounting for c05. The c11 score measures computer science multiple-choice accuracy.
+A single plan shares A across phases. A different target or checkpoint creates its
+own set of controls. Preparation arguments such as `--window`, `--steps`, `--tail`
+and `--factor` follow the sbatch script name. Use a new plan directory for a new
+specification. `exposure.tsv` lists target tokens at every optimizer step.
+`group_exposure.tsv` records per-step token counts for every background topic group.
+`extra_docs.npy` lists the original unique document IDs added by C.
+
+Interpret A/E alongside the change in step coverage, P95 gaps and per-step token
+dispersion. For B/C compare the realized C share in the report with B's explicit
+coefficient (factor times A's share). Background documents co-packed with target text
+stay in C's retained blocks. Compare the other group losses as well as val_all.

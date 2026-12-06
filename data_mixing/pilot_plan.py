@@ -1,0 +1,383 @@
+"""Plan paired R1 continuations on the original shuffled v1 train_merged stream."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import tempfile
+from pathlib import Path
+
+import numpy as np
+
+from data_mixing.pool_tokenize import DTYPES, idx_parts
+
+# These label documents. Every predicted token in a selected document, including EOS,
+# belongs to the target. Use exactly the same predicate on disjoint validation documents.
+TARGETS = {
+    "c11-code": (11, r"(?im)(?:```(?:python|py|javascript|js|java|cpp|c\+\+)\b|^\s*def [A-Za-z_]\w*\s*\()"),
+    "c01-qa": (1, r"(?is)\b(?:question|problem)\s*[:\d].*?\b(?:solution|answer)\s*:"),
+    "c05-business": (5, None),
+}
+
+
+def read_index(prefix):
+    import struct
+
+    path = str(prefix) + ".idx"
+    with open(path, "rb") as f:
+        magic, version, code, n, bounds = struct.unpack("<9sQBQQ", f.read(34))
+    dtype = next((k for k, v in DTYPES.items() if v[0] == code), None)
+    if (magic, version, bounds) != (b"MMIDIDX\0\0", 1, n + 1) or not dtype:
+        raise ValueError(f"expected one sequence per document in {path}")
+    lengths = np.memmap(path, dtype="<i4", mode="r", offset=34, shape=(n,))
+    offsets = np.memmap(path, dtype="<i8", mode="r", offset=34 + n * 4, shape=(n,))
+    tokens = np.memmap(str(prefix) + ".bin", mode="r", dtype=dtype)
+    if offsets[-1] + lengths[-1] * tokens.itemsize != tokens.nbytes:
+        raise ValueError(f"incomplete token file at {prefix}")
+    return lengths, offsets, tokens
+
+
+def document_labels(manifest, raw_root, split, cluster, pattern):
+    """Recover merge_indexed.py's sorted piece order and tokenize_dataset.py's row filter."""
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+
+    source = Path(manifest["input_root"])
+    pieces = []
+    for record in manifest["files"]:
+        rel = Path(record["input"]).relative_to(source)
+        if rel.parts[0] == split and (split == "train" or rel.parts[1] == f"cluster_{cluster:02}"):
+            pieces.append((record["prefix"], rel, record))
+    if not pieces:
+        raise ValueError(f"manifest has no {split} pieces")
+    labels, clusters = [], []
+    for _, rel, record in sorted(pieces, key=lambda x: x[0]):
+        parquet = pq.ParquetFile(raw_root / rel)
+        groups = record["row_groups"]
+        rows = (parquet.metadata.num_rows if groups is None else
+                sum(parquet.metadata.row_group(i).num_rows for i in groups))
+        need_text = rows != record["docs"] or pattern is not None
+        count = 0
+        for batch in parquet.iter_batches(row_groups=groups, columns=["cluster_id", "text"] if need_text else ["cluster_id"]):
+            if need_text:
+                batch = batch.filter(pc.greater(pc.binary_length(batch.column(1)), 0))
+            clusters.append(batch.column(0).to_numpy(zero_copy_only=False).astype(np.uint8))
+            hits = pc.equal(batch.column(0), cluster)
+            if pattern is not None:
+                # Regex only the candidate cluster, even though parquet contains all topics.
+                mask = hits.to_numpy(zero_copy_only=False).copy()
+                mask[mask] = pc.match_substring_regex(pc.filter(batch.column(1), hits), pattern).to_numpy(
+                    zero_copy_only=False)
+            else:
+                mask = hits.to_numpy(zero_copy_only=False)
+            labels.append(mask)
+            count += len(mask)
+        if count != record["docs"]:
+            raise ValueError(f"{rel}: {count} usable rows, tokenized piece has {record['docs']}")
+    return np.concatenate(labels), np.concatenate(clusters)
+
+
+def cached_indices(args):
+    found = []
+    for file in args.cache.glob("*-GPTDataset-train-description.txt"):
+        d = json.loads(file.read_text())
+        if (Path(d["dataset_path"]).resolve() == (args.root / "train_merged").resolve()
+                and d["num_samples"] == args.train_iters * args.gbs
+                and d["sequence_length"] == args.length and d["random_seed"] == args.seed):
+            if args.cache_hash is None or file.name.split("-")[0] == args.cache_hash:
+                found.append(file)
+    if len(found) != 1:
+        raise ValueError(f"expected one parent train cache in {args.cache}, found {found}; "
+                         "use --cache-hash to select the parent's cache")
+    path = found[0]
+    arrays = [np.load(path.with_name(path.name.replace("description.txt", name + ".npy")), mmap_mode="r")
+              for name in ("document_index", "sample_index", "shuffle_index")]
+    return path.name.split("-")[0], arrays
+
+
+class Replay:
+    def __init__(self, indices, lengths, targets):
+        self.docs, self.samples, self.shuffle = indices
+        self.lengths = lengths
+        self.targets = targets
+        self.target_prefix = np.empty(len(self.docs) + 1, dtype=np.int64)
+        self.target_prefix[0] = 0
+        np.cumsum(lengths[self.docs] * targets[self.docs], dtype=np.int64, out=self.target_prefix[1:])
+
+    def counts(self, positions):
+        packed = self.shuffle[positions]
+        def boundary(i):
+            doc, offset = self.samples[i].T
+            # Labels are text[1:], so both cumulative endpoints move one token right.
+            return self.target_prefix[doc] + (offset.astype(np.int64) + 1) * self.targets[self.docs[doc]]
+        return boundary(packed + 1) - boundary(packed)
+
+    def spans(self, position):
+        i = self.shuffle[position]
+        (lo, left), (hi, right) = self.samples[i:i + 2]
+        docs = self.docs[lo:hi + 1]
+        sizes = self.lengths[docs].copy()
+        sizes[-1] = right + 1
+        sizes[0] -= left + 1
+        ends = np.cumsum(sizes)
+        return [(int(b - n), int(b)) for b, n, hit in zip(ends, sizes, self.targets[docs]) if hit and n]
+
+    def fresh_docs(self, consumed, tail):
+        # Exclude even partially observed documents, including boundary/context tokens.
+        delta = np.zeros(len(self.docs) + 1, dtype=np.int32)
+        for offset in range(0, consumed, 100_000):
+            ids = self.shuffle[offset:min(offset + 100_000, consumed)]
+            np.add.at(delta, self.samples[ids, 0], 1)
+            np.add.at(delta, self.samples[ids + 1, 0] + 1, -1)
+        ids = self.shuffle[tail]
+        np.add.at(delta, self.samples[ids, 0], 1)
+        np.add.at(delta, self.samples[ids + 1, 0] + 1, -1)
+        np.cumsum(delta, dtype=np.int32, out=delta)
+        fresh = self.targets.copy()
+        fresh[self.docs[delta[:-1] > 0]] = False
+        return np.flatnonzero(fresh)
+
+
+def spread(counts, gbs):
+    """Balance target-label tokens across steps, retain the order of background blocks."""
+    steps = len(counts) // gbs
+    ids = np.arange(len(counts))
+    hits = ids[counts > 0]
+    if not len(hits):
+        return ids
+    occupied = min(steps, len(hits))
+    active = ((np.arange(occupied) + 0.5) * steps / occupied).astype(int)
+    # Partition the original target stream at equal cumulative-token quantiles.
+    # The bounds reserve at least one block per active step and respect the GBS.
+    prefix = np.r_[0, np.cumsum(counts[hits])]
+    order = np.full(len(ids), -1)
+    used = 0
+    for k, step in enumerate(active, start=1):
+        remaining = occupied - k
+        low = max(used + 1, len(hits) - remaining * gbs)
+        high = min(used + gbs, len(hits) - remaining)
+        quota = prefix[-1] * k / occupied
+        right = int(np.clip(np.searchsorted(prefix, quota), low, high))
+        stop = right - 1 if right > low and quota - prefix[right - 1] < prefix[right] - quota else right
+        count = stop - used
+        slots = ((np.arange(count) + 0.5) * gbs / count).astype(int)
+        order[step * gbs + slots] = hits[used:stop]
+        used = stop
+    order[order < 0] = ids[counts == 0]
+    old = counts.reshape(-1, gbs).sum(1)
+    new = counts[order].reshape(-1, gbs).sum(1)
+    if np.array_equal(old, new) or new.var() > old.var() + 1e-8:
+        return ids
+    return order
+
+
+def step_stats(counts, gbs, length):
+    totals = counts.reshape(-1, gbs).sum(1)
+    hits = np.flatnonzero(totals)
+    gaps = np.diff(hits) - 1
+    nz = totals[hits]
+    return dict(token_share=float(totals.sum() / (len(counts) * length)),
+                hit_steps=len(hits), steps=len(totals), std_tokens=float(totals.std()),
+                gap_p95=float(np.percentile(gaps, 95)) if len(gaps) else None,
+                hit_tokens_p50=float(np.median(nz)) if len(nz) else None,
+                hit_tokens_p95=float(np.percentile(nz, 95)) if len(nz) else None)
+
+
+def plan_orders(replay, args):
+    g, length = args.gbs, args.length
+    start, n, window = args.start * g, args.steps * g, args.window * g
+    ids = np.arange(start, start + n)
+    counts = replay.counts(ids)
+    total = int(counts.sum())
+    p = total / (n * length)
+    if not 0 < p < 1 / args.factor:
+        raise ValueError(f"cannot increase target share {p:.6g} by {args.factor}x")
+    orders = {arm: ids.copy() for arm in ("A", "E", "C")}
+    c_counts = counts.copy()
+    rng = np.random.default_rng(args.seed)
+    num_extra, cumulative = 0, 0
+    for lo in range(0, n, window):
+        sl = slice(lo, lo + window)
+        mass = counts[sl]
+        permutation = spread(mass, g)
+        if not np.array_equal(np.sort(permutation), np.arange(len(mass))):
+            raise ValueError("E would change the sample multiset within a window")
+        orders["E"][sl] = ids[sl][permutation]
+        cumulative += int(mass.sum())
+        want = round((args.factor - 1) * cumulative / length)
+        k = want - num_extra
+        available = np.flatnonzero(mass == 0)
+        if k > len(available):
+            raise ValueError("too few target-free blocks to replace in C; reduce --factor")
+        replace = lo + np.sort(rng.choice(available, k, replace=False))
+        orders["C"][replace] = -1 - np.arange(num_extra, want)
+        c_counts[replace] = length
+        num_extra = want
+    if not num_extra:
+        raise ValueError("branch too short for one extra target block in C")
+    # Shared target-free suffix from the next unused sampler positions.
+    tail = []
+    left = args.tail * g
+    pos = start + n
+    while left and pos < len(replay.shuffle):
+        block = np.arange(pos, min(pos + max(left, 4096), len(replay.shuffle)))
+        selected = block[replay.counts(block) == 0][:left]
+        tail.extend(selected)
+        left -= len(selected)
+        pos = int(block[-1]) + 1
+    if left:
+        raise ValueError("not enough background for common suffix")
+    stats = {k: step_stats(x, g, length) for k, x in
+             (("A", counts), ("E", counts[orders["E"] - start]), ("C", c_counts))}
+    for k, arr in orders.items():
+        orders[k] = np.concatenate([arr, np.asarray(tail, dtype=np.int64)])
+    return orders, counts, num_extra, stats
+
+
+def prepare(args, out):
+    manifest = json.loads(args.manifest.read_text())
+    cluster, pattern = TARGETS[args.target]
+    prefix = args.root / "train_merged"
+    lengths, offsets, tokens = read_index(prefix)
+    labels, clusters = document_labels(manifest, args.raw_root, "train", cluster, pattern)
+    train_pieces = [r for r in manifest["files"]
+                    if Path(r["input"]).relative_to(manifest["input_root"]).parts[0] == "train"]
+    offset = 0
+    for record in sorted(train_pieces, key=lambda r: r["prefix"]):
+        next_offset = offset + record["docs"]
+        if int(lengths[offset:next_offset].sum()) != record["tokens"]:
+            raise ValueError(f"merged document boundaries do not match piece {record['prefix']}")
+        offset = next_offset
+    if len(labels) != len(lengths):
+        raise ValueError("training labels do not cover the merged prefix exactly")
+    cache_hash, indices = cached_indices(args)
+    replay = Replay(indices, lengths, labels)
+    orders, counts, extra, stats = plan_orders(replay, args)
+    start = args.start * args.gbs
+    with (out / "exposure.tsv").open("w") as f:
+        f.write("iteration\tphase\tA_tokens\tE_tokens\tB_tokens\tC_tokens\n")
+        rows = {}
+        for arm, order in orders.items():
+            sources = order[:len(counts)]
+            mass = np.full(len(sources), args.length)
+            base = sources >= 0
+            mass[base] = counts[sources[base] - start]
+            rows[arm] = mass.reshape(-1, args.gbs).sum(1)
+        for i in range(args.steps + args.tail):
+            phase = "treatment" if i < args.steps else "background"
+            values = [int(rows[a][i]) if i < args.steps else 0 for a in ("A", "E", "A", "C")]
+            print(args.start + i + 1, phase, *values, sep="\t", file=f)
+    for arm, order in orders.items():
+        np.save(out / f"{arm}.npy", order)
+    n = len(counts)
+    pointers = np.zeros(n + 1, dtype=np.int64)
+    spans = []
+    for i in np.flatnonzero(counts):
+        parts = replay.spans(start + i)
+        if sum(b - a for a, b in parts) != counts[i]:
+            raise ValueError("target label spans disagree with replay")
+        spans.extend(parts)
+        pointers[i + 1] = len(parts)
+    np.save(out / "pointers.npy", np.cumsum(pointers))
+    np.save(out / "spans.npy", np.asarray(spans, dtype=np.int32).reshape(-1, 2))
+
+    # C draws fresh, uniformly shuffled target documents, packs through EOS, and uses
+    # the same one-token lookahead as GPTDataset. Negative sample IDs index this buffer.
+    docs = replay.fresh_docs(start + n, orders["A"][n:])
+    np.random.default_rng(args.seed).shuffle(docs)
+    need = extra * args.length + 1
+    cutoff = int(np.searchsorted(np.cumsum(lengths[docs], dtype=np.int64), need)) + 1
+    docs = docs[:cutoff]
+    buffer = np.lib.format.open_memmap(out / "extra.npy", mode="w+", dtype=tokens.dtype, shape=(need,))
+    cursor = 0
+    for doc in docs:
+        offset = int(offsets[doc] // tokens.itemsize)
+        size = min(need - cursor, int(lengths[doc]))
+        buffer[cursor:cursor + size] = tokens[offset:offset + size]
+        cursor += size
+    if cursor != need:
+        raise ValueError("insufficient fresh target documents for C")
+    buffer.flush()
+    np.save(out / "extra_docs.npy", docs)
+
+    # Audit collateral changes as well: E moves whole mixed blocks, and C replaces
+    # only target-free blocks. Group totals should pair exactly for A/E at window ends.
+    groups = json.loads((Path(__file__).parent / "configs/climbmix_groups_v1.json").read_text())["groups"]
+    if not np.isin(clusters, [i for group in groups for i in group["clusters"]]).all():
+        raise ValueError("training rows contain an unknown cluster ID")
+    with (out / "group_exposure.tsv").open("w") as f:
+        print("group", "iteration", "A_tokens", "E_tokens", "C_tokens", sep="\t", file=f)
+        for group in groups:
+            by_group = Replay(indices, lengths, np.isin(clusters, group["clusters"]))
+            masses = {}
+            for arm, order in orders.items():
+                valid = order >= 0
+                mass = np.full(len(order), args.length if cluster in group["clusters"] else 0)
+                mass[valid] = by_group.counts(order[valid])
+                masses[arm] = mass.reshape(-1, args.gbs).sum(1)
+            for i, (a, e, c) in enumerate(zip(masses["A"], masses["E"], masses["C"])):
+                print(group["slug"], args.start + i + 1, a, e, c, sep="\t", file=f)
+
+    # Select the corresponding held-out documents from the already tokenized v1 cluster.
+    vlen, voff, vtoks = read_index(args.root / "val" / f"cluster_{cluster:02}" / "val")
+    vmask, _ = document_labels(manifest, args.raw_root, "val", cluster, pattern)
+    if len(vmask) != len(vlen) or vlen[vmask].sum() < args.length + 1:
+        raise ValueError("target validation has fewer than one full context or rows do not match")
+    with (out / "target.bin").open("wb") as f:
+        for i in np.flatnonzero(vmask):
+            offset = int(voff[i] // vtoks.itemsize)
+            f.write(vtoks[offset:offset + vlen[i]].tobytes())
+    with (out / "target.idx").open("wb") as f:
+        f.writelines(idx_parts(vlen[vmask], vtoks.dtype.name))
+    (out / "manifest_pilot.json").write_text(json.dumps({"tokenizer": manifest["tokenizer"]}))
+    report = dict(version=1, target=args.target, root=str(args.root.resolve()), cache_hash=cache_hash,
+                  train_iters=args.train_iters, seed=args.seed, gbs=args.gbs, length=args.length, start=args.start, steps=args.steps,
+                  tail=args.tail, window=args.window, factor=args.factor, stats=stats,
+                  background_weight=(1 - args.factor * stats["A"]["token_share"]) / (1 - stats["A"]["token_share"]),
+                  validation_docs=int(vmask.sum()), validation_tokens=int(vlen[vmask].sum()),
+                  extra_fresh_docs=len(docs), extra_target_blocks=extra, repeated_extra_docs=0)
+    # Content identity also namespaces checkpoints across separately prepared plans.
+    digest = hashlib.sha256(json.dumps(report, sort_keys=True).encode())
+    for path in sorted(out.glob("*")):
+        with path.open("rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                digest.update(chunk)
+    report["id"] = digest.hexdigest()
+    (out / "plan.json").write_text(json.dumps(report, indent=2) + "\n")
+    print(json.dumps(report, indent=2))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    for name in ("root", "raw-root", "cache", "out"):
+        ap.add_argument("--" + name, type=Path, required=True)
+    ap.add_argument("--manifest", type=Path)
+    ap.add_argument("--cache-hash")
+    ap.add_argument("--target", choices=TARGETS, default="c11-code")
+    for name, default in (("start", 5600), ("steps", 960), ("window", 32), ("tail", 160),
+                          ("seed", 1234), ("gbs", 256), ("length", 4096), ("train-iters", 35000)):
+        ap.add_argument("--" + name, type=int, default=default)
+    ap.add_argument("--factor", type=float, default=2)
+    a = ap.parse_args()
+    if (min(a.steps, a.gbs, a.length, a.window, a.train_iters) < 1 or a.start < 1 or a.tail < 0
+            or a.steps % a.window or a.start + a.steps + a.tail > a.train_iters
+            or not np.isfinite(a.factor) or a.factor <= 1):
+        ap.error("invalid branch dimensions, window or factor")
+    if not a.manifest:
+        files = [p for p in a.root.glob("manifest_*.json") if "files" in json.loads(p.read_text())]
+        if len(files) != 1:
+            ap.error(f"select one tokenizer piece manifest with --manifest: {files}")
+        a.manifest = files[0]
+    if a.out.exists():
+        ap.error(f"{a.out} exists; reuse its plan or choose a new output directory")
+    a.out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=a.out.parent) as tmp:
+        stage = Path(tmp) / "plan"
+        stage.mkdir()
+        prepare(a, stage)
+        os.rename(stage, a.out)
+
+
+if __name__ == "__main__":
+    main()

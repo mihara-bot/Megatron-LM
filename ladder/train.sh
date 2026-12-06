@@ -25,7 +25,7 @@
 #   OUT_ROOT      shared directory for runs and the dataset index cache
 # Optional:
 #   OPT           ladder/configs/opt/<OPT>.sh: adamw (default) | muon
-#   MODE          stable (default) | branch
+#   MODE          stable (default) | branch | pilot (data_mixing/pilot_submit.py sets its fork and plan)
 #   TPP           branch target (MODE=branch), one of the config's BRANCH_TPPS
 #   STOP_TPP      stable run only: stop at S(STOP_TPP) instead of finishing (LR sweeps stop at 100;
 #                 rerunning later without STOP_TPP continues the same run to TPP_MAX)
@@ -139,6 +139,7 @@ SCHED_ARGS=(
     --lr-decay-style WSD
     --lr-wsd-decay-style minus_sqrt
 )
+PRETRAIN=(pretrain_gpt.py)
 case "$MODE" in
 stable)
     TAG=main
@@ -178,8 +179,25 @@ branch)
     while [ $((span % k)) -ne 0 ]; do k=$((k + 1)); done
     SAVE_ARGS=(--save "$CKPT" --save-interval $((span / k)) --save-retain-interval "$TARGET")
     ;;
+pilot)
+    # Retain the parent train-iters and WSD schedule: reducing train-iters changes
+    # the GPT shuffle cache. The plan instead bounds the loader and the exit step.
+    : "${PILOT_PARENT:?}" "${PILOT_START:?}" "${PILOT_END:?}" "${PILOT_EVAL:?}" "${PILOT_PLAN:?}" "${PILOT_ARM:?}"
+    TAG=pilot
+    CKPT=$RUN_DIR/ckpt/$TAG
+    TARGET=$PILOT_END
+    EVAL_INTERVAL=$PILOT_EVAL
+    PRETRAIN=(-m data_mixing.pretrain_pilot)
+    SCHED_ARGS+=(--lr-decay-iters "$E_MAX" --lr-wsd-decay-iters $((E_MAX - S_MAX)) --exit-interval "$TARGET")
+    if [ "$(latest_iter "$CKPT")" -gt 0 ]; then
+        LOAD_ARGS=(--load "$CKPT")
+    else
+        LOAD_ARGS=(--load "$PILOT_PARENT" --ckpt-step "$PILOT_START" --exit-on-missing-checkpoint)
+    fi
+    SAVE_ARGS=(--save "$CKPT" --save-interval "$PILOT_EVAL")
+    ;;
 *)
-    echo "MODE must be stable or branch, got $MODE" >&2; exit 1 ;;
+    echo "MODE must be stable, branch or pilot, got $MODE" >&2; exit 1 ;;
 esac
 
 if [ "${EVAL_ONLY:-0}" = 1 ]; then   # the last checkpoint of this run (or branch), validated as it is
@@ -256,7 +274,7 @@ if [ "$NODE_RANK" = 0 ]; then
     echo "== run $RUN_DIR, mode $MODE ($TAG), target iteration $TARGET, $NNODES x $GPUS_PER_NODE GPUs"
 fi
 if [ "${DRY_RUN:-0}" = 1 ]; then
-    printf '%q ' pretrain_gpt.py "${ARGS[@]}"; echo
+    printf '%q ' "${PRETRAIN[@]}" "${ARGS[@]}"; echo
     exit 0
 fi
 
@@ -271,7 +289,7 @@ fi
 
 mkdir -p "$RUN_DIR/tb" "$RUN_DIR/ckpt" "$OUT_ROOT/data_cache"
 if [ "$NODE_RANK" = 0 ]; then
-    printf '%q ' pretrain_gpt.py "${ARGS[@]}" > "$RUN_DIR/cmd_${TAG}_$(date +%Y%m%d-%H%M%S).sh"
+    printf '%q ' "${PRETRAIN[@]}" "${ARGS[@]}" > "$RUN_DIR/cmd_${TAG}_$(date +%Y%m%d-%H%M%S).sh"
 fi
 
 # Slurm sends SIGTERM to torchrun as well as to the ranks, and torchrun then gives the ranks this many
@@ -285,4 +303,4 @@ export TORCH_ELASTIC_SHUTDOWN_TIMEOUT=${TORCH_ELASTIC_SHUTDOWN_TIMEOUT:-100}
 exec python -m torch.distributed.run \
     --nnodes "$NNODES" --node-rank "$NODE_RANK" --nproc-per-node "$GPUS_PER_NODE" \
     --master-addr "$MASTER_ADDR" --master-port "$MASTER_PORT" \
-    pretrain_gpt.py "${ARGS[@]}"
+    "${PRETRAIN[@]}" "${ARGS[@]}"

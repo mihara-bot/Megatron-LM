@@ -474,7 +474,7 @@ def get_embedding_ranks(pp_ranks: List[int]):
     return embedding_ranks
 
 
-if __name__ == "__main__":
+def main(dataset_provider=train_valid_test_datasets_provider, step=forward_step):
     # Timestamp right after entering __main__ block (after all imports/library setup)
     _MAIN_ENTRY_TIME = time.time()
 
@@ -486,10 +486,10 @@ if __name__ == "__main__":
     set_startup_timestamps(program_start=_PROGRAM_START_TIME, main_entry=_MAIN_ENTRY_TIME)
 
     # Temporary for transition to core datasets
-    setattr(train_valid_test_datasets_provider, "is_distributed", True)
+    setattr(dataset_provider, "is_distributed", True)
 
     # Optionally enable inprocess restart on pretrain
-    pretrain, store = inprocess_restart.maybe_wrap_for_inprocess_restart(pretrain)
+    runner, store = inprocess_restart.maybe_wrap_for_inprocess_restart(pretrain)
 
     args = parse_and_validate_args(
         extra_args_provider=add_modelopt_args if has_nvidia_modelopt else None,
@@ -503,11 +503,15 @@ if __name__ == "__main__":
         apply_modelopt_model_config(full_config.model, args)
         full_config.distillation = distillation_config_from_args(args, full_config.model)
     set_run_config(full_config)
-    pretrain(
+    runner(
         full_config,
-        train_valid_test_datasets_provider,
+        dataset_provider,
         ModelType.encoder_or_decoder,
-        forward_step,
+        step,
         store=store,
         get_embedding_ranks=get_embedding_ranks,
     )
+
+
+if __name__ == "__main__":
+    main()
