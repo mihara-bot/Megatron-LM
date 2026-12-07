@@ -59,6 +59,8 @@ class MathProblem:
     index: int
     prompt: str
     gold: str
+    grader: str = ""
+    problem_id: Optional[str] = None
 
 
 def load_config(path: str, data_root: str) -> Dict[str, Any]:
@@ -74,6 +76,8 @@ def load_config(path: str, data_root: str) -> Dict[str, Any]:
         gold_fields = tuple(str(x) for x in (t.get("gold_fields") or ()))
         if grader == "countdown" and set(gold_fields) != {"nums", "target"}:
             raise ValueError(f"task {name}: the countdown grader needs gold_fields: [nums, target]")
+        if grader == "shortest_path" and gold_fields != ("shortest_paths",):
+            raise ValueError(f"task {name}: the shortest path grader needs gold_fields: [shortest_paths]")
         tasks.append(EvalTask(
             name=str(name),
             path=str(t["path"]).replace("{data_root}", data_root),
@@ -146,7 +150,8 @@ def problems_from_docs(task: EvalTask, docs: Sequence[Mapping], prompt_template:
             gold = str(doc[task.gold_field])
         problem = render_template(task.problem_template, doc) if task.problem_template else doc[task.problem_field]
         prompt = render_template(task.prompt_template or prompt_template, {"problem": problem})
-        out.append(MathProblem(task=task.name, index=i, prompt=prompt, gold=gold))
+        out.append(MathProblem(task=task.name, index=i, prompt=prompt, gold=gold, grader=task.grader,
+                               problem_id=doc.get("id")))
     return out
 
 
@@ -169,6 +174,15 @@ def summarize(results: Sequence[Mapping[str, Any]], problems: Mapping[str, Seque
                 raise RuntimeError(f"eval {task}: expected {num_samples} samples for every problem")
             for k in pass_k_values(num_samples):
                 metrics[f"{task}/pass@{k}"] = sum(pass_at_k(num_samples, c, k) for c in correct.values()) / n_prob
+            if task_problems and task_problems[0].grader == "shortest_path":
+                found = {p.index: set() for p in task_problems}
+                for r in sampled:
+                    if r["correct"]:
+                        found[r["index"]].add(r["extracted"])
+                metrics[f"{task}/solution_coverage"] = sum(
+                    len(found[p.index]) / len(json.loads(p.gold)["shortest_paths"])
+                    for p in task_problems
+                ) / n_prob
             if any("fallback" in r for r in sampled):
                 strict = sum(int(bool(r["correct"]) and not r.get("fallback")) for r in sampled)
                 metrics[f"{task}/strict_pass@1"] = strict / (n_prob * num_samples)
@@ -189,8 +203,11 @@ def summarize(results: Sequence[Mapping[str, Any]], problems: Mapping[str, Seque
 def grade_completion(task: EvalTask, problem: MathProblem, sample: int, text: str, num_tokens: int,
                      finish_reason: Optional[str]) -> Dict[str, Any]:
     graded = GRADERS[task.grader](text, problem.gold)
-    return {"task": task.name, "index": problem.index, "sample": sample, "num_tokens": int(num_tokens),
-            "finished": finish_reason == "stop", **graded, "text": text}
+    row = {"task": task.name, "index": problem.index, "sample": sample, "num_tokens": int(num_tokens),
+           "finished": finish_reason == "stop", **graded, "text": text}
+    if problem.problem_id is not None:
+        row["problem_id"] = problem.problem_id
+    return row
 
 
 HF_PACKAGES = ("transformers", "tokenizers")

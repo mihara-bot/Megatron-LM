@@ -364,7 +364,23 @@ def grade_countdown(completion: str, gold: str) -> dict:
     return {"extracted": expr, "boxed": True, "correct": False, "fallback": False}
 
 
-GRADERS = {"gsm8k": grade_gsm8k, "math": grade_math, "countdown": grade_countdown}
+def grade_shortest_path(completion: str, gold: str) -> dict:
+    boxed = extract_boxed(completion)
+    path = None
+    if boxed:
+        value = re.sub(r"\\(?:text|mathrm)\{([^{}]*)\}", r"\1", boxed).strip().lower()
+        moves = {"up": "U", "down": "D", "left": "L", "right": "R"}
+        tokens = re.split(r"[\s,]+", value)
+        if all(token in moves for token in tokens):
+            path = "".join(moves[token] for token in tokens)
+        elif re.fullmatch(r"[udlr]+(?:[\s,]+[udlr]+)*", value):
+            path = re.sub(r"[\s,]+", "", value).upper()
+    return {"extracted": path, "boxed": boxed is not None,
+            "correct": path is not None and path in json.loads(gold)["shortest_paths"]}
+
+
+GRADERS = {"gsm8k": grade_gsm8k, "math": grade_math, "countdown": grade_countdown,
+           "shortest_path": grade_shortest_path}
 
 
 # --------------------------------------------------------------------------------------------

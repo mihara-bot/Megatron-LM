@@ -101,6 +101,18 @@ tasks:
     grader: countdown
     max_new_tokens: 512
 
+  harp_multi:
+    default: false
+    path: "{data_root}/harp_multi.jsonl"
+    grader: math
+    max_new_tokens: 1024
+  grid_shortest_multi:
+    default: false
+    path: "{data_root}/grid_shortest_multi.jsonl"
+    grader: shortest_path
+    gold_fields: [shortest_paths]
+    max_new_tokens: 512
+
 sampling:
   temperature: 0.6
   top_p: 0.95
