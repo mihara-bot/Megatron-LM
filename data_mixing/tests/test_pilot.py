@@ -170,7 +170,11 @@ def test_qa_label_regex():
     assert pc.match_substring_regex(pa.array(["Problem 1\nSolution: worked", "Question: only"]), pattern).to_pylist() == [True, False]
 
 
-def test_two_submissions_share_baseline_and_resume_args(tmp_path, monkeypatch):
+@pytest.mark.parametrize("config,lr,train_iters,start,nodes", [
+    ("llama3_r1", "2.8e-3", 35000, 5600, 1),
+    ("llama3_r2", "2e-3", 55000, 8800, 2),
+])
+def test_two_submissions_share_baseline_and_resume_args(tmp_path, monkeypatch, config, lr, train_iters, start, nodes):
     import subprocess
 
     monkeypatch.chdir(tmp_path)
@@ -180,10 +184,10 @@ def test_two_submissions_share_baseline_and_resume_args(tmp_path, monkeypatch):
     (root / "val_groups").mkdir(parents=True)
     (root / "val_groups/valid_sets.tsv").write_text("all /heldout/all\n")
     out = tmp_path / "runs-root"
-    parent = out / "runs/llama3_r1_muon_lr2.8e-3/ckpt/main"
-    (parent / "iter_0005600").mkdir(parents=True)
-    meta = dict(id="abc", target="fixture", root=str(root), start=5600, steps=960, tail=160,
-                seed=1234, gbs=256, length=4096, train_iters=35000)
+    parent = out / "runs" / f"{config}_muon_lr{lr}" / "ckpt/main"
+    (parent / f"iter_{start:07d}").mkdir(parents=True)
+    meta = dict(id="abc", target="fixture", root=str(root), start=start, steps=960, tail=160,
+                seed=1234, gbs=256, length=4096, train_iters=train_iters)
     (plan / "plan.json").write_text(json.dumps(meta))
     queued, submitted = {}, []
     def scheduler(cmd, env=None, text=None):
@@ -196,6 +200,11 @@ def test_two_submissions_share_baseline_and_resume_args(tmp_path, monkeypatch):
         return job + "\n"
     monkeypatch.setattr(subprocess, "check_output", scheduler)
     argv = ["--plan", str(plan), "--out-root", str(out)]
+    if config == "llama3_r2":
+        monkeypatch.setattr(sys, "argv", ["submit", "ae", *argv])
+        with pytest.raises(SystemExit):
+            pilot_submit.main()
+        argv.extend(["--config", config])
     for phase in ["ae", "abc", "all"]:
         monkeypatch.setattr(sys, "argv", ["submit", phase, *argv])
         pilot_submit.main()
@@ -203,10 +212,13 @@ def test_two_submissions_share_baseline_and_resume_args(tmp_path, monkeypatch):
     for cmd, env in submitted[2:]:
         assert "--dependency=afterok:10:11" in cmd
         assert env["PILOT_PARENT"] == str(parent)
-    monkeypatch.setattr(sys, "argv", ["submit", "ae", *argv, "--smoke-steps", "2"])
+        assert env["CONFIG"] == config and env["LR"] == lr and f"--nodes={nodes}" in cmd
+        assert json.loads((Path(env["VALID_SETS"]).parent / "cohort.json").read_text())["config"] == config
+    monkeypatch.setattr(sys, "argv", ["submit", "ae", *argv, "--smoke-steps", "2", "--afterok", "9"])
     pilot_submit.main()
-    assert len(submitted) == 6 and submitted[-1][1]["PILOT_END"] == "5602"
+    assert len(submitted) == 6 and submitted[-1][1]["PILOT_END"] == str(start + 2)
     assert submitted[-1][1]["RUN"] != submitted[1][1]["RUN"]
+    assert "--dependency=afterok:9" in submitted[-1][0]
 
 
 def test_ladder_fork_resume_and_eval(tmp_path):
@@ -234,9 +246,15 @@ def test_ladder_fork_resume_and_eval(tmp_path):
     cmd = flags()
     assert cmd[cmd.index("--load") + 1] == str(ckpt) and "--ckpt-step" not in cmd
     assert "--skip-train" in flags(EVAL_ONLY="1")
+    cmd = flags(CONFIG="llama3_r2", RUN="r2fixture", PILOT_START="8800", PILOT_END="9920",
+                PILOT_TREATMENT_END="9760", LR="2e-3")
+    for flag, value in {"--ckpt-step": "8800", "--train-iters": "55000", "--lr-decay-iters": "55000",
+                        "--exit-interval": "9920", "--save-retain-interval": "9760"}.items():
+        assert cmd[cmd.index(flag) + 1] == value
 
 
-def test_arm_recovers_missing_treatment_evaluation(tmp_path):
+@pytest.mark.parametrize("slurm", [False, True])
+def test_arm_recovers_missing_treatment_evaluation(tmp_path, slurm):
     import os
     import subprocess
 
@@ -261,6 +279,10 @@ for tag in all target; do echo "validation-$tag loss at iteration $it | lm loss 
                OUT_ROOT=str(tmp_path), RUN="fixture", PILOT_END="6720", PILOT_TREATMENT_END="6560",
                VALID_SETS=str(sets))
     cmd = ["bash", str(repo / "data_mixing/pilot_arm.sh")]
+    if slurm:
+        (tmp_path / "ladder/launch").mkdir()
+        (tmp_path / "ladder/launch/job_env.sh").write_text('run_on_nodes() { bash "$ENTRY"; }\n')
+        cmd.append("--slurm")
     subprocess.run(cmd, cwd=tmp_path, env=env, check=True)
     run = tmp_path / "runs/fixture"
     assert (run / "DONE").exists()

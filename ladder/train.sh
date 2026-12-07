@@ -195,6 +195,10 @@ pilot)
         LOAD_ARGS=(--load "$PILOT_PARENT" --ckpt-step "$PILOT_START" --exit-on-missing-checkpoint)
     fi
     SAVE_ARGS=(--save "$CKPT" --save-interval "$PILOT_EVAL")
+    if [[ $CONFIG == llama3_r2 ]]; then
+        # Retain the treatment endpoint for export, and the latest checkpoint for resume.
+        SAVE_ARGS+=(--save-retain-interval "${PILOT_TREATMENT_END:-$TARGET}")
+    fi
     ;;
 *)
     echo "MODE must be stable, branch or pilot, got $MODE" >&2; exit 1 ;;

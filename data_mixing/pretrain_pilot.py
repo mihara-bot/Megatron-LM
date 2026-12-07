@@ -1,4 +1,4 @@
-"""R1 pilot entry point. Reuse the GPT training loop, optimizer and validation loss."""
+"""Paired Llama pilot entry point using the GPT training loop, optimizer and validation loss."""
 import json
 import os
 from pathlib import Path
@@ -20,7 +20,7 @@ def datasets(sizes, vp_stage=None):
             or args.eod_mask_loss or args.create_attention_mask_in_dataloader
             or args.dataloader_inter_document_masking or args.sft or args.rampup_batch_size
             or args.global_batch_size != plan["gbs"] or args.seq_length != plan["length"]):
-        raise ValueError("pilot requires the original R1 fixed-length, full-loss DP configuration")
+        raise ValueError("pilot requires the parent's fixed-length, full-loss DP configuration")
     state = get_train_state()
     if not (plan["start"] <= state.iteration <= plan["start"] + plan["steps"] + plan["tail"]
             and state.consumed_train_samples == state.iteration * plan["gbs"]):

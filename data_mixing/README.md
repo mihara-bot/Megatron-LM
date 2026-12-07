@@ -304,6 +304,15 @@ steps (168M tokens). Evaluate target, val_all and all eight v1 groups every 160 
 including 6560 before and 6720 after the common suffix. Validation uses unweighted CE
 and masks padding of the final data-parallel batch.
 
+For the plain Llama3 R2 replication, fork the stable Muon checkpoint at step 8800,
+using its LR of 2e-3 and two eight-GPU nodes. R1 and R2 then start at about 15.6
+and 15.7 tokens per effective parameter respectively. R2 uses its own 55000-step
+shuffle. The intervention ends at 9760 and the shared background ends at 9920.
+The target definition, token budget, validation sets and zero-shot benchmark match R1.
+Prepare a separate plan with `pilot_prepare.sbatch --start 8800 --train-iters 55000
+--cache-hash HASH`, selecting the cache of the R2 parent's tokenizer and data path.
+Pass `--config llama3_r2` to each `pilot_submit` invocation for this plan.
+
 On Polaris, activate the Megatron environment and run the following from the repo root.
 
 ```bash

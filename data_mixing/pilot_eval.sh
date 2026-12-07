@@ -4,10 +4,10 @@ set -euo pipefail
 prefix=$(realpath "${1:?expected run prefix printed by pilot_submit}")
 arms=${2:-AEBC}
 case "$arms" in AE|ABC|AEBC) ;; *) echo "expected AE, ABC or AEBC" >&2; exit 1 ;; esac
-read -r target LR intervention final < <(python - "$prefix/cohort.json" <<'PY'
+read -r target LR intervention final CONFIG < <(python - "$prefix/cohort.json" <<'PY'
 import json, sys
 r = json.load(open(sys.argv[1]))
-print(r["target"], r["lr"], r["treatment_end"], r["end"])
+print(r["target"], r["lr"], r["treatment_end"], r["end"], r.get("config", "llama3_r1"))
 PY
 )
 case "$target" in
@@ -17,7 +17,7 @@ case "$target" in
     *) echo "unknown target $target" >&2; exit 1 ;;
 esac
 OUT_ROOT=$(dirname "$(dirname "$prefix")")
-export OUT_ROOT LR CONFIG=llama3_r1 OPT=muon HEAD=plain MARGIN_D=0 MARGIN_REVERSE=0 TAGS=pilot
+export OUT_ROOT LR CONFIG OPT=muon HEAD=plain MARGIN_D=0 MARGIN_REVERSE=0 TAGS=pilot
 export TASKS NUM_FEWSHOT=0 LOG_SAMPLES=1 VLLM_PYTHON=${VLLM_PYTHON:-/fast/users/zhuangxinlin/envs/vllm/bin/python}
 export EVAL_ROOT="$prefix/benchmark"
 unset LIMIT EVAL_DIR
