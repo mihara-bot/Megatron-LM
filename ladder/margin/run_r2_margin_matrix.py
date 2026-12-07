@@ -26,9 +26,9 @@ def pre_name(stage):
     return "llama3_r2_muon_lr2e-3_sfn" + ("_rev" if reverse == "1" else "") + "_d" + d
 
 
-def sft_name(pre, sft):
+def sft_name(pre, sft, tag=SFT_TAG):
     _, d, reverse = sft
-    return pre_name(pre) + "_tpp50_sft_" + SFT_TAG + "_B" + ("_rev" if reverse == "1" else "") + "_d" + d
+    return pre_name(pre) + "_tpp50_sft_" + tag + "_B" + ("_rev" if reverse == "1" else "") + "_d" + d
 
 
 def jobs():
@@ -60,9 +60,7 @@ def jobs():
     yield "plot", ends, {}, ["-N1", "-c8", "--mem=96G", "-t", "24:00:00", "--wrap", WORKER + " plot"]
 
 
-def submit():
-    run_dir = Path(CASE_ROOT)
-    run_dir.mkdir(parents=True, exist_ok=True)
+def matrix_environment():
     env = dict(os.environ, CONFIG="llama3_r2", OPT="muon", LR="2e-3", SEED="1234", HEAD="sfn",
                HEAD_SCALE="60", SFN_WEIGHT="1e-3", PRETRAIN_TAG="tpp50", SFT_TAG=SFT_TAG,
                VENV=str(ROOT / "envs/megatron"), VLLM_PYTHON=str(ROOT / "envs/vllm/bin/python"),
@@ -75,22 +73,40 @@ def submit():
     for k in ("VALID_SETS", "VALID_NAMES", "RUN", "PRETRAIN_RUN", "EXTRA_ARGS", "DRY_RUN", "MODEL",
               "SFT_MARGIN_D", "SFT_MARGIN_REVERSE", "MAX_PROBLEMS", "EVAL_DIR", "FORCE", "EVAL_ONLY"):
         env.pop(k, None)
+    return env
+
+
+def submit_jobs(graph, env, run_dir, prefix, retry_failed=False):
+    run_dir.mkdir(parents=True, exist_ok=True)
     with (run_dir / "jobs.tsv").open("a+") as journal:
         fcntl.flock(journal, fcntl.LOCK_EX)
         journal.seek(0)
         ids = dict(line.rstrip().split("\t") for line in journal if line.strip())
         live = subprocess.check_output(["squeue", "--me", "-h", "-o", "%j|%i"], text=True)
         active = dict(line.split("|", 1) for line in live.splitlines())
-        for name, deps, overrides, args in jobs():
-            if name in ids:
+        failed, completed = set(), set()
+        if retry_failed and ids:
+            states = subprocess.check_output(["sacct", "-XnP", "-j", ",".join(ids.values()),
+                                              "-o", "JobIDRaw,State"], text=True)
+            for line in states.splitlines():
+                jobid, state = line.split("|")
+                if state == "COMPLETED":
+                    completed.add(jobid)
+                if state.split()[0].rstrip("+") in {"FAILED", "CANCELLED", "TIMEOUT", "OUT_OF_MEMORY",
+                                                     "NODE_FAIL", "BOOT_FAIL", "DEADLINE", "PREEMPTED"}:
+                    failed.add(jobid)
+        for name, deps, overrides, args in graph:
+            if name in ids and ids[name] not in failed:
                 continue
-            jobname = "r2mx-" + name
+            jobname = prefix + name
             jobid = active.get(jobname)
             if not jobid:
                 cmd = ["sbatch", "--parsable", "-A", "polaris", "-p", "polaris", "-J", jobname,
-                       "--open-mode=append", "-o", CASE_ROOT + "/%x-%j.out"]
+                       "--open-mode=append", "-o", str(run_dir / "%x-%j.out")]
                 if deps:
-                    cmd += ["--dependency=afterok:" + ":".join(ids[k] for k in deps)]
+                    parents = [ids[k] for k in deps if ids[k] not in completed]
+                    if parents:
+                        cmd += ["--dependency=afterok:" + ":".join(parents)]
                 jobid = subprocess.check_output(cmd + args, env={**env, **overrides}, text=True).strip().split(";")[0]
             if not jobid.isdecimal():
                 raise RuntimeError(f"Invalid job ID for {name}: {jobid!r}")
@@ -99,6 +115,10 @@ def submit():
             journal.flush()
             os.fsync(journal.fileno())
             print(name, jobid, flush=True)
+
+
+def submit():
+    submit_jobs(jobs(), matrix_environment(), Path(CASE_ROOT), "r2mx-")
 
 
 if __name__ == "__main__":

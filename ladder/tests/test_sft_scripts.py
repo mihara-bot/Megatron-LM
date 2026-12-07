@@ -195,7 +195,10 @@ def test_eval_config_loads():
     pytest.importorskip("yaml")
     cfg = eval_vllm.load_config(str(REPO / "ladder/sft/eval/math_passk.yaml"), "/data")
     tasks = {t.name: t for t in cfg["tasks"]}
-    assert list(tasks) == ["gsm8k", "math", "math500", "amc23", "countdown", "countdown_sft", "countdown_multi"]
+    assert list(tasks) == ["gsm8k", "math", "math500", "amc23", "countdown", "countdown_sft",
+                           "countdown_multi", "harp_multi", "grid_shortest_multi"]
+    assert tasks["harp_multi"].grader == "math"
+    assert tasks["grid_shortest_multi"].grader == "shortest_path"
     assert [t.name for t in cfg["tasks"] if t.default] == ["gsm8k", "math", "amc23", "countdown"]
     assert tasks["gsm8k"].path == "/data/gsm8k/main/test-00000-of-00001.parquet"
     assert tasks["math"].path == "/data/MATH/test.jsonl" and tasks["math"].expected_size == 5000
