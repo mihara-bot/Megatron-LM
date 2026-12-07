@@ -71,6 +71,12 @@ def shortest_paths(grid):
     return list(islice(walk(start, ""), 33)) if start in distance else []
 
 
+def grid_problem(grid_text):
+    return ("Find one shortest path from * to # in the grid. X is blocked and O is open. "
+            "Move one cell up (U), down (D), left (L), or right (R) at a time. "
+            "Write the final path as one sequence of these letters inside \\boxed{}.\n\n" + grid_text)
+
+
 def grid_groups(seed):
     from reasoning_gym.graphs.shortest_path import ShortestPathConfig, ShortestPathDataset
 
@@ -90,10 +96,7 @@ def grid_groups(seed):
         if len(group) < PILOT_PER_GROUP + TEST_PER_GROUP:
             group.append({
                 "id": f"rg-{seed}-{index}", "grid": grid, "shortest_paths": paths,
-                "problem": ("Find one shortest path from * to # in the grid. X is blocked and O is open. "
-                            "Move one cell up (U), down (D), left (L), or right (R) at a time. "
-                            "Write the final path as one sequence of these letters inside \\boxed{}, "
-                            "for example \\boxed{URD}.\n\n" + key),
+                "problem": grid_problem(key),
             })
         if all(len(g) == PILOT_PER_GROUP + TEST_PER_GROUP for g in groups.values()):
             return groups
