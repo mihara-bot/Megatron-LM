@@ -243,7 +243,7 @@ def write_documents(prefix, index, docs):
     with prefix.with_suffix(".bin").open("wb") as f:
         for doc in docs:
             start = int(offsets[doc]) // tokens.itemsize
-            f.write(tokens[start:start + lengths[doc]])
+            f.write(tokens[start:start + int(lengths[doc])])
     with prefix.with_suffix(".idx").open("wb") as f:
         f.writelines(idx_parts(lengths[docs], tokens.dtype.name))
 
@@ -255,7 +255,7 @@ def duration_pool(index, fresh, old_index, old_docs, args, out):
     def fingerprint(idx, doc):
         sizes, starts, ids = idx
         start = int(starts[doc]) // ids.itemsize
-        return hashlib.sha256(ids[start:start + sizes[doc]]).digest()
+        return hashlib.sha256(ids[start:start + int(sizes[doc])]).digest()
 
     # Reject duplicate token sequences, including copies with another cluster/row ID.
     # Length and middle token are a cheap prefilter; only SHA-256 decides identity.

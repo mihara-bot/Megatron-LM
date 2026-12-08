@@ -198,6 +198,17 @@ def test_duration_holdout_excludes_content_duplicates(tmp_path):
     assert set(extra).isdisjoint(held) and meta["available_extra_tokens"] == 4
 
 
+def test_duration_pool_reads_past_int32_token_offset(tmp_path):
+    start = 2**31 + 1
+    # A zero-stride view exercises the real index types without allocating a large file.
+    tokens = np.broadcast_to(np.int32(17), (start + 1,))
+    index = (np.array([1], dtype=np.int32), np.array([start * tokens.itemsize], dtype=np.int64), tokens)
+    args = SimpleNamespace(seed=7, holdout_docs=1, holdout_tokens=1, short_steps=2)
+    extra, _ = duration_pool(index, np.array([0]), index, [], args, tmp_path)
+    assert not len(extra)
+    np.testing.assert_array_equal(read_index(tmp_path / "target_large")[2], [17])
+
+
 def test_standard_duration_graph_and_fork(tmp_path, monkeypatch):
     import subprocess
 
