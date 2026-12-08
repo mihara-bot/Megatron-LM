@@ -14,12 +14,12 @@ from ladder.margin.run_transfer_factorial import ARMS, MARGINS, RUN_DIR, eval_di
 from ladder.sft.eval import harp_strategy_review
 
 
-def task_results(folder, task, docs):
+def task_results(folder, task, docs, checkpoint="iter_8652"):
     summary = json.loads((folder / "summary.json").read_text())
     settings = tuple(summary[k] for k in ("num_samples", "temperature", "top_p", "seed", "greedy"))
     if settings != (64, 0.6, 0.95, 1234, True) or task not in summary["tasks"]:
         raise ValueError(f"Unexpected sampling settings in {folder}")
-    if Path(summary["model"]).parts[-3:] != (folder.parent.name, "hf", "iter_8652"):
+    if Path(summary["model"]).parts[-3:] != (folder.parent.name, "hf", checkpoint):
         raise ValueError(f"Wrong checkpoint in {folder}")
     paths = defaultdict(Counter)
     correct = Counter()
