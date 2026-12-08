@@ -33,7 +33,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.dirname(HERE))
 
-from math_grader import GRADERS, countdown_gold, gsm8k_gold, pass_at_k, pass_k_values, sympy_available  # noqa: E402
+from math_grader import (  # noqa: E402
+    GRADERS,
+    countdown_gold,
+    gsm8k_gold,
+    pass_at_k,
+    pass_k_values,
+    sympy_available,
+)
 from prepare_sft_data import PROMPT_TEMPLATE, render_template  # noqa: E402
 
 
@@ -51,6 +58,7 @@ class EvalTask:
     prompt_template: str = ""
     stop: Tuple[str, ...] = ()
     default: bool = True      # run without --tasks; false: only when named
+    split: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -91,6 +99,7 @@ def load_config(path: str, data_root: str) -> Dict[str, Any]:
             prompt_template=str(t.get("prompt_template") or ""),
             stop=tuple(str(s) for s in (t.get("stop") or ()) if str(s)),
             default=bool(t.get("default", True)),
+            split=t.get("split"),
         ))
     sampling = raw.get("sampling") or {}
     return {
@@ -105,8 +114,11 @@ def load_config(path: str, data_root: str) -> Dict[str, Any]:
     }
 
 
-def read_docs(path: str) -> List[Dict]:
+def read_docs(path: str, split: Optional[str] = None) -> List[Dict]:
     """A .jsonl / .json / .parquet file, or every such file under a directory (hidden entries skipped)."""
+    if split is not None:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)[split]
     if os.path.isdir(path):
         files = []
         for root, dirs, names in os.walk(path):
@@ -156,7 +168,7 @@ def problems_from_docs(task: EvalTask, docs: Sequence[Mapping], prompt_template:
 
 
 def summarize(results: Sequence[Mapping[str, Any]], problems: Mapping[str, Sequence[MathProblem]],
-              num_samples: int, greedy: bool) -> Dict[str, float]:
+              num_samples: int, greedy: bool, countdown_diagnostics: bool = False) -> Dict[str, float]:
     """pretrain_LLM_pipeline src/eval/math_passk.py summarize (same keys)."""
     metrics: Dict[str, float] = {}
     for task, task_problems in problems.items():
@@ -174,6 +186,20 @@ def summarize(results: Sequence[Mapping[str, Any]], problems: Mapping[str, Seque
                 raise RuntimeError(f"eval {task}: expected {num_samples} samples for every problem")
             for k in pass_k_values(num_samples):
                 metrics[f"{task}/pass@{k}"] = sum(pass_at_k(num_samples, c, k) for c in correct.values()) / n_prob
+            if countdown_diagnostics and task_problems[0].grader == "countdown":
+                from countdown.countdown_solver import canonical, parse
+
+                solutions = {p.index: set() for p in task_problems}
+                for row in sampled:
+                    if row["correct"]:
+                        solutions[row["index"]].add(canonical(parse(row["extracted"])))
+                metrics[f"{task}/distinct_correct_solutions@{num_samples}"] = sum(map(len, solutions.values())) / n_prob
+                metrics[f"{task}/length_limit_rate"] = sum(r["finish_reason"] == "length" for r in sampled) / len(sampled)
+                metrics[f"{task}/missing_box_rate"] = sum(not r["boxed"] for r in sampled) / len(sampled)
+                for value, label in ((True, "correct"), (False, "incorrect")):
+                    lengths = [r["num_tokens"] for r in sampled if bool(r["correct"]) == value]
+                    if lengths:
+                        metrics[f"{task}/{label}_output_tokens"] = sum(lengths) / len(lengths)
             if task_problems and task_problems[0].grader == "shortest_path":
                 found = {p.index: set() for p in task_problems}
                 for r in sampled:
@@ -204,7 +230,7 @@ def grade_completion(task: EvalTask, problem: MathProblem, sample: int, text: st
                      finish_reason: Optional[str]) -> Dict[str, Any]:
     graded = GRADERS[task.grader](text, problem.gold)
     row = {"task": task.name, "index": problem.index, "sample": sample, "num_tokens": int(num_tokens),
-           "finished": finish_reason == "stop", **graded, "text": text}
+           "finished": finish_reason == "stop", "finish_reason": finish_reason, **graded, "text": text}
     if problem.problem_id is not None:
         row["problem_id"] = problem.problem_id
     return row
@@ -254,6 +280,9 @@ def main(argv=None) -> None:
     parser.add_argument("--num-samples", type=int, default=None)
     parser.add_argument("--max-problems", type=int, default=None)
     parser.add_argument("--temperature", type=float, default=None, help="of the sampled completions")
+    parser.add_argument("--top-p", type=float, default=None)
+    parser.add_argument("--max-total-tokens", type=int, help="cap prompt plus generation for each question")
+    parser.add_argument("--countdown-diagnostics", action="store_true")
     parser.add_argument("--no-greedy", action="store_true")
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--tensor-parallel-size", type=int, default=1)
@@ -279,6 +308,8 @@ def main(argv=None) -> None:
     cfg = load_config(args.config, args.data_root)
     if args.temperature is not None:
         cfg["temperature"] = args.temperature
+    if args.top_p is not None:
+        cfg["top_p"] = args.top_p
     tasks = [t for t in cfg["tasks"] if (t.name in args.tasks if args.tasks else t.default)]
     if args.tasks and len(tasks) != len(set(args.tasks)):
         raise SystemExit(f"unknown task in {args.tasks}; the config has {[t.name for t in cfg['tasks']]}")
@@ -286,7 +317,7 @@ def main(argv=None) -> None:
     max_problems = cfg["max_problems"] if args.max_problems is None else args.max_problems
     greedy = cfg["greedy"] and not args.no_greedy
     seed = cfg["seed"] if args.seed is None else args.seed
-    problems = {t.name: problems_from_docs(t, read_docs(t.path), cfg["prompt_template"], max_problems)
+    problems = {t.name: problems_from_docs(t, read_docs(t.path, t.split), cfg["prompt_template"], max_problems)
                 for t in tasks}
 
     from transformers import AutoTokenizer
@@ -305,12 +336,20 @@ def main(argv=None) -> None:
         stop = list(task.stop) or None
         runs = []
         if greedy:
-            runs.append((-1, SamplingParams(n=1, temperature=0.0, max_tokens=task.max_new_tokens, stop=stop)))
+            runs.append((-1, dict(n=1, temperature=0.0)))
         if num_samples > 0:
-            runs.append((0, SamplingParams(n=num_samples, temperature=cfg["temperature"], top_p=cfg["top_p"],
-                                           max_tokens=task.max_new_tokens, stop=stop)))
-        for first_sample, params in runs:
+            runs.append((0, dict(n=num_samples, temperature=cfg["temperature"], top_p=cfg["top_p"])))
+        for first_sample, sampling in runs:
             t0 = time.time()
+            if args.max_total_tokens is None:
+                params = SamplingParams(**sampling, max_tokens=task.max_new_tokens, stop=stop)
+            else:
+                params = []
+                for prompt in prompts:
+                    limit = min(task.max_new_tokens, args.max_total_tokens - len(prompt["prompt_token_ids"]))
+                    if limit < 1:
+                        raise ValueError(f"{task.name}: prompt exhausts the {args.max_total_tokens}-token budget")
+                    params.append(SamplingParams(**sampling, max_tokens=limit, stop=stop))
             outputs = llm.generate(prompts, params, use_tqdm=False)
             for problem, out in zip(task_problems, outputs):
                 for j, comp in enumerate(out.outputs):
@@ -320,7 +359,7 @@ def main(argv=None) -> None:
             kind = "greedy" if first_sample < 0 else f"{num_samples} samples"
             print(f"[eval] {task.name} {kind}: {len(task_problems)} problems, {time.time() - t0:.0f}s", flush=True)
 
-    metrics = summarize(results, problems, num_samples, greedy)
+    metrics = summarize(results, problems, num_samples, greedy, args.countdown_diagnostics)
     metrics["eval_seconds"] = time.time() - start
     metrics["sympy_equivalence"] = float(sympy_available())
     os.makedirs(args.output_dir, exist_ok=True)
@@ -336,7 +375,7 @@ def main(argv=None) -> None:
                "vllm_version": getattr(vllm, "__version__", "?"), "hf_versions": hf_versions,
                "export_hf_versions": export_hf_versions, "num_samples": num_samples, "greedy": greedy,
                "max_problems": max_problems, "temperature": cfg["temperature"], "top_p": cfg["top_p"],
-               "seed": seed, "tasks": [t.name for t in tasks]}
+               "seed": seed, "tasks": [t.name for t in tasks], "max_total_tokens": args.max_total_tokens}
     with open(os.path.join(args.output_dir, "summary.json"), "w") as f:
         json.dump(summary, f, indent=2)
     for key in sorted(metrics):

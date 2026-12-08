@@ -79,7 +79,7 @@ tasks:
 
       Solution:
     stop: ["\nProblem:"]              # the model may go on with a new few-shot problem instead of EOS
-  countdown_sft:
+  countdown_sft: &countdown_sft_task
     # The same Countdown problems with the shared SFT prompt (no few-shot examples): for models SFT-trained on
     # Countdown (ladder/sft/countdown/), whose training prompts are exactly these
     default: false
@@ -89,6 +89,10 @@ tasks:
     gold_fields: [nums, target]
     grader: countdown
     max_new_tokens: 512
+  countdown_rl_validation:
+    <<: *countdown_sft_task
+    path: "{data_root}/rlvr/countdown_half50k_k4_multi.json"
+    split: validation
   countdown_multi:
     # Held-out Countdown problems with at least 4 integer solutions (rows >= 328704 of Countdown-Tasks-3to4, which
     # TinyZero uses for neither training nor testing), made with ladder/sft/countdown/make_countdown_sft.py; the SFT

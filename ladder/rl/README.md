@@ -1,5 +1,28 @@
 # Countdown GRPO on the ladder
 
+## Qwen3 R2 replication on Polaris
+
+From the repository root, `python -m ladder.rl.run_qwen3_r2` prints the dependency graph.
+Adding `--submit` submits it to `polaris_std_zhuangxinlin` and journals job IDs in
+`logs/qwen3_r2_countdown_grpo/jobs.tsv`. Repeating the command reuses those IDs.
+After a failed job and cancellation of its dependent jobs, use `--submit --retry-failed`
+to resume from the saved checkpoints.
+
+| Stage | Input and measurement |
+| --- | --- |
+| SFT data and training | Plain Qwen3 R2 Muon `lr4e-3/tpp50` at step 27,500. The Llama R2 mixture builder reads OMI2 500k and Countdown half50k/multi, doubles the Countdown training rows, and prepares three epochs with the Qwen tokenizer. The manifest records any exclusions. Four GPUs, Muon SFT LR 0.000666667 and 312 examples per step match the Llama comparison. The row count after tokenization determines the SFT step count. |
+| SFT reference | Eight samples on the first 256 questions of the shared RL validation split yield pass@1 and pass@8 before GRPO. A separate four-GPU, 12-update native probe exercises the signed margin, EOS, backward pass, validation, and checkpoint. |
+| GRPO | After both checks succeed, each of the three margins (0, +1.2, −1.2) starts from the same SFT checkpoint on four H200s. With 257,401 training questions, 16 prompts × 8 answers per update gives 16,088 updates, wrapping seven prompts in the last update. Adam LR 1e-6, seed 1234, temperature 1, top-p 1, zero KL penalty, and a 512-token total context follow the Llama run. |
+| Evaluation | Every 250 updates the native engine evaluates the same 256 validation prompts. TensorBoard includes sampled pass@1, greedy accuracy, generated token counts by correctness, length-limit rate and missing-box rate. Each arm saves a rolling recovery checkpoint every 2,000 updates and a final checkpoint. |
+| Final comparison | Each verified final checkpoint is exported with a Megatron/HF logits check and evaluated in the separate vLLM environment. Each TinyZero and Countdown multi test question gets 32 samples at the training temperature and total context limit. The summary includes pass@1/2/4/8/16/32 and mean distinct canonical correct equations per question, including zero for unsolved questions. |
+
+The SFT reference results are under the SFT run's `countdown_eval/step0`. Final results
+are under each GRPO run's `countdown_eval/final`, alongside its `tb` and `ckpt`
+directories. The per-completion JSONL includes the problem index, sampled answer,
+generated token count, verifier result and finish reason for paired comparisons.
+
+## Llama3 R1 presets
+
 Run from the Megatron-LM root in the Megatron environment. The recipe starts from the
 plain Llama3-R1 Countdown multi-solution SFT checkpoint (protocol A, three epochs).
 Megatron generates answers and trains the actor on the same GPUs. The local question

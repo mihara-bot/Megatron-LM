@@ -1,21 +1,27 @@
 #!/usr/bin/env bash
-# Per-node entry for run_countdown.sh, using the R1 plain Countdown SFT checkpoint.
+# Single-node native Countdown GRPO. The original presets default to Llama3 R1.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-source ladder/configs/llama3_r1.sh
+CONFIG=${CONFIG:-llama3_r1}
+source "ladder/configs/$CONFIG.sh"
 : "${RL_PRESET:?use ladder/rl/run_countdown.sh}" "${RL_PROMPTS:?}" "${GPUS_PER_NODE:?}" "${RL_STEPS:?}"
 OUT_ROOT=${OUT_ROOT:-/fast/users/zhuangxinlin/ckpts}
-TOKENIZER=${TOKENIZER:-/fast/users/zhuangxinlin/tokenizers/llama-3}
-SFT_RUN=${SFT_RUN:-llama3_r1_muon_lr2.8e-3_tpp50_sft_cd50k_multi_ep3}
+if [[ $CONFIG == llama3_r1 ]]; then
+    SFT_RUN=${SFT_RUN:-llama3_r1_muon_lr2.8e-3_tpp50_sft_cd50k_multi_ep3}
+    TOKENIZER=${TOKENIZER:-/fast/users/zhuangxinlin/tokenizers/llama-3}
+fi
+: "${SFT_RUN:?set the SFT checkpoint for this model}" "${TOKENIZER:?set the matching tokenizer}"
 SFT_CKPT="$OUT_ROOT/sft/$SFT_RUN/ckpt"
 export RL_DATA=${RL_DATA:-/fast/users/zhuangxinlin/data/rlvr/countdown_mix50k.json}
 RL_MARGIN=${RL_MARGIN:-0}  # signed logit units, m = +/-d*s
 RL_LR=${RL_LR:-1e-6}
 RL_SEQ_LEN=${RL_SEQ_LEN:-512}
 SEED=${SEED:-1234}
-RUN="$OUT_ROOT/rlvr/$SFT_RUN/$(basename "$RL_DATA" .json)/${RL_PRESET}_m${RL_MARGIN}_lr${RL_LR}_s${RL_SEQ_LEN}_seed${SEED}"
+RUN=${RL_RUN_DIR:-"$OUT_ROOT/rlvr/$SFT_RUN/$(basename "$RL_DATA" .json)/${RL_PRESET}_m${RL_MARGIN}_lr${RL_LR}_s${RL_SEQ_LEN}_seed${SEED}"}
 INTERVAL=20
 if [[ "$RL_PRESET" == smoke ]]; then INTERVAL=5; fi
+save_args=(--save-interval "${RL_SAVE_INTERVAL:-$INTERVAL}")
+if [[ -n ${RL_RETAIN_INTERVAL:-} ]]; then save_args+=(--save-retain-interval "$RL_RETAIN_INTERVAL"); fi
 # Single-node jobs can share a node. Use separate ports for torchrun, HTTP and the coordinator.
 port_offset=$((${SLURM_JOB_ID:-0} % 8000))
 export MEGATRON_RL_INFERENCE_SERVER_PORT=$((41000 + port_offset))
@@ -32,7 +38,7 @@ args=(
     --vocab-size "$TOKENIZER_VOCAB" --make-vocab-size-divisible-by 128
     --bf16 --transformer-impl transformer_engine --attention-backend flash
     --tensor-model-parallel-size 1 --pipeline-model-parallel-size 1
-    --perform-rl-step --mock-data --langrl-env-config ladder/rl/countdown.yaml
+    --perform-rl-step --mock-data --langrl-env-config "${RL_ENV_CONFIG:-ladder/rl/countdown.yaml}"
     --grpo-prompts-per-step "$RL_PROMPTS" --grpo-group-size 8 --grpo-iterations 1
     --global-batch-size "$((RL_PROMPTS * 8))" --micro-batch-size 1 --rl-use-sequence-packing
     --grpo-clamp-eps-lower 0.2 --grpo-clamp-eps-upper 0.2
@@ -49,8 +55,8 @@ args=(
     --clip-grad 1 --weight-decay 0
     --calculate-per-token-loss --no-create-attention-mask-in-dataloader --use-distributed-optimizer
     --pretrained-checkpoint "$SFT_CKPT" --load "$RUN/ckpt" --save "$RUN/ckpt" --ckpt-format torch_dist
-    --train-iters "$RL_STEPS" --save-interval "$INTERVAL" --eval-interval "$INTERVAL" --eval-iters 1
-    --rl-prompts-per-eval 16 --seed "$SEED" --log-interval 1 --rl-profile --timing-log-level 1
+    --train-iters "$RL_STEPS" "${save_args[@]}" --eval-interval "${RL_EVAL_INTERVAL:-$INTERVAL}" --eval-iters 1
+    --rl-prompts-per-eval "${RL_EVAL_PROMPTS:-16}" --seed "$SEED" --log-interval 1 --rl-profile --timing-log-level 1
     --log-throughput --tensorboard-dir "$RUN/tb" --log-memory-to-tensorboard
 )
 cmd=(python -m torch.distributed.run --nnodes 1 --node-rank 0 --nproc-per-node "$GPUS_PER_NODE"

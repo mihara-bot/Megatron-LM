@@ -1,0 +1,5 @@
+- agent_type: LadderCountdownAgent
+  agent_args:
+    max_k: 1
+    report_lengths: true
+  weight: 1.0

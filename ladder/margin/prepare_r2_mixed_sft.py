@@ -1,4 +1,5 @@
 """Prepare the shared R2 mix from OMI2 500k and Countdown half50k/multi."""
+import argparse
 import json
 import os
 import subprocess
@@ -20,6 +21,10 @@ def puzzle(row):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--allow-tokenizer-drops", action="store_true",
+                        help="record overlong and prompt-boundary exclusions for a different tokenizer")
+    args = parser.parse_args()
     data = Path(os.environ["DATA_ROOT"])
     output = Path(os.environ["SFT_DATA_DIR"])
     prep = Path(__file__).resolve().parents[1] / "sft" / "prepare_sft_data.py"
@@ -27,6 +32,10 @@ def main():
     cd = data / "sft/countdown_half50k_k4/multi"
     output.parent.mkdir(parents=True, exist_ok=True)
     if (output / "mix_manifest.json").is_file():
+        for name in ("stats.json", "valid_stats.json"):
+            stats = json.loads((output / name).read_text())
+            if Path(stats["tokenizer"]).resolve() != Path(os.environ["TOKENIZER"]).resolve():
+                raise ValueError(f"{output} was prepared with {stats['tokenizer']}")
         print(f"Using completed mix at {output}")
         return
     held_out = {puzzle(row) for row in records(cd / "validation/validation.jsonl")}
@@ -57,9 +66,12 @@ def main():
                             "--tokenizer", os.environ["TOKENIZER"], "--seed", "42", "--epochs", str(epochs),
                             "--output-name", name], check=True)
             stats = json.loads((prepared / ("stats.json" if name == "train" else "valid_stats.json")).read_text())
-            if stats["examples"] != counts["omi2"] + counts["countdown"]:
+            allowed_drops = stats["dropped_overlong"] + stats["dropped_boundary"] if args.allow_tokenizer_drops else 0
+            if not stats["examples"] or stats["examples"] + allowed_drops != counts["omi2"] + counts["countdown"]:
                 raise ValueError(f"Unexpected dropped rows in {split}: {stats}")
-            manifest[split] = {**counts, "epochs": epochs, "supervised_tokens_per_epoch": stats["supervised_tokens_per_epoch"]}
+            manifest[split] = {**counts, "epochs": epochs, "prepared_examples": stats["examples"],
+                               "dropped_overlong": stats["dropped_overlong"], "dropped_boundary": stats["dropped_boundary"],
+                               "supervised_tokens_per_epoch": stats["supervised_tokens_per_epoch"]}
         (prepared / "mix_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         prepared.rename(output)
     print(json.dumps(manifest, indent=2), flush=True)
