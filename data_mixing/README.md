@@ -359,3 +359,55 @@ Interpret A/E alongside the change in step coverage, P95 gaps and per-step token
 dispersion. For B/C compare the realized C share in the report with B's explicit
 coefficient (factor times A's share). Background documents co-packed with target text
 stay in C's retained blocks. Compare the other group losses as well as val_all.
+
+## Llama R2 code sampling through TPP 50
+
+Use the Megatron environment in the experiment checkout on Polaris. Preview the
+graph locally with `python -m data_mixing.r2_tpp50 --dry-run`. The submission
+entry point is `python -m data_mixing.r2_tpp50`. It schedules a standard-QoS
+CPU preparation job. After the data audit succeeds it submits the following
+stages in sequence, using two nodes with four GPUs each for training.
+
+| Stage | Initial checkpoint | Last step | Training data |
+|---|---|---:|---|
+| Shared A prefix | stable Muon R2 at 8800 | 21040 | Original ClimbMix |
+| A | shared prefix at 21040 | 27500 | Original ClimbMix |
+| C-short | same prefix at 21040 | 27500 | Double code sampling through 22000 |
+| C-long | stable Muon R2 at 8800 | 27500 | Double code sampling through 22000 |
+
+The two C arms read identical blocks from step 21041 onward. All three arms
+read the original consecutive sampler positions for the 5500-step suffix.
+The global batch is 256 sequences of 4096 tokens. The sampler uses the parent's
+55000-step cache and seed 1234. The LR stays at 0.002 through step 22000 and
+decays to zero at 27500 with the native TPP-50 minus-square-root schedule.
+The shared prefix has its own checkpoint directory so the 21040 fork remains
+available for both continuations.
+
+The planner uses 16-step windows for the extra code quota and excludes every
+document even partially visible to A through step 27500. Exact token-sequence
+duplicates in the merged corpus and matches to the original target validation
+documents are excluded from the fresh pool. Before packing extras it reserves
+at least 1000 documents and one million tokens for `target_large`. The original
+`target` set remains available for comparisons with the short pilot.
+`$OUT_ROOT/pilot_plans/r2_c11_tpp50_duration_v1/plan.json` records the realized
+target exposure and available fresh inventory. An insufficient inventory ends
+preparation with the available and required counts.
+
+The CPU job prints the run prefix under `$OUT_ROOT/runs/r2_c11_tpp50_<plan id>`.
+Its `jobs.tsv` records the training and evaluation receipts. Reusing the same
+entry point picks up the frozen plan, queued jobs and completed stages.
+The single-GPU evaluations use the 22000 and 27500 checkpoints for every arm.
+`benchmark_small/scores.tsv` contains the historical 12 zero-shot tasks and
+their equal-weight mean. `benchmark_code/scores.tsv` contains greedy HumanEval
+(zero-shot) and MBPP (three-shot) pass@1. Both use the full task splits.
+Code evaluation uses the harness's existing code execution backend. Its offline
+dependencies can be prepared with the existing download script:
+
+```bash
+EVAL_DATASETS="openai/openai_humaneval google-research-datasets/mbpp" EVAL_METRICS=code_eval \
+    bash ladder/eval/download_datasets.sh
+```
+
+Unweighted validation CE and paired differences at available checkpoints are in
+`target_large.tsv` and `target.tsv` under the run prefix. All three training arms
+must have validation on both endpoints before downstream evaluation.

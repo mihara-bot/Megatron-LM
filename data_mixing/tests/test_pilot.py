@@ -10,9 +10,9 @@ import pyarrow.parquet as pq
 import pytest
 import torch
 
-from data_mixing import pilot_submit
+from data_mixing import pilot_submit, r2_tpp50
 from data_mixing.pilot_dataset import FullValidationDataset, PilotDataset, pilot_forward
-from data_mixing.pilot_plan import TARGETS, prepare, spread
+from data_mixing.pilot_plan import TARGETS, duration_pool, prepare, read_index, spread
 from data_mixing.pool_tokenize import idx_parts
 
 
@@ -134,6 +134,127 @@ def test_frozen_branches_and_label_counts(pilot):
     assert torch.equal(reopened[start + 5]["tokens"], e[start + 5]["tokens"])
 
 
+def test_duration_branches_follow_actual_label_tokens(pilot, tmp_path):
+    import csv
+
+    args, original, base, target = pilot
+    args.short_steps, args.holdout_docs, args.holdout_tokens = 4, 2, 10
+    out = tmp_path / "duration"
+    out.mkdir()
+    prepare(args, out)
+    meta = json.loads((out / "plan.json").read_text())
+    start = args.start * args.gbs
+    end = start + args.steps * args.gbs
+    fork = end - args.short_steps * args.gbs
+    data = {arm: PilotDataset(base, out, arm) for arm in ("A", "C-short", "C-long")}
+    with (out / "exposure.tsv").open() as f:
+        audit = list(csv.DictReader(f, delimiter="\t"))
+    for arm, ds in data.items():
+        masses = []
+        for pos in range(start, len(ds)):
+            sample = ds[pos]
+            if arm == "A" or pos >= end or (arm == "C-short" and pos < fork):
+                expected = base[pos]
+            elif arm == "C-short":
+                expected = data["C-long"][pos]
+            else:
+                expected = sample
+            for key in ("tokens", "labels", "loss_mask", "position_ids"):
+                assert torch.equal(expected[key], sample[key])
+            masses.append(target[sample["labels"].numpy() - 1].sum())
+        totals = np.array(masses).reshape(-1, args.gbs).sum(axis=1)
+        assert totals.tolist() == [int(row[arm + "_tokens"]) for row in audit]
+        assert totals[:args.steps].sum() == meta["treatment_target_tokens"][arm]
+        assert totals[args.steps:].sum() == meta["shared_suffix_target_tokens"] > 0
+    natural_docs = set()
+    for pos in range(len(data["A"])):
+        natural_docs.update(base[pos]["tokens"].tolist())
+        natural_docs.update(base[pos]["labels"].tolist())
+    held = set(np.load(out / "target_large_docs.npy") + 1)
+    extra = set(np.load(out / "extra_docs.npy") + 1)
+    assert len(held) >= 2 and not (held & extra or (held | extra) & natural_docs)
+    assert set(np.fromfile(out / "target_large.bin", np.int32)) == held
+    assert (out / "target.bin").read_bytes() == (original / "target.bin").read_bytes()
+    assert meta["large_validation_tokens"] >= 10
+    with pytest.raises(ValueError, match="incompatible"):
+        PilotDataset(base, out, "E")
+    args.holdout_tokens = 10**7
+    failed = tmp_path / "insufficient"
+    failed.mkdir()
+    with pytest.raises(ValueError, match="insufficient unique unseen"):
+        prepare(args, failed)
+    assert not (failed / "plan.json").exists()
+
+
+def test_duration_holdout_excludes_content_duplicates(tmp_path):
+    docs = [[1, 2, 3], [1, 2, 3], [4, 5], [6, 7], [8, 9], [10, 11]]
+    for name, seqs in (("train", docs), ("old", [[4, 5]])):
+        write_prefix(tmp_path / name, [np.array(x) for x in seqs])
+    args = SimpleNamespace(seed=7, holdout_docs=1, holdout_tokens=2, short_steps=2)
+    extra, meta = duration_pool(read_index(tmp_path / "train"), np.arange(1, 6),
+                                read_index(tmp_path / "old"), [0], args, tmp_path)
+    held = np.load(tmp_path / "target_large_docs.npy")
+    assert set(extra) | set(held) == {3, 4, 5}
+    assert set(extra).isdisjoint(held) and meta["available_extra_tokens"] == 4
+
+
+def test_standard_duration_graph_and_fork(tmp_path, monkeypatch):
+    import subprocess
+
+    submitted = []
+    def sbatch(cmd, *, env, text):
+        submitted.append((cmd, env))
+        return str(9000 + len(submitted))
+    monkeypatch.setattr(subprocess, "check_output", sbatch)
+    prefix = tmp_path / "runs/tpp50"
+    prefix.mkdir(parents=True)
+    parent = tmp_path / "parent"
+    r2_tpp50.launch(tmp_path / "plan", prefix, parent, {}, {})
+    assert len(submitted) == 6
+    for i, (cmd, env) in enumerate(submitted):
+        assert "--qos=polaris_std_zhuangxinlin" in cmd
+        if i:
+            assert "--dependency=afterok:" + str(9000 + i) in cmd
+        if i < 4:
+            assert "--nodes=2" in cmd and "--gpus-per-node=4" in cmd
+            assert env["PILOT_TPP"] == "50"
+        else:
+            assert "--nodes=1" in cmd and "--gpus-per-node=1" in cmd
+    warm, a, short, long = [env for _, env in submitted[:4]]
+    assert warm["PILOT_START"] == long["PILOT_START"] == "8800"
+    assert warm["PILOT_END"] == short["PILOT_START"] == a["PILOT_START"] == "21040"
+    assert short["PILOT_PARENT"] == a["PILOT_PARENT"] == str(prefix.parent / (warm["RUN"] + "/ckpt/pilot"))
+    assert long["PILOT_PARENT"] == str(parent)
+    for env in (a, short, long):
+        assert env["PILOT_TREATMENT_END"] == "22000" and env["PILOT_END"] == "27500"
+
+
+def test_duration_code_scores_require_complete_endpoints(tmp_path):
+    import csv
+
+    prefix = tmp_path / "duration"
+    root = prefix / "benchmark_code"
+    tasks = ["humaneval", "mbpp"]
+    for it in (22000, 27500):
+        for i, arm in enumerate(("A", "C-short", "C-long")):
+            directory = root / f"duration_{arm}" / f"pilot_iter{it}"
+            directory.mkdir(parents=True)
+            raw = {"n-shot": {"humaneval": 0, "mbpp": 3}, "config": {"limit": None},
+                   "n-samples": {task: {"effective": 10, "original": 10} for task in tasks},
+                   "results": {"humaneval": {"sample_len": 10, "pass@1,create_test": i / 10},
+                               "mbpp": {"sample_len": 10, "pass_at_1,none": i / 10}}}
+            path = directory / "results.json"
+            path.write_text(json.dumps(raw))
+    r2_tpp50.collect(prefix, "code", tasks)
+    with (root / "scores.tsv").open() as f:
+        rows = list(csv.DictReader(f, delimiter="\t"))
+    assert len(rows) == 12 and float(rows[-1]["delta_vs_A"]) == 0.2
+    raw["n-samples"]["mbpp"]["effective"] = 2
+    path.write_text(json.dumps(raw))
+    with pytest.raises(ValueError, match="incomplete"):
+        r2_tpp50.collect(prefix, "code", tasks)
+
+
 def test_spreading_and_capacity():
     counts = np.array([0, 0, 0, 0, 4, 4, 4, 4, 0, 0, 0, 0, 4, 4, 4, 4])
     order = spread(counts, 4)
@@ -251,6 +372,14 @@ def test_ladder_fork_resume_and_eval(tmp_path):
     for flag, value in {"--ckpt-step": "8800", "--train-iters": "55000", "--lr-decay-iters": "55000",
                         "--exit-interval": "9920", "--save-retain-interval": "9760"}.items():
         assert cmd[cmd.index(flag) + 1] == value
+    for start, end in (("8800", "21040"), ("21040", "27500")):
+        cmd = flags(CONFIG="llama3_r2", RUN="duration", LR="2e-3", PILOT_TPP="50", PILOT_START=start,
+                    PILOT_END=end, PILOT_TREATMENT_END=str(min(int(end), 22000)), PILOT_EVAL="500")
+        assert "--override-opt-param-scheduler" in cmd
+        for flag, value in {"--ckpt-step": start, "--exit-interval": end, "--lr-decay-iters": "27500",
+                            "--lr-wsd-decay-iters": "5500", "--train-iters": "55000",
+                            "--save-retain-interval": "22000", "--lr-wsd-decay-style": "minus_sqrt"}.items():
+            assert cmd[cmd.index(flag) + 1] == value
 
 
 @pytest.mark.parametrize("slurm", [False, True])

@@ -22,11 +22,17 @@ class PilotDataset:
         def load(name):
             return np.load(directory / (name + ".npy"), mmap_mode="r", allow_pickle=False)
 
-        self.order = load("A" if arm == "B" else arm)
+        short_steps = self.plan.get("short_steps", 0)
+        allowed = ("A", "C-short", "C-long") if short_steps else ("A", "B", "C", "E")
+        if arm not in allowed:
+            raise ValueError(f"arm {arm} is incompatible with plan {directory}")
+        self.short_offset = self.active - short_steps * self.plan["gbs"] if arm == "C-short" else 0
+        order_name = {"B": "A", "C-short": "C", "C-long": "C"}.get(arm, arm)
+        self.order = load(order_name)
         if arm == "B":
             self.pointers = load("pointers")
             self.spans = load("spans")
-        if arm == "C":
+        if order_name == "C":
             self.extra = load("extra")
 
     def __len__(self):
@@ -36,7 +42,7 @@ class PilotDataset:
         local = index - self.start
         if local < 0 or local >= len(self.order):
             raise IndexError(f"sample {index} lies outside the checkpoint continuation")
-        source = int(self.order[local])
+        source = index if local < self.short_offset else int(self.order[local])
         if source < 0:
             offset = (-source - 1) * self.length
             text = torch.from_numpy(self.extra[offset:offset + self.length + 1].astype(np.int64))

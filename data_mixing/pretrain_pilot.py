@@ -14,7 +14,7 @@ def datasets(sizes, vp_stage=None):
     arm = os.environ["PILOT_ARM"]
     directory = Path(os.environ["PILOT_PLAN"])
     plan = json.loads((directory / "plan.json").read_text())
-    if (arm not in ("A", "E", "B", "C") or args.dataloader_type != "single"
+    if (args.dataloader_type != "single"
             or args.tensor_model_parallel_size != 1 or args.pipeline_model_parallel_size != 1
             or args.context_parallel_size != 1 or args.reset_attention_mask or args.reset_position_ids
             or args.eod_mask_loss or args.create_attention_mask_in_dataloader
@@ -22,7 +22,8 @@ def datasets(sizes, vp_stage=None):
             or args.global_batch_size != plan["gbs"] or args.seq_length != plan["length"]):
         raise ValueError("pilot requires the parent's fixed-length, full-loss DP configuration")
     state = get_train_state()
-    if not (plan["start"] <= state.iteration <= plan["start"] + plan["steps"] + plan["tail"]
+    first = max(plan["start"], int(os.environ.get("PILOT_START", plan["start"])))
+    if not (first <= state.iteration <= plan["start"] + plan["steps"] + plan["tail"]
             and state.consumed_train_samples == state.iteration * plan["gbs"]):
         raise ValueError("checkpoint iteration or consumed sample cursor does not match plan")
     train, valid, test = train_valid_test_datasets_provider(sizes, vp_stage)

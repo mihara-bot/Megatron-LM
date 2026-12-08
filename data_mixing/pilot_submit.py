@@ -35,6 +35,8 @@ def main():
         a.lr = default_lr
     plan = a.plan.resolve()
     r = json.loads((plan / "plan.json").read_text())
+    if r.get("short_steps"):
+        p.error("submit duration plans with python -m data_mixing.r2_tpp50")
     root, out = Path(r["root"]), a.out_root.resolve()
     parent = (a.parent or out / "runs" / f"{a.config}_muon_lr{a.lr}" / "ckpt/main").resolve()
     if (r["gbs"], r["length"], r["train_iters"]) != (256, 4096, train_iters):
@@ -63,7 +65,7 @@ def main():
                PILOT_START=str(r["start"]), PILOT_TREATMENT_END=str(min(end, r["start"] + r["steps"])),
                PILOT_END=str(end), PILOT_EVAL=str(eval_interval),
                GPUS_PER_NODE=str(a.gpus), DRY_RUN="0")
-    for field in ("VALID_DATA", "VALID_NAMES", "MASTER_PORT"):
+    for field in ("VALID_DATA", "VALID_NAMES", "MASTER_PORT", "PILOT_TPP"):
         env.pop(field, None)
     if not a.dry_run:
         Path("logs").mkdir(exist_ok=True)

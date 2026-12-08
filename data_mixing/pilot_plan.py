@@ -193,17 +193,19 @@ def plan_orders(replay, args):
     p = total / (n * length)
     if not 0 < p < 1 / args.factor:
         raise ValueError(f"cannot increase target share {p:.6g} by {args.factor}x")
-    orders = {arm: ids.copy() for arm in ("A", "E", "C")}
+    duration = bool(getattr(args, "short_steps", 0))
+    orders = {arm: ids.copy() for arm in ("AC" if duration else "AEC")}
     c_counts = counts.copy()
     rng = np.random.default_rng(args.seed)
     num_extra, cumulative = 0, 0
     for lo in range(0, n, window):
         sl = slice(lo, lo + window)
         mass = counts[sl]
-        permutation = spread(mass, g)
-        if not np.array_equal(np.sort(permutation), np.arange(len(mass))):
-            raise ValueError("E would change the sample multiset within a window")
-        orders["E"][sl] = ids[sl][permutation]
+        if "E" in orders:
+            permutation = spread(mass, g)
+            if not np.array_equal(np.sort(permutation), np.arange(len(mass))):
+                raise ValueError("E would change the sample multiset within a window")
+            orders["E"][sl] = ids[sl][permutation]
         cumulative += int(mass.sum())
         want = round((args.factor - 1) * cumulative / length)
         k = want - num_extra
@@ -216,23 +218,75 @@ def plan_orders(replay, args):
         num_extra = want
     if not num_extra:
         raise ValueError("branch too short for one extra target block in C")
-    # Shared target-free suffix from the next unused sampler positions.
+    # Duration runs keep the natural suffix. The short pilot selects target-free blocks.
     tail = []
     left = args.tail * g
     pos = start + n
     while left and pos < len(replay.shuffle):
         block = np.arange(pos, min(pos + max(left, 4096), len(replay.shuffle)))
-        selected = block[replay.counts(block) == 0][:left]
+        selected = block[:left] if duration else block[replay.counts(block) == 0][:left]
         tail.extend(selected)
         left -= len(selected)
         pos = int(block[-1]) + 1
     if left:
         raise ValueError("not enough background for common suffix")
-    stats = {k: step_stats(x, g, length) for k, x in
-             (("A", counts), ("E", counts[orders["E"] - start]), ("C", c_counts))}
+    stats = {"A": step_stats(counts, g, length), "C": step_stats(c_counts, g, length)}
+    if "E" in orders:
+        stats["E"] = step_stats(counts[orders["E"] - start], g, length)
     for k, arr in orders.items():
         orders[k] = np.concatenate([arr, np.asarray(tail, dtype=np.int64)])
     return orders, counts, num_extra, stats
+
+
+def write_documents(prefix, index, docs):
+    lengths, offsets, tokens = index
+    with prefix.with_suffix(".bin").open("wb") as f:
+        for doc in docs:
+            start = int(offsets[doc]) // tokens.itemsize
+            f.write(tokens[start:start + lengths[doc]])
+    with prefix.with_suffix(".idx").open("wb") as f:
+        f.writelines(idx_parts(lengths[docs], tokens.dtype.name))
+
+
+def duration_pool(index, fresh, old_index, old_docs, args, out):
+    """Reserve independent code validation before drawing the long arm's extra documents."""
+    lengths, offsets, tokens = index
+
+    def fingerprint(idx, doc):
+        sizes, starts, ids = idx
+        start = int(starts[doc]) // ids.itemsize
+        return hashlib.sha256(ids[start:start + sizes[doc]]).digest()
+
+    # Reject duplicate token sequences, including copies with another cluster/row ID.
+    # Length and middle token are a cheap prefilter; only SHA-256 decides identity.
+    def signatures(docs):
+        mid = offsets[docs] // tokens.itemsize + lengths[docs] // 2
+        return (lengths[docs].astype(np.int64) << 32) | tokens[mid].astype(np.int64)
+
+    keys = np.unique(signatures(fresh))
+    candidates = {fingerprint(index, doc): int(doc) for doc in fresh}
+    for doc in old_docs:
+        candidates.pop(fingerprint(old_index, doc), None)
+    for lo in range(0, len(lengths), 100_000):
+        chunk = np.arange(lo, min(lo + 100_000, len(lengths)))
+        for doc in chunk[np.isin(signatures(chunk), keys)]:
+            digest = fingerprint(index, doc)
+            if digest in candidates and candidates[digest] != doc:
+                del candidates[digest]
+    docs = np.array(sorted(candidates.values()), dtype=np.int64)
+    np.random.default_rng(args.seed).shuffle(docs)
+    cumulative = np.cumsum(lengths[docs], dtype=np.int64)
+    n = max(args.holdout_docs, int(cumulative.searchsorted(args.holdout_tokens)) + 1)
+    if n > len(docs):
+        raise ValueError(f"insufficient unique unseen code for validation: {len(docs)} docs, "
+                         f"{int(lengths[docs].sum())} tokens")
+    holdout = docs[:n]
+    write_documents(out / "target_large", index, holdout)
+    np.save(out / "target_large_docs.npy", holdout)
+    return docs[n:], dict(short_steps=args.short_steps, suffix="natural",
+                          unique_fresh_docs=len(docs), unique_fresh_tokens=int(cumulative[-1]),
+                          large_validation_docs=n, large_validation_tokens=int(cumulative[n - 1]),
+                          available_extra_tokens=int(lengths[docs[n:]].sum()))
 
 
 def prepare(args, out):
@@ -255,8 +309,11 @@ def prepare(args, out):
     replay = Replay(indices, lengths, labels)
     orders, counts, extra, stats = plan_orders(replay, args)
     start = args.start * args.gbs
+    short = getattr(args, "short_steps", 0)
+    tail_counts = replay.counts(orders["A"][len(counts):]).reshape(-1, args.gbs).sum(1)
     with (out / "exposure.tsv").open("w") as f:
-        f.write("iteration\tphase\tA_tokens\tE_tokens\tB_tokens\tC_tokens\n")
+        arms = ("A", "C-short", "C-long") if short else ("A", "E", "B", "C")
+        print("iteration", "phase", *(a + "_tokens" for a in arms), sep="\t", file=f)
         rows = {}
         for arm, order in orders.items():
             sources = order[:len(counts)]
@@ -265,28 +322,53 @@ def prepare(args, out):
             mass[base] = counts[sources[base] - start]
             rows[arm] = mass.reshape(-1, args.gbs).sum(1)
         for i in range(args.steps + args.tail):
-            phase = "treatment" if i < args.steps else "background"
-            values = [int(rows[a][i]) if i < args.steps else 0 for a in ("A", "E", "A", "C")]
+            phase = "treatment" if i < args.steps else ("natural" if short else "background")
+            sources = ("A", "C" if i >= args.steps - short else "A", "C") if short else ("A", "E", "A", "C")
+            values = [int(rows[a][i] if i < args.steps else tail_counts[i - args.steps]) for a in sources]
             print(args.start + i + 1, phase, *values, sep="\t", file=f)
     for arm, order in orders.items():
         np.save(out / f"{arm}.npy", order)
     n = len(counts)
-    pointers = np.zeros(n + 1, dtype=np.int64)
-    spans = []
-    for i in np.flatnonzero(counts):
-        parts = replay.spans(start + i)
-        if sum(b - a for a, b in parts) != counts[i]:
-            raise ValueError("target label spans disagree with replay")
-        spans.extend(parts)
-        pointers[i + 1] = len(parts)
-    np.save(out / "pointers.npy", np.cumsum(pointers))
-    np.save(out / "spans.npy", np.asarray(spans, dtype=np.int32).reshape(-1, 2))
+    if not short:  # Only the original B arm consumes per-token loss weights.
+        pointers = np.zeros(n + 1, dtype=np.int64)
+        spans = []
+        for i in np.flatnonzero(counts):
+            parts = replay.spans(start + i)
+            if sum(b - a for a, b in parts) != counts[i]:
+                raise ValueError("target label spans disagree with replay")
+            spans.extend(parts)
+            pointers[i + 1] = len(parts)
+        np.save(out / "pointers.npy", np.cumsum(pointers))
+        np.save(out / "spans.npy", np.asarray(spans, dtype=np.int32).reshape(-1, 2))
+
+    old_index = read_index(args.root / "val" / f"cluster_{cluster:02}" / "val")
+    vlen = old_index[0]
+    vmask, _ = document_labels(manifest, args.raw_root, "val", cluster, pattern)
+    if len(vmask) != len(vlen) or vlen[vmask].sum() < args.length + 1:
+        raise ValueError("target validation has fewer than one full context or rows do not match")
+    old_docs = np.flatnonzero(vmask)
+    write_documents(out / "target", old_index, old_docs)
 
     # C draws fresh, uniformly shuffled target documents, packs through EOS, and uses
     # the same one-token lookahead as GPTDataset. Negative sample IDs index this buffer.
     docs = replay.fresh_docs(start + n, orders["A"][n:])
-    np.random.default_rng(args.seed).shuffle(docs)
+    duration_stats = {}
+    if short:
+        docs, duration_stats = duration_pool((lengths, offsets, tokens), docs, old_index, old_docs, args, out)
+        early = args.steps - short
+        duration_stats["treatment_target_tokens"] = {
+            "A": int(rows["A"].sum()),
+            "C-short": int(rows["A"][:early].sum() + rows["C"][early:].sum()),
+            "C-long": int(rows["C"].sum()),
+        }
+        duration_stats["shared_suffix_target_tokens"] = int(tail_counts.sum())
+    else:
+        np.random.default_rng(args.seed).shuffle(docs)
     need = extra * args.length + 1
+    available = int(lengths[docs].sum())
+    if available < need:
+        raise ValueError(f"insufficient fresh target documents for C: need {need} tokens, have {available} "
+                         f"across {len(docs)} documents after exclusions")
     cutoff = int(np.searchsorted(np.cumsum(lengths[docs], dtype=np.int64), need)) + 1
     docs = docs[:cutoff]
     buffer = np.lib.format.open_memmap(out / "extra.npy", mode="w+", dtype=tokens.dtype, shape=(need,))
@@ -307,7 +389,8 @@ def prepare(args, out):
     if not np.isin(clusters, [i for group in groups for i in group["clusters"]]).all():
         raise ValueError("training rows contain an unknown cluster ID")
     with (out / "group_exposure.tsv").open("w") as f:
-        print("group", "iteration", "A_tokens", "E_tokens", "C_tokens", sep="\t", file=f)
+        group_arms = ("A", "C-short", "C-long") if short else tuple(orders)
+        print("group", "iteration", *(a + "_tokens" for a in group_arms), sep="\t", file=f)
         for group in groups:
             by_group = Replay(indices, lengths, np.isin(clusters, group["clusters"]))
             masses = {}
@@ -316,27 +399,19 @@ def prepare(args, out):
                 mass = np.full(len(order), args.length if cluster in group["clusters"] else 0)
                 mass[valid] = by_group.counts(order[valid])
                 masses[arm] = mass.reshape(-1, args.gbs).sum(1)
-            for i, (a, e, c) in enumerate(zip(masses["A"], masses["E"], masses["C"])):
-                print(group["slug"], args.start + i + 1, a, e, c, sep="\t", file=f)
+            if short:
+                masses["C-long"] = masses.pop("C")
+                masses["C-short"] = np.concatenate((masses["A"][:early], masses["C-long"][early:]))
+            for i, values in enumerate(zip(*(masses[a] for a in group_arms))):
+                print(group["slug"], args.start + i + 1, *values, sep="\t", file=f)
 
-    # Select the corresponding held-out documents from the already tokenized v1 cluster.
-    vlen, voff, vtoks = read_index(args.root / "val" / f"cluster_{cluster:02}" / "val")
-    vmask, _ = document_labels(manifest, args.raw_root, "val", cluster, pattern)
-    if len(vmask) != len(vlen) or vlen[vmask].sum() < args.length + 1:
-        raise ValueError("target validation has fewer than one full context or rows do not match")
-    with (out / "target.bin").open("wb") as f:
-        for i in np.flatnonzero(vmask):
-            offset = int(voff[i] // vtoks.itemsize)
-            f.write(vtoks[offset:offset + vlen[i]].tobytes())
-    with (out / "target.idx").open("wb") as f:
-        f.writelines(idx_parts(vlen[vmask], vtoks.dtype.name))
     (out / "manifest_pilot.json").write_text(json.dumps({"tokenizer": manifest["tokenizer"]}))
     report = dict(version=1, target=args.target, root=str(args.root.resolve()), cache_hash=cache_hash,
                   train_iters=args.train_iters, seed=args.seed, gbs=args.gbs, length=args.length, start=args.start, steps=args.steps,
                   tail=args.tail, window=args.window, factor=args.factor, stats=stats,
                   background_weight=(1 - args.factor * stats["A"]["token_share"]) / (1 - stats["A"]["token_share"]),
                   validation_docs=int(vmask.sum()), validation_tokens=int(vlen[vmask].sum()),
-                  extra_fresh_docs=len(docs), extra_target_blocks=extra, repeated_extra_docs=0)
+                  extra_fresh_docs=len(docs), extra_target_blocks=extra, repeated_extra_docs=0, **duration_stats)
     # Content identity also namespaces checkpoints across separately prepared plans.
     digest = hashlib.sha256(json.dumps(report, sort_keys=True).encode())
     for path in sorted(out.glob("*")):
@@ -355,6 +430,10 @@ def main():
     ap.add_argument("--manifest", type=Path)
     ap.add_argument("--cache-hash")
     ap.add_argument("--target", choices=TARGETS, default="c11-code")
+    ap.add_argument("--short-steps", type=int, default=0,
+                    help="paired duration experiment: last N treatment steps shared by C-short and C-long, natural suffix")
+    ap.add_argument("--holdout-docs", type=int, default=1000)
+    ap.add_argument("--holdout-tokens", type=int, default=1_000_000)
     for name, default in (("start", 5600), ("steps", 960), ("window", 32), ("tail", 160),
                           ("seed", 1234), ("gbs", 256), ("length", 4096), ("train-iters", 35000)):
         ap.add_argument("--" + name, type=int, default=default)
@@ -362,6 +441,8 @@ def main():
     a = ap.parse_args()
     if (min(a.steps, a.gbs, a.length, a.window, a.train_iters) < 1 or a.start < 1 or a.tail < 0
             or a.steps % a.window or a.start + a.steps + a.tail > a.train_iters
+            or not 0 <= a.short_steps < a.steps or a.short_steps % a.window
+            or min(a.holdout_docs, a.holdout_tokens) < 1
             or not np.isfinite(a.factor) or a.factor <= 1):
         ap.error("invalid branch dimensions, window or factor")
     if not a.manifest:

@@ -293,6 +293,8 @@ def test_flatten_and_scores():
     assert util.task_score(m, "gsm8k") == ("exact_match,strict-match", 0.02)
     assert util.task_score(m, "wikitext")[0] == "word_perplexity"
     assert util.task_score(m, "piqa") is None
+    assert util.task_score({"humaneval/sample_len": 164, "humaneval/pass@1,create_test": 0.02},
+                           "humaneval") == ("pass@1,create_test", 0.02)
     assert util.name_tag_iter(f"/o/runs/{RUN}/hf/tpp50_iter17500") == (RUN, "tpp50", 17500)
     assert util.name_tag_iter("/o/sft/x/hf/iter_1602/") == ("x", None, 1602)
     assert util.name_tag_iter("/m/Qwen3-0.6B-Base") == (None, None, None)

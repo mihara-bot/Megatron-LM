@@ -133,9 +133,9 @@ def flatten_metrics(results: Dict[str, Dict[str, Any]]) -> Dict[str, float]:
 
 
 def task_score(metrics: Dict[str, float], task: str) -> Optional[Tuple[str, float]]:
-    """(metric, value): acc_norm, else acc, else exact_match (any filter), else the task's first metric."""
+    """Prefer accuracy, exact match and pass@1 over auxiliary fields such as sample_len."""
     names = [k.split("/", 1)[1] for k in metrics if k.startswith(task + "/") and "_stderr" not in k]
-    for want in ACCURACY_METRICS:
+    for want in (*ACCURACY_METRICS, "pass@1", "pass_at_1"):
         for name in names:
             if name == want or name.startswith(want + ","):
                 return name, metrics[f"{task}/{name}"]

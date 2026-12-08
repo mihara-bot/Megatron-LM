@@ -188,7 +188,17 @@ pilot)
     TARGET=$PILOT_END
     EVAL_INTERVAL=$PILOT_EVAL
     PRETRAIN=(-m data_mixing.pretrain_pilot)
-    SCHED_ARGS+=(--lr-decay-iters "$E_MAX" --lr-wsd-decay-iters $((E_MAX - S_MAX)) --exit-interval "$TARGET")
+    pilot_retain=${PILOT_TREATMENT_END:-$TARGET}
+    if [ -n "${PILOT_TPP:-}" ]; then
+        case " $BRANCH_TPPS " in *" $PILOT_TPP "*) ;; *) echo "unknown pilot TPP $PILOT_TPP" >&2; exit 1 ;; esac
+        decay_end=$(end_iter "$PILOT_TPP")
+        pilot_retain=$(decay_start "$PILOT_TPP")
+        SCHED_ARGS+=(--lr-decay-iters "$decay_end" --lr-wsd-decay-iters $((decay_end - pilot_retain))
+                     --override-opt-param-scheduler)
+    else
+        SCHED_ARGS+=(--lr-decay-iters "$E_MAX" --lr-wsd-decay-iters $((E_MAX - S_MAX)))
+    fi
+    SCHED_ARGS+=(--exit-interval "$TARGET")
     if [ "$(latest_iter "$CKPT")" -gt 0 ]; then
         LOAD_ARGS=(--load "$CKPT")
     else
@@ -197,7 +207,7 @@ pilot)
     SAVE_ARGS=(--save "$CKPT" --save-interval "$PILOT_EVAL")
     if [[ $CONFIG == llama3_r2 ]]; then
         # Retain the treatment endpoint for export, and the latest checkpoint for resume.
-        SAVE_ARGS+=(--save-retain-interval "${PILOT_TREATMENT_END:-$TARGET}")
+        SAVE_ARGS+=(--save-retain-interval "$pilot_retain")
     fi
     ;;
 *)
