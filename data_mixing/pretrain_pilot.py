@@ -3,7 +3,7 @@ import json
 import os
 from pathlib import Path
 
-from data_mixing.pilot_dataset import FullValidationDataset, PilotDataset, pilot_forward
+from data_mixing.pilot_dataset import WEIGHTED_ARMS, FullValidationDataset, PilotDataset, pilot_forward
 from megatron.training import get_args
 from megatron.training.global_vars import get_train_state
 from pretrain_gpt import forward_step, main, train_valid_test_datasets_provider
@@ -40,4 +40,4 @@ def step(data_iterator, model):
 
 
 if __name__ == "__main__":
-    main(datasets, step if os.environ["PILOT_ARM"] == "B" else forward_step)
+    main(datasets, step if os.environ["PILOT_ARM"] in WEIGHTED_ARMS else forward_step)

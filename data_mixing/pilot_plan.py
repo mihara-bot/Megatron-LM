@@ -329,7 +329,7 @@ def prepare(args, out):
     for arm, order in orders.items():
         np.save(out / f"{arm}.npy", order)
     n = len(counts)
-    if not short:  # Only the original B arm consumes per-token loss weights.
+    if not short:  # Both B and D look up spans by original source block.
         pointers = np.zeros(n + 1, dtype=np.int64)
         spans = []
         for i in np.flatnonzero(counts):

@@ -6,12 +6,12 @@ import fcntl
 import hashlib
 import json
 import os
-import shlex
 import subprocess
 import sys
 from pathlib import Path
 from statistics import mean
 
+from data_mixing.pilot_submit import submit
 from ladder.eval.lm_eval_util import flatten_metrics, task_score
 
 
@@ -37,34 +37,6 @@ def prepare(plan, root, out):
     if report["large_validation_docs"] < 1000 or report["large_validation_tokens"] < 1_000_000:
         raise ValueError("incomplete frozen code validation set")
     return report
-
-
-def submit(name, command, resources, env, queue, ledger, after=None, dry=False):
-    if name in queue:
-        job, state, deps = queue[name]
-        # A retried predecessor gets a new job ID. Reconnect a still-pending
-        # successor before its obsolete afterok is declared invalid.
-        expected = "afterok:" + after if after else ""
-        if state == "PENDING" and deps.partition("(")[0] != expected:
-            subprocess.run(["scontrol", "update", "JobId=" + job, "Dependency=" + expected], check=True)
-        print(f"already scheduled: {name} {job}")
-        return job
-    cmd = ["sbatch", "--parsable", "--requeue", "-A", "polaris", "-p", "polaris",
-           "--qos=polaris_std_zhuangxinlin", "--chdir", str(REPO), "--job-name", name,
-           "--output=logs/%x-%j.out", "--open-mode=append", *resources]
-    if after:
-        cmd.extend(["--dependency=afterok:" + after, "--kill-on-invalid-dep=yes"])
-    cmd.extend(["--wrap", shlex.join(command)])
-    if dry:
-        print(shlex.join(cmd))
-        return name
-    job = subprocess.check_output(cmd, text=True, env=env).strip().split(";")[0]
-    if not job.isdecimal():
-        raise RuntimeError(f"unexpected sbatch receipt: {job}")
-    with ledger.open("a") as f:
-        print(name, job, after or "-", sep="\t", file=f)
-    print(f"submitted {job} {name}", flush=True)
-    return job
 
 
 def launch(plan, prefix, parent, env, queue, dry=False):

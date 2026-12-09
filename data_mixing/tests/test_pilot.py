@@ -176,14 +176,37 @@ def test_duration_branches_follow_actual_label_tokens(pilot, tmp_path):
     assert set(np.fromfile(out / "target_large.bin", np.int32)) == held
     assert (out / "target.bin").read_bytes() == (original / "target.bin").read_bytes()
     assert meta["large_validation_tokens"] >= 10
-    with pytest.raises(ValueError, match="incompatible"):
-        PilotDataset(base, out, "E")
+    for arm in ("D", "E"):
+        with pytest.raises(ValueError, match="incompatible"):
+            PilotDataset(base, out, arm)
     args.holdout_tokens = 10**7
     failed = tmp_path / "insufficient"
     failed.mkdir()
     with pytest.raises(ValueError, match="insufficient unique unseen"):
         prepare(args, failed)
     assert not (failed / "plan.json").exists()
+
+
+def test_d_moves_weights_with_the_label_tokens_in_frozen_e_order(pilot):
+    args, out, base, target = pilot
+    b, d, e = (PilotDataset(base, out, arm) for arm in "BDE")
+    treatment_end = (args.start + args.steps) * args.gbs
+    different_from_unmoved_weights = False
+    for pos in range(d.start, len(d)):
+        sample = d[pos]
+        for key, value in e[pos].items():
+            assert torch.equal(sample[key], value)
+        weights = sample["pilot_weights"]
+        if pos < treatment_end:
+            mask = torch.tensor(target[sample["labels"].numpy() - 1])
+            expected = torch.where(mask, args.factor, d.plan["background_weight"])
+            torch.testing.assert_close(weights, expected)
+            source = int(e.order[pos - e.start])
+            assert torch.equal(weights, b[source]["pilot_weights"])
+            different_from_unmoved_weights |= not torch.equal(weights, b[pos]["pilot_weights"])
+        else:
+            assert torch.all(weights == 1)
+    assert different_from_unmoved_weights
 
 
 def test_duration_holdout_excludes_content_duplicates(tmp_path):
@@ -324,10 +347,12 @@ def test_two_submissions_share_baseline_and_resume_args(tmp_path, monkeypatch, c
     queued, submitted = {}, []
     def scheduler(cmd, env=None, text=None):
         if cmd[0] == "squeue":
-            return "".join(f"{name} {job}\n" for name, job in queued.items())
+            return "".join(f"{name}|{job}|PENDING|{deps}\n" for name, (job, deps) in queued.items())
         assert cmd[0] == "sbatch"
         job = str(len(queued) + 10)
-        queued[env["RUN"]] = job
+        name = env["RUN"] if "RUN" in env else cmd[cmd.index("--job-name") + 1]
+        deps = next((s.split("=", 1)[1] for s in cmd if s.startswith("--dependency=")), "")
+        queued[name] = (job, deps)
         submitted.append((cmd, env))
         return job + "\n"
     monkeypatch.setattr(subprocess, "check_output", scheduler)
@@ -336,11 +361,11 @@ def test_two_submissions_share_baseline_and_resume_args(tmp_path, monkeypatch, c
         monkeypatch.setattr(sys, "argv", ["submit", "ae", *argv])
         with pytest.raises(SystemExit):
             pilot_submit.main()
-        argv.extend(["--config", config])
+        argv.extend(["--config", config, "--gpus", "4"])
     for phase in ["ae", "abc", "all"]:
         monkeypatch.setattr(sys, "argv", ["submit", phase, *argv])
         pilot_submit.main()
-    assert [env["PILOT_ARM"] for _, env in submitted] == list("AEBC")
+    assert [env["PILOT_ARM"] for _, env in submitted] == list("AEBCD")
     for cmd, env in submitted[2:]:
         assert "--dependency=afterok:10:11" in cmd
         assert env["PILOT_PARENT"] == str(parent)
@@ -348,9 +373,80 @@ def test_two_submissions_share_baseline_and_resume_args(tmp_path, monkeypatch, c
         assert json.loads((Path(env["VALID_SETS"]).parent / "cohort.json").read_text())["config"] == config
     monkeypatch.setattr(sys, "argv", ["submit", "ae", *argv, "--smoke-steps", "2", "--afterok", "9"])
     pilot_submit.main()
-    assert len(submitted) == 6 and submitted[-1][1]["PILOT_END"] == str(start + 2)
+    assert len(submitted) == 7 and submitted[-1][1]["PILOT_END"] == str(start + 2)
     assert submitted[-1][1]["RUN"] != submitted[1][1]["RUN"]
     assert "--dependency=afterok:9" in submitted[-1][0]
+
+    # Backfill into the named historical cohort, even without the old run directories.
+    cohort = Path(submitted[0][1]["VALID_SETS"]).parent.rename(out / "runs" / "historical")
+    if config == "llama3_r1":
+        record = json.loads((cohort / "cohort.json").read_text())
+        for field in ("config", "nodes", "gpus_per_node"):
+            record.pop(field)
+        (cohort / "cohort.json").write_text(json.dumps(record))
+        sets = cohort / "valid_sets.tsv"
+        sets.write_text(sets.read_text().replace(" ", "\t"))
+    queued.clear()
+    submitted.clear()
+    monkeypatch.setattr(sys, "argv", ["submit", "d", "--cohort", str(cohort)])
+    pilot_submit.main()
+    pilot_submit.main()
+    assert len(submitted) == 2
+    (train, env), (evaluation, _) = submitted
+    assert env["RUN"] == "historical_D" and env["PILOT_ARM"] == "D"
+    assert env["PILOT_PARENT"] == str(parent) and env["PILOT_PLAN"] == str(plan)
+    assert env["PILOT_EVAL"] == "160" and env["PILOT_TREATMENT_END"] == str(start + 960)
+    assert env["PILOT_END"] == str(start + 1120) and env["VALID_SETS"] == str(cohort / "valid_sets.tsv")
+    assert f"--nodes={nodes}" in train and f"--gpus-per-node={8 if nodes == 1 else 4}" in train
+    assert all("--qos=polaris_std_zhuangxinlin" in cmd for cmd in (train, evaluation))
+    assert "--dependency=afterok:10" in evaluation and evaluation[-1].endswith("D --backfill")
+
+
+@pytest.mark.parametrize("config,endpoints", [("llama3_r1", (6560, 6720)), ("llama3_r2", (9760, 9920))])
+def test_d_evaluates_both_historical_endpoints_and_reports_interaction(tmp_path, config, endpoints):
+    import csv
+    import os
+    import subprocess
+
+    repo = Path(__file__).resolve().parents[2]
+    (tmp_path / "data_mixing").symlink_to(repo / "data_mixing")
+    scripts = tmp_path / "ladder/eval"
+    scripts.mkdir(parents=True)
+    (scripts / "export.sh").write_text('test "$RUN" = "cohort_D"\n')
+    (scripts / "lm_eval.sh").write_text(
+        'test -z "${LIMIT:-}" && test "${TOKENS}" = auto || exit 1\n'
+        'echo "${MODEL##*/} ${EVAL_ROOT##*/} ${TASKS:-$TASK_SET} ${NUM_FEWSHOT:-default}" >> calls\n')
+    work = tmp_path / "runs/cohort"
+    work.mkdir(parents=True)
+    (work / "cohort.json").write_text(json.dumps(dict(config=config, target="c11-code", lr="2e-3",
+                                                      treatment_end=endpoints[0], end=endpoints[1])))
+    controls = "iteration\tarm\ttarget_loss\tall_loss\n"
+    for it in endpoints:
+        for arm, val in zip("AEB", [2.0, 1.9, 1.8]):
+            controls += f"{it}\t{arm}\t{val}\t3.0\n"
+    (work / "loss_deltas.tsv").write_text(controls)
+    d = work.with_name("cohort_D")
+    d.mkdir()
+    (d / "DONE").touch()
+    (d / "pilot.log").write_text("".join(f"validation-{group} loss at iteration {it} | lm loss value: {val}\n"
+                                         for it in endpoints for group, val in (("all", 3.0), ("target", 1.6))))
+    env = dict(os.environ, PATH=str(Path(sys.executable).parent) + ":" + os.environ["PATH"],
+               VENV="", DRY_RUN="0", TOKENS="default", LIMIT="1", NUM_FEWSHOT="10")
+    subprocess.run(["bash", "data_mixing/pilot_eval.sh", str(work), "D", "--backfill"],
+                   cwd=tmp_path, env=env, check=True)
+    expected = []
+    for it in endpoints:
+        expected.append(f"pilot_iter{it} benchmark mmlu_high_school_computer_science 0")
+        if config == "llama3_r2":
+            expected.append(f"pilot_iter{it} benchmark_small small default")
+    assert (tmp_path / "calls").read_text().splitlines() == expected
+    assert (work / "eval_D.DONE").is_file() and (work / "loss_deltas.tsv").read_text() == controls
+    with (work / "D_comparisons.tsv").open() as f:
+        rows = list(csv.DictReader(f, delimiter="\t"))
+    assert [(int(row["iteration"]), row["validation_set"]) for row in rows] == [
+        (it, group) for it in endpoints for group in ("target", "all")]
+    for row in rows[::2]:
+        assert [float(row[k]) for k in ("D_minus_B", "D_minus_E", "interaction")] == [-0.2, -0.3, -0.1]
 
 
 def test_ladder_fork_resume_and_eval(tmp_path):

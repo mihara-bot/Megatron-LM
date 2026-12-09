@@ -293,8 +293,10 @@ exact order and multiplies the per-token CE by a fixed target/background coeffic
 C replaces a random subset of target-free blocks with additional pure-target blocks.
 Their documents come from the same 50B corpus and have never appeared in the parent
 prefix, the baseline branch or the common suffix. C rounds its cumulative target quota
-to the nearest complete block at each window boundary. The four arms then read the
-same target-free suffix at unit weight.
+to the nearest complete block at each window boundary. D uses E's exact block order
+and B's token weights, looking up each moved block's original label spans. The
+frozen plan's E exposure counts also apply to D. All five arms then read the same
+target-free suffix at unit weight.
 
 The default fork is the full Llama3 R1 m1 Muon checkpoint at iteration 5600,
 LR 2.8e-3, seed 1234, GBS 256 and context 4096. It continues the parent's stable LR,
@@ -305,13 +307,13 @@ including 6560 before and 6720 after the common suffix. Validation uses unweight
 and masks padding of the final data-parallel batch.
 
 For the plain Llama3 R2 replication, fork the stable Muon checkpoint at step 8800,
-using its LR of 2e-3 and two eight-GPU nodes. R1 and R2 then start at about 15.6
+using its LR of 2e-3 and two nodes with four GPUs per node. R1 and R2 then start at about 15.6
 and 15.7 tokens per effective parameter respectively. R2 uses its own 55000-step
 shuffle. The intervention ends at 9760 and the shared background ends at 9920.
 The target definition, token budget, validation sets and zero-shot benchmark match R1.
 Prepare a separate plan with `pilot_prepare.sbatch --start 8800 --train-iters 55000
 --cache-hash HASH`, selecting the cache of the R2 parent's tokenizer and data path.
-Pass `--config llama3_r2` to each `pilot_submit` invocation for this plan.
+Pass `--config llama3_r2 --gpus 4` when submitting a new run from this plan.
 
 On Polaris, activate the Megatron environment and run the following from the repo root.
 
@@ -329,7 +331,7 @@ python -m data_mixing.pilot_submit all --plan "$PILOT_PLAN" --smoke-steps 2
 # Production submissions. The second command reuses the queued or completed A.
 python -m data_mixing.pilot_submit ae --plan "$PILOT_PLAN"
 python -m data_mixing.pilot_submit abc --plan "$PILOT_PLAN"
-# Or submit both phases together, B/C depending on A/E.
+# Or submit all five arms, B/C/D depending on A/E.
 # python -m data_mixing.pilot_submit all --plan "$PILOT_PLAN"
 # Set RUN_PREFIX to the absolute run prefix printed at submission.
 python data_mixing/pilot_report.py "$RUN_PREFIX"
@@ -343,7 +345,7 @@ a recognized fenced code language or a Python function definition. Alternatives 
 (the entire business cluster). The target metric measures document-level language
 modeling on independently held-out v1 documents selected by the same rule.
 After training, run the secondary task on one evaluation GPU in the Megatron environment:
-`bash data_mixing/pilot_eval.sh "$RUN_PREFIX" AE` (or `ABC` or `AEBC`).
+`bash data_mixing/pilot_eval.sh "$RUN_PREFIX" AE` (also accepts `ABC`, `AEBC`, `AEBCD` and `D`).
 This exports the treatment and common-background endpoints and saves zero-shot lm-eval
 results and individual examples under `$RUN_PREFIX/benchmark`. The preselected tasks
 are MMLU high-school computer science for c11, GSM8K for c01 and MMLU professional
@@ -359,6 +361,27 @@ Interpret A/E alongside the change in step coverage, P95 gaps and per-step token
 dispersion. For B/C compare the realized C share in the report with B's explicit
 coefficient (factor times A's share). Background documents co-packed with target text
 stay in C's retained blocks. Compare the other group losses as well as val_all.
+
+### Add D to the completed R1 and R2 short experiments
+
+From the experiment checkout on Polaris, use each historical run prefix so D inherits
+the frozen plan, parent checkpoint, validation sets and original GPU geometry
+(R1 1 × 8, R2 2 × 4). Each command submits D and its dependent one-GPU evaluation
+on standard QoS. Append `--dry-run` to preview the pair. Repeating the command
+reuses active jobs and completed stages.
+
+```bash
+runs=/fast/users/zhuangxinlin/ckpts/runs
+python -m data_mixing.pilot_submit d --cohort "$runs/pilot_c11-code_r1m1_5600_12cd9"
+python -m data_mixing.pilot_submit d --cohort "$runs/pilot_r2_c11-code_88bf370c6e29cb11"
+```
+
+Both endpoints receive the original zero-shot MMLU high-school computer science
+evaluation under `benchmark`. R2 also gets the historical 12-task suite under
+`benchmark_small`. `D_comparisons.tsv` pairs D's unweighted target and all-domain
+losses with the archived A/E/B scores. The interaction is `(D − B) − (E − A)`
+in nats per token. A negative value means spreading samples reduces loss more
+at double target weight than at unit weight.
 
 ## Llama R2 code sampling through TPP 50
 

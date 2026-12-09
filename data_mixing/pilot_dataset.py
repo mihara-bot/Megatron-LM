@@ -6,6 +6,9 @@ import numpy as np
 import torch
 
 
+WEIGHTED_ARMS = ("B", "D")
+
+
 class PilotDataset:
     def __init__(self, base, directory, arm):
         self.base = base
@@ -23,13 +26,13 @@ class PilotDataset:
             return np.load(directory / (name + ".npy"), mmap_mode="r", allow_pickle=False)
 
         short_steps = self.plan.get("short_steps", 0)
-        allowed = ("A", "C-short", "C-long") if short_steps else ("A", "B", "C", "E")
+        allowed = ("A", "C-short", "C-long") if short_steps else ("A", "B", "C", "D", "E")
         if arm not in allowed:
             raise ValueError(f"arm {arm} is incompatible with plan {directory}")
         self.short_offset = self.active - short_steps * self.plan["gbs"] if arm == "C-short" else 0
-        order_name = {"B": "A", "C-short": "C", "C-long": "C"}.get(arm, arm)
+        order_name = {"B": "A", "D": "E", "C-short": "C", "C-long": "C"}.get(arm, arm)
         self.order = load(order_name)
-        if arm == "B":
+        if arm in WEIGHTED_ARMS:
             self.pointers = load("pointers")
             self.spans = load("spans")
         if order_name == "C":
@@ -52,11 +55,13 @@ class PilotDataset:
         sample = self.base[source]
         if not torch.all(sample["loss_mask"] == 1):
             raise ValueError("merged training block has masked labels outside the R1 replay convention")
-        if self.arm == "B":
+        if self.arm in WEIGHTED_ARMS:
             weights = torch.ones(self.length)
             if local < self.active:
                 weights.fill_(self.plan["background_weight"])
-                begin, end = self.pointers[local:local + 2]
+                # The frozen label spans are indexed in A's original order, even for D.
+                original = source - self.start
+                begin, end = self.pointers[original:original + 2]
                 for a, b in self.spans[begin:end]:
                     weights[a:b] = self.plan["factor"]
             sample = {**sample, "pilot_weights": weights}
