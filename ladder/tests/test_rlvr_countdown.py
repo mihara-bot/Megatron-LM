@@ -23,8 +23,8 @@ from ladder.rl.prepare_countdown import build_splits, parquet_rows
 def test_launch_config(preset, gpus, prompts, steps, margin):
     repo = Path(__file__).resolve().parents[2]
     env = {**os.environ, "DRY_RUN": "1", "RL_MARGIN": margin}
-    env.pop("RL_STEPS", None)
-    env.pop("RL_SEQ_LEN", None)
+    for key in ("RL_STEPS", "RL_SEQ_LEN", "HEAD", "MARGIN_D", "MARGIN_REVERSE"):
+        env.pop(key, None)
     argv = shlex.split(subprocess.check_output(
         ["bash", "ladder/rl/run_countdown.sh", preset], cwd=repo, env=env, text=True,
     ))
@@ -38,6 +38,26 @@ def test_launch_config(preset, gpus, prompts, steps, margin):
         assert argv.count(flag) == 1 and argv[argv.index(flag) + 1] == str(value)
     assert argv[argv.index("--load") + 1] == argv[argv.index("--save") + 1]
     assert f"/{preset}_m{margin}_" in argv[argv.index("--save") + 1]
+    assert "--lm-head-feature-norm" not in argv
+
+
+def test_launch_config_feature_norm_head(tmp_path):
+    """An SFN SFT checkpoint (Llama3 R2 matrix) is loaded with its head flags; the SFT margin is not reused."""
+    repo = Path(__file__).resolve().parents[2]
+    env = {**os.environ, "DRY_RUN": "1", "CONFIG": "llama3_r2", "HEAD": "sfn", "MARGIN_D": "0",
+           "MARGIN_REVERSE": "0", "HEAD_SCALE": "60", "SFN_WEIGHT": "1e-3", "RL_PRESET": "baseline_dp4",
+           "RL_PROMPTS": "16", "GPUS_PER_NODE": "4", "RL_STEPS": "16088", "RL_MARGIN": "-3",
+           "SFT_RUN": "llama3_r2_sft", "TOKENIZER": str(tmp_path), "OUT_ROOT": str(tmp_path)}
+    env.pop("RL_SEQ_LEN", None)
+    argv = shlex.split(subprocess.check_output(
+        ["bash", "ladder/rl/train_countdown.sh"], cwd=repo, env=env, text=True,
+    ))
+    expected = {"--lm-head-feature-norm": "sfn", "--token-margin": "0", "--lm-head-feature-norm-scale": "60",
+                "--soft-feature-norm-weight": "1e-3", "--grpo-logit-margin": "-3"}
+    for flag, value in expected.items():
+        assert argv.count(flag) == 1 and argv[argv.index(flag) + 1] == value
+    assert "--token-margin-reverse" not in argv
+    assert "/baseline_dp4_m-3_lr1e-6_s512_seed1234/" in argv[argv.index("--save") + 1]
 
 
 def test_qwen_replication_graph_and_eval_commands(tmp_path):

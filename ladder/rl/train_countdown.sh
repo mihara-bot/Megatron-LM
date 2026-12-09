@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 CONFIG=${CONFIG:-llama3_r1}
 source "ladder/configs/$CONFIG.sh"
+source ladder/configs/head.sh  # LM head of the SFT checkpoint: HEAD=plain (default) | nfn | hfn | sfn
 : "${RL_PRESET:?use ladder/rl/run_countdown.sh}" "${RL_PROMPTS:?}" "${GPUS_PER_NODE:?}" "${RL_STEPS:?}"
 OUT_ROOT=${OUT_ROOT:-/fast/users/zhuangxinlin/ckpts}
 if [[ $CONFIG == llama3_r1 ]]; then
@@ -32,7 +33,7 @@ for i in "${!MODEL_ARGS[@]}"; do
 done
 
 args=(
-    "${MODEL_ARGS[@]}" --inference-max-seq-length "$RL_SEQ_LEN"
+    "${MODEL_ARGS[@]}" ${HEAD_ARGS[@]+"${HEAD_ARGS[@]}"} --inference-max-seq-length "$RL_SEQ_LEN"
     --tokenizer-type HuggingFaceTokenizer --tokenizer-model "$TOKENIZER"
     --no-use-tokenizer-model-from-checkpoint-args --tokenizer-hf-no-include-special-tokens --rl-skip-bos-token
     --vocab-size "$TOKENIZER_VOCAB" --make-vocab-size-divisible-by 128
