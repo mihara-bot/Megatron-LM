@@ -1308,8 +1308,9 @@ class TestRLUtils:
     @pytest.mark.parametrize("packed", [False, True])
     def test_grpo_logit_margin(self, margin, packed):
         """Only the clipped response-token surrogate receives the frozen margin-CE gradient factor."""
-        old = torch.tensor([[.3, .8, .5], [.4, .2, .9]]).log()
-        current = torch.tensor([[.45, .72, .51], [.28, .22, .81]]).log()
+        # .95 is the one scored confident token (above GRPO_FORK_PROB); the masked .9 sits on the threshold.
+        old = torch.tensor([[.3, .95, .5], [.4, .2, .9]]).log()
+        current = torch.tensor([[.45, .9, .51], [.28, .22, .81]]).log()
         mask = torch.tensor([[False, True, True], [True, True, False]])
         advantages = torch.tensor([1., -1.])
         token_adv = advantages[:, None].expand_as(old)
@@ -1337,14 +1338,21 @@ class TestRLUtils:
             current, old, ref, advantages, .2, .2, .1, .03, grpo_logit_margin=margin,
             response_mask=mask, margin_stats=stats, **layout
         )
+        fork = mask & (p < rl_utils.GRPO_FORK_PROB)
+        forks, scored = stats.pop("rl/fork_token_fraction")
+        assert (forks.item(), scored.item()) == (fork.sum().item(), mask.sum().item())
         if margin:
-            for sign, valid in (("positive", token_adv > 0), ("negative", token_adv < 0)):
-                selected = weights[mask & valid]
-                total, count = stats[f"rl/margin_weight_{sign}"]
-                torch.testing.assert_close(total, selected.sum())
-                assert count.item() == len(selected) and not total.requires_grad
-        else:
-            assert stats == {}
+            groups = (
+                ("positive", mask & (token_adv > 0)),
+                ("negative", mask & (token_adv < 0)),
+                ("fork", fork),
+                ("confident", mask & ~fork),
+            )
+            for name, selected in groups:
+                total, count = stats.pop(f"rl/margin_weight_{name}")
+                torch.testing.assert_close(total, weights[selected].sum())
+                assert count.item() == selected.sum().item() and not total.requires_grad
+        assert stats == {}
         for actual, want in [(loss, expected), (got_kl, kl), (got_ratio, ratio), (got_entropy, entropy)]:
             torch.testing.assert_close(actual, want)
         expected_grads = torch.autograd.grad(expected[mask].sum(), (current, old))

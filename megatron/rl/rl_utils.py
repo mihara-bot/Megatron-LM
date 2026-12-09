@@ -136,6 +136,9 @@ if HAVE_TORCH_MEMORY_SAVER:
 
 logger = logging.getLogger(__name__)
 
+# Old-policy probability below which a scored response token counts as a fork in GRPO margin reports.
+GRPO_FORK_PROB = 0.9
+
 # Global variable to store packing context for forward_step
 _GLOBAL_PACKING_CONTEXT = None
 
@@ -3168,7 +3171,9 @@ def calculate_grpo_loss(
         grpo_logit_margin: signed logit margin for weighting the policy surrogate by the
             margin-CE gradient factor evaluated at the frozen old policy.
         response_mask: scored tokens for reporting margin weights.
-        margin_stats: optional output of [weight sum, token count] for each advantage sign.
+        margin_stats: optional output of [sum, token count] report entries: the share of scored
+            tokens whose old-policy probability is below GRPO_FORK_PROB (also at margin 0) and,
+            with a margin, the mean weight per advantage sign and for fork / confident tokens.
 
     Returns:
         total per-token GRPO loss [batch, seq] or [1, bin_size],
@@ -3224,6 +3229,15 @@ def calculate_grpo_loss(
                 torch.tensor(is_truncation_coef, dtype=old_logprobs.dtype).to(old_logprobs.device),
             )
 
+    if margin_stats is not None and response_mask is not None:
+        # Near-deterministic tokens get an almost constant margin weight that Adam cancels; only
+        # the relative weighting of fork tokens changes the update.
+        scored_tokens = response_mask.bool()
+        fork = scored_tokens & (old_logprobs.detach() < math.log(GRPO_FORK_PROB))
+        margin_stats["rl/fork_token_fraction"] = torch.stack(
+            (fork.sum().float(), scored_tokens.sum().float())
+        )
+
     if grpo_logit_margin != 0.0:
         old_ce = (-old_logprobs.detach().double()).clamp_min(0)
         weights = token_margin_scale(old_ce, grpo_logit_margin).float()
@@ -3231,8 +3245,13 @@ def calculate_grpo_loss(
         if margin_stats is not None:
             if response_mask is None:
                 raise ValueError("response_mask is required when reporting GRPO margin weights")
-            for name, selected in (("positive", advantages > 0), ("negative", advantages < 0)):
-                scored = selected & response_mask.bool()
+            groups = (
+                ("positive", (advantages > 0) & scored_tokens),
+                ("negative", (advantages < 0) & scored_tokens),
+                ("fork", fork),
+                ("confident", scored_tokens & ~fork),
+            )
+            for name, scored in groups:
                 margin_stats[f"rl/margin_weight_{name}"] = torch.stack(
                     ((weights * scored).sum(), scored.sum())
                 )

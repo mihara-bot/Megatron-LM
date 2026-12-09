@@ -12,7 +12,7 @@ to resume from the saved checkpoints.
 | --- | --- |
 | SFT data and training | Plain Qwen3 R2 Muon `lr4e-3/tpp50` at step 27,500. The Llama R2 mixture builder reads OMI2 500k and Countdown half50k/multi, doubles the Countdown training rows, and prepares three epochs with the Qwen tokenizer. The manifest records any exclusions. Four GPUs, Muon SFT LR 0.000666667 and 312 examples per step match the Llama comparison. The row count after tokenization determines the SFT step count. |
 | SFT reference | Eight samples on the first 256 questions of the shared RL validation split yield pass@1 and pass@8 before GRPO. A separate four-GPU, 12-update native probe exercises the signed margin, EOS, backward pass, validation, and checkpoint. |
-| GRPO | After both checks succeed, each of the three margins (0, +1.2, −1.2) starts from the same SFT checkpoint on four H200s. With 257,401 training questions, 16 prompts × 8 answers per update gives 16,088 updates, wrapping seven prompts in the last update. Adam LR 1e-6, seed 1234, temperature 1, top-p 1, zero KL penalty, and a 512-token total context follow the Llama run. |
+| GRPO | After both checks succeed, each of the three margins (0, +3, −3) starts from the same SFT checkpoint on four H200s. With 257,401 training questions, 16 prompts × 8 answers per update gives 16,088 updates, wrapping seven prompts in the last update. Adam LR 1e-6, seed 1234, temperature 1, top-p 1, zero KL penalty, and a 512-token total context follow the Llama run. |
 | Evaluation | Every 250 updates the native engine evaluates the same 256 validation prompts. TensorBoard includes sampled pass@1, greedy accuracy, generated token counts by correctness, length-limit rate and missing-box rate. Each arm saves a rolling recovery checkpoint every 2,000 updates and a final checkpoint. |
 | Final comparison | Each verified final checkpoint is exported with a Megatron/HF logits check and evaluated in the separate vLLM environment. Each TinyZero and Countdown multi test question gets 32 samples at the training temperature and total context limit. The summary includes pass@1/2/4/8/16/32 and mean distinct canonical correct equations per question, including zero for unsolved questions. |
 
@@ -96,11 +96,24 @@ Include evaluation and checkpoint time when projecting the full job's wall time.
 With m different from zero only the clipped surrogate is multiplied by
 `1 / (1 - p_old + p_old * exp(-m))`, with the weight detached. Sampling, policy
 ratios and reference KL use ordinary log-probabilities. With the ladder scale of
-60, m=1.2 and m=-1.2 correspond to d=0.02 in the two directions.
-TensorBoard records `mean_reward`, `rl/mixed_reward_group_fraction` and, for the
-margin arms, mean response-token weights `rl/margin_weight_positive` and
-`rl/margin_weight_negative` by advantage sign. A weight metric of zero means
-the batch had no scored tokens of that sign.
+60, m=1.2 and m=-1.2 correspond to d=0.02 in the two directions, and m=±3 to d=0.05.
+
+The weight is exactly the factor by which a target-logit shift of m scales the
+log-probability gradient. After SFT almost every response token has p_old close
+to 1, where the weight is the constant exp(m) (3.3 at m=1.2, 0.30 at m=-1.2).
+A constant loss scale does not change Adam updates, so only the relative weight
+of fork tokens (lower p_old) matters. At a 0.7/0.3 fork the low-probability token
+gets 1.55x the weight of the high-probability one at m=-1.2, 2.14x at m=-3 and at
+most 2.33x (the probability ratio) as m decreases. The Llama3 R1 runs at ±1.2 did
+not differ from m=0, so the Qwen3 arms use ±3.
+
+TensorBoard records `mean_reward`, `rl/mixed_reward_group_fraction` and
+`rl/fork_token_fraction`, the share of scored response tokens with p_old below
+0.9 (`GRPO_FORK_PROB`, also at m=0). The margin arms add mean response-token
+weights `rl/margin_weight_positive` and `rl/margin_weight_negative` by advantage
+sign, and `rl/margin_weight_fork` and `rl/margin_weight_confident` for tokens
+below and above that probability. Their ratio is the relative tilt that survives
+Adam. A weight metric of zero means the batch had no scored tokens of that kind.
 
 Set `SFT_RUN` to select another completed plain Llama3-R1 SFT run under
 `$OUT_ROOT/sft`; prepare its matching question pool and set `RL_DATA`. Use the

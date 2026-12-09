@@ -45,7 +45,7 @@ def test_qwen_replication_graph_and_eval_commands(tmp_path):
 
     graph = {name: (parents, overrides, command) for name, parents, overrides, command in jobs()}
     assert len(graph) == 10
-    for label, margin in (("zero", "0"), ("plus12", "1.2"), ("minus12", "-1.2")):
+    for label, margin in (("zero", "0"), ("plus3", "3"), ("minus3", "-3")):
         parents, overrides, command = graph[label]
         assert parents == ["step0", "probe"]
         assert overrides == {"RL_MARGIN": margin, "GPUS_PER_NODE": "4"}
@@ -65,7 +65,7 @@ def test_qwen_replication_graph_and_eval_commands(tmp_path):
     activate.touch()
     env["VENV"] = str(activate.parents[1])
     env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env["PATH"]
-    for job, action in (("step0", "step0"), ("eval-minus12", "final")):
+    for job, action in (("step0", "step0"), ("eval-minus3", "final")):
         output = subprocess.check_output(["bash", "ladder/rl/qwen3_r2_stage.sh", action],
                                          cwd=REPO, env={**env, **graph[job][1]}, text=True)
         export, evaluate = map(shlex.split, output.splitlines()[-2:])
@@ -76,7 +76,7 @@ def test_qwen_replication_graph_and_eval_commands(tmp_path):
             assert evaluate[-4:] == ["--num-samples", "8", "--max-problems", "256"]
             assert "countdown_rl_validation" in evaluate
         else:
-            assert "epoch_m-1.2_lr1e-6_s512_seed1234" in ckpt.parts
+            assert "epoch_m-3_lr1e-6_s512_seed1234" in ckpt.parts
             assert evaluate[-5:] == ["--tasks", "countdown_sft", "countdown_multi", "--num-samples", "32"]
         assert evaluate[evaluate.index("--max-total-tokens") + 1] == "512"
 

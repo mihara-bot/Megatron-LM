@@ -9,7 +9,10 @@ REPO = Path(__file__).resolve().parents[2]
 ROOT = Path("/fast/users/zhuangxinlin")
 LOGS = REPO / "logs/qwen3_r2_countdown_grpo"
 WORKER = "bash ladder/rl/qwen3_r2_stage.sh"
-ARMS = (("zero", "0"), ("plus12", "1.2"), ("minus12", "-1.2"))
+# m = +/-3 (d = 0.05 at scale 60): +/-1.2 left GRPO unchanged because near-deterministic response
+# tokens get an almost constant weight that Adam cancels. At -3 the relative tilt between fork
+# alternatives is ~90% of its limit (old-policy probability ratio).
+ARMS = (("zero", "0"), ("plus3", "3"), ("minus3", "-3"))
 
 
 def environment():
