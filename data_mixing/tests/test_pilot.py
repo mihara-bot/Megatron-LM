@@ -10,7 +10,7 @@ import pyarrow.parquet as pq
 import pytest
 import torch
 
-from data_mixing import pilot_submit, r2_tpp50
+from data_mixing import pilot_submit, r2_anneal, r2_tpp50
 from data_mixing.pilot_dataset import FullValidationDataset, PilotDataset, pilot_forward
 from data_mixing.pilot_plan import TARGETS, duration_pool, prepare, read_index, spread
 from data_mixing.pool_tokenize import idx_parts
@@ -525,3 +525,156 @@ for tag in all target; do echo "validation-$tag loss at iteration $it | lm loss 
     log = (run / "pilot.log").read_text()
     subprocess.run(cmd, cwd=tmp_path, env=env, check=True)
     assert (run / "pilot.log").read_text() == log
+
+
+def test_burst_concentrates_and_keeps_relative_orders():
+    from data_mixing.anneal_plan import burst
+
+    counts = np.array([0, 3, 0, 0, 1, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0])
+    order = burst(counts, 4)
+    assert sorted(order) == list(range(16))
+    assert list(counts[order].reshape(4, 4).sum(1)) == [0, 6, 0, 0]
+    np.testing.assert_array_equal(order[counts[order] > 0], np.flatnonzero(counts))
+    np.testing.assert_array_equal(order[counts[order] == 0], np.flatnonzero(counts == 0))
+    # More target blocks than one step holds: consecutive middle steps.
+    dense = np.array([1] * 6 + [0] * 10)
+    assert list(dense[burst(dense, 4)].reshape(4, 4).sum(1)) == [0, 4, 2, 0]
+    assert np.array_equal(burst(np.zeros(8, dtype=int), 4), np.arange(8))
+
+
+@pytest.fixture
+def anneal(pilot, tmp_path):
+    from data_mixing import anneal_plan
+
+    args, _, base, target = pilot
+    dur_args = SimpleNamespace(**{**vars(args), "tail": 4, "short_steps": 4, "holdout_docs": 2, "holdout_tokens": 10})
+    duration = tmp_path / "duration"
+    duration.mkdir()
+    prepare(dur_args, duration)
+    anneal_args = SimpleNamespace(**{k: v for k, v in vars(args).items() if k != "tail"})
+    anneal_args.duration_plan, anneal_args.start, anneal_args.steps, anneal_args.window = duration, 16, 4, 2
+    out = tmp_path / "anneal"
+    out.mkdir()
+    anneal_plan.prepare(anneal_args, out)
+    return anneal_args, duration, out, base, target
+
+
+def test_anneal_arms_follow_the_frozen_plan(anneal):
+    from data_mixing.pilot_dataset import weighted_arm
+
+    args, duration, out, base, target = anneal
+    plan = json.loads((out / "plan.json").read_text())
+    start, end = args.start * args.gbs, (args.start + args.steps) * args.gbs
+    data = {arm: PilotDataset(base, out, arm) for arm in ("A", "B", "Burst", "C-fresh", "C-rep")}
+    assert [arm for arm in data if weighted_arm(out, arm)] == ["B"]
+    with pytest.raises(ValueError, match="incompatible"):
+        PilotDataset(base, out, "E")
+    audit = np.genfromtxt(out / "exposure.tsv", delimiter="\t", names=True, dtype=None, encoding="utf8")
+    seen = set()
+    for pos in range(end):
+        seen.update(base[pos]["tokens"].tolist())
+        seen.update(base[pos]["labels"].tolist())
+    fresh = set(np.load(out / "extra_docs.npy") + 1)
+    repeat = set(np.load(out / "repeat_docs.npy") + 1)
+    held = set(np.fromfile(duration / "target_large.bin", np.int32))
+    assert fresh and not (fresh & (seen | held))
+    labelled = set()
+    for pos in range(start, end):
+        labels = base[pos]["labels"].numpy()
+        labelled.update(labels[target[labels - 1]].tolist())
+    assert repeat == labelled
+    masses = {}
+    for arm, ds in data.items():
+        assert len(ds) == end
+        rows = []
+        for pos in range(start, end):
+            sample = ds[pos]
+            mask = target[sample["labels"].numpy() - 1]
+            rows.append(mask.sum())
+            if arm in ("A", "B"):
+                assert torch.equal(sample["labels"], base[pos]["labels"])
+            if arm == "B":
+                want = torch.where(torch.tensor(mask), args.factor, plan["background_weight"])
+                torch.testing.assert_close(sample["pilot_weights"], want.float())
+            source = int(ds.order[pos - start])
+            if source < 0:
+                pool = fresh if arm == "C-fresh" else repeat
+                assert mask.all() and set(sample["labels"].tolist()) <= pool
+        masses[arm] = np.reshape(rows, (-1, args.gbs)).sum(1)
+        # genfromtxt drops the hyphen from column names.
+        np.testing.assert_array_equal(masses[arm], audit[arm.replace("-", "") + "_tokens"])
+    assert abs(sum(data["B"][i]["pilot_weights"].double().sum().item() for i in range(start, end))
+               - (end - start) * args.length) < 0.001
+    np.testing.assert_array_equal(data["C-fresh"].order, data["C-rep"].order)
+    assert abs(masses["C-fresh"].sum() - args.factor * masses["A"].sum()) <= args.length / 2
+    window = args.window * args.gbs
+    for lo in range(0, end - start, window):
+        a, b = data["A"].order[lo:lo + window], data["Burst"].order[lo:lo + window]
+        np.testing.assert_array_equal(np.sort(b), a)
+        steps = masses["Burst"][lo // args.gbs:(lo + window) // args.gbs]
+        hits = np.flatnonzero(steps)
+        assert steps.sum() == masses["A"][lo // args.gbs:(lo + window) // args.gbs].sum()
+        assert not len(hits) or hits[-1] - hits[0] + 1 == len(hits)
+
+
+def test_anneal_requires_the_duration_suffix(anneal, tmp_path):
+    from data_mixing import anneal_plan
+
+    args = anneal[0]
+    args.start += 1
+    with pytest.raises(ValueError, match="natural suffix"):
+        anneal_plan.prepare(args, tmp_path)
+
+
+def test_anneal_graph_runs_arms_in_parallel(tmp_path, monkeypatch):
+    import subprocess
+
+    submitted = []
+    def sbatch(cmd, *, env, text):
+        submitted.append((cmd, env))
+        return str(9000 + len(submitted))
+    monkeypatch.setattr(subprocess, "check_output", sbatch)
+    prefix = tmp_path / "runs/anneal"
+    prefix.mkdir(parents=True)
+    fork = tmp_path / "runs/tpp50_A/ckpt/pilot"
+    r2_anneal.launch(tmp_path / "plan", prefix, fork, {}, {})
+    assert len(submitted) == 6
+    arms = [env["PILOT_ARM"] for _, env in submitted[:5]]
+    assert arms == ["A", "B", "Burst", "C-fresh", "C-rep"]
+    for cmd, env in submitted[:5]:
+        assert not any(s.startswith("--dependency") for s in cmd)
+        assert "--nodes=2" in cmd and "--gpus-per-node=4" in cmd and "--qos=polaris_std_zhuangxinlin" in cmd
+        assert env["PILOT_PARENT"] == str(fork) and env["PILOT_TPP"] == "50" and env["PILOT_EVAL"] == "500"
+        assert (env["PILOT_START"], env["PILOT_TREATMENT_END"], env["PILOT_END"]) == ("22000", "27500", "27500")
+    assert submitted[0][1]["RUN"] == "anneal_A2"
+    report = submitted[-1][0]
+    assert "--dependency=afterok:9001:9002:9003:9004:9005" in report and report[-1].endswith("--report " + str(prefix))
+
+
+def test_anneal_report_pairs_both_baselines(tmp_path):
+    import csv
+
+    runs = tmp_path / "runs"
+    names = ["all", "target", "target_large"] + [f"all_g{i}" for i in range(8)]
+    def log(run, shift):
+        (runs / run).mkdir(parents=True)
+        (runs / run / "pilot.log").write_text("".join(
+            f"validation-{name} loss at iteration {it} | lm loss value: {2.0 + shift + (name == 'target_large') * shift}\n"
+            for it in (22000, 22500, 27500) for name in names))
+    log("tpp50_A", 0.0)
+    for i, label in enumerate(r2_anneal.RUNS):
+        log("anneal_" + label, 0.01 * i)
+    prefix = runs / "anneal"
+    prefix.mkdir()
+    (prefix / "cohort.json").write_text(json.dumps(dict(duration_prefix=str(runs / "tpp50"))))
+    r2_anneal.report(prefix)
+    with (prefix / "anneal.tsv").open() as f:
+        rows = list(csv.DictReader(f, delimiter="\t"))
+    assert {int(r["iteration"]) for r in rows} == {22500, 27500}
+    final = {r["arm"]: r for r in rows if r["iteration"] == "27500" and r["validation_set"] == "target_large"}
+    assert list(final) == ["A", *r2_anneal.RUNS]
+    assert float(final["B"]["minus_A"]) == pytest.approx(0.02) and float(final["B"]["minus_A2"]) == pytest.approx(0.02)
+    assert float(final["A"]["minus_A2"]) == 0 and float(final["C-rep"]["minus_A"]) == pytest.approx(0.08)
+    group = [r for r in rows if r["validation_set"] == "group_mean" and r["arm"] == "Burst"]
+    assert float(group[-1]["minus_A"]) == pytest.approx(0.02)
+    assert (prefix / "report.DONE").is_file()

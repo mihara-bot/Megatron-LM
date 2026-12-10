@@ -113,15 +113,24 @@ class Replay:
             return self.target_prefix[doc] + (offset.astype(np.int64) + 1) * self.targets[self.docs[doc]]
         return boundary(packed + 1) - boundary(packed)
 
-    def spans(self, position):
+    def pieces(self, position):
+        """Documents of one packed block and the number of labels each contributes."""
         i = self.shuffle[position]
         (lo, left), (hi, right) = self.samples[i:i + 2]
         docs = self.docs[lo:hi + 1]
         sizes = self.lengths[docs].copy()
         sizes[-1] = right + 1
         sizes[0] -= left + 1
+        return docs, sizes
+
+    def spans(self, position):
+        docs, sizes = self.pieces(position)
         ends = np.cumsum(sizes)
         return [(int(b - n), int(b)) for b, n, hit in zip(ends, sizes, self.targets[docs]) if hit and n]
+
+    def target_docs(self, position):
+        docs, sizes = self.pieces(position)
+        return [int(d) for d, n, hit in zip(docs, sizes, self.targets[docs]) if hit and n]
 
     def fresh_docs(self, consumed, tail):
         # Exclude even partially observed documents, including boundary/context tokens.
@@ -248,8 +257,11 @@ def write_documents(prefix, index, docs):
         f.writelines(idx_parts(lengths[docs], tokens.dtype.name))
 
 
-def duration_pool(index, fresh, old_index, old_docs, args, out):
-    """Reserve independent code validation before drawing the long arm's extra documents."""
+def unique_unseen(index, fresh, excluded=()):
+    """Keep fresh documents whose token sequence occurs nowhere else in the corpus.
+
+    excluded lists (index, documents) pairs, such as validation sets, whose content is also removed.
+    """
     lengths, offsets, tokens = index
 
     def fingerprint(idx, doc):
@@ -265,15 +277,22 @@ def duration_pool(index, fresh, old_index, old_docs, args, out):
 
     keys = np.unique(signatures(fresh))
     candidates = {fingerprint(index, doc): int(doc) for doc in fresh}
-    for doc in old_docs:
-        candidates.pop(fingerprint(old_index, doc), None)
+    for other, docs in excluded:
+        for doc in docs:
+            candidates.pop(fingerprint(other, doc), None)
     for lo in range(0, len(lengths), 100_000):
         chunk = np.arange(lo, min(lo + 100_000, len(lengths)))
         for doc in chunk[np.isin(signatures(chunk), keys)]:
             digest = fingerprint(index, doc)
             if digest in candidates and candidates[digest] != doc:
                 del candidates[digest]
-    docs = np.array(sorted(candidates.values()), dtype=np.int64)
+    return np.array(sorted(candidates.values()), dtype=np.int64)
+
+
+def duration_pool(index, fresh, old_index, old_docs, args, out):
+    """Reserve independent code validation before drawing the long arm's extra documents."""
+    lengths = index[0]
+    docs = unique_unseen(index, fresh, [(old_index, old_docs)])
     np.random.default_rng(args.seed).shuffle(docs)
     cumulative = np.cumsum(lengths[docs], dtype=np.int64)
     n = max(args.holdout_docs, int(cumulative.searchsorted(args.holdout_tokens)) + 1)
@@ -289,11 +308,12 @@ def duration_pool(index, fresh, old_index, old_docs, args, out):
                           available_extra_tokens=int(lengths[docs[n:]].sum()))
 
 
-def prepare(args, out):
+def load_train(args):
+    """Label every merged training document and open the parent's sampler cache."""
     manifest = json.loads(args.manifest.read_text())
     cluster, pattern = TARGETS[args.target]
-    prefix = args.root / "train_merged"
-    lengths, offsets, tokens = read_index(prefix)
+    index = read_index(args.root / "train_merged")
+    lengths = index[0]
     labels, clusters = document_labels(manifest, args.raw_root, "train", cluster, pattern)
     train_pieces = [r for r in manifest["files"]
                     if Path(r["input"]).relative_to(manifest["input_root"]).parts[0] == "train"]
@@ -306,6 +326,57 @@ def prepare(args, out):
     if len(labels) != len(lengths):
         raise ValueError("training labels do not cover the merged prefix exactly")
     cache_hash, indices = cached_indices(args)
+    return manifest, index, labels, clusters, cache_hash, indices
+
+
+def pack_documents(path, index, docs, need, what):
+    """Concatenate whole documents into a need-token buffer; return the documents used."""
+    lengths, offsets, tokens = index
+    available = int(lengths[docs].sum())
+    if available < need:
+        raise ValueError(f"insufficient {what}: need {need} tokens, have {available} across {len(docs)} documents")
+    cutoff = int(np.searchsorted(np.cumsum(lengths[docs], dtype=np.int64), need)) + 1
+    docs = docs[:cutoff]
+    buffer = np.lib.format.open_memmap(path, mode="w+", dtype=tokens.dtype, shape=(need,))
+    cursor = 0
+    for doc in docs:
+        offset = int(offsets[doc] // tokens.itemsize)
+        size = min(need - cursor, int(lengths[doc]))
+        buffer[cursor:cursor + size] = tokens[offset:offset + size]
+        cursor += size
+    buffer.flush()
+    return docs
+
+
+def write_spans(out, replay, start, counts):
+    """Target label spans of every treatment block, indexed by its position in A's natural order."""
+    pointers = np.zeros(len(counts) + 1, dtype=np.int64)
+    spans = []
+    for i in np.flatnonzero(counts):
+        parts = replay.spans(start + i)
+        if sum(b - a for a, b in parts) != counts[i]:
+            raise ValueError("target label spans disagree with replay")
+        spans.extend(parts)
+        pointers[i + 1] = len(parts)
+    np.save(out / "pointers.npy", np.cumsum(pointers))
+    np.save(out / "spans.npy", np.asarray(spans, dtype=np.int32).reshape(-1, 2))
+
+
+def write_plan(report, out):
+    # Content identity also namespaces checkpoints across separately prepared plans.
+    digest = hashlib.sha256(json.dumps(report, sort_keys=True).encode())
+    for path in sorted(out.glob("*")):
+        with path.open("rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                digest.update(chunk)
+    report["id"] = digest.hexdigest()
+    (out / "plan.json").write_text(json.dumps(report, indent=2) + "\n")
+    print(json.dumps(report, indent=2))
+
+
+def prepare(args, out):
+    manifest, (lengths, offsets, tokens), labels, clusters, cache_hash, indices = load_train(args)
+    cluster, pattern = TARGETS[args.target]
     replay = Replay(indices, lengths, labels)
     orders, counts, extra, stats = plan_orders(replay, args)
     start = args.start * args.gbs
@@ -330,16 +401,7 @@ def prepare(args, out):
         np.save(out / f"{arm}.npy", order)
     n = len(counts)
     if not short:  # Both B and D look up spans by original source block.
-        pointers = np.zeros(n + 1, dtype=np.int64)
-        spans = []
-        for i in np.flatnonzero(counts):
-            parts = replay.spans(start + i)
-            if sum(b - a for a, b in parts) != counts[i]:
-                raise ValueError("target label spans disagree with replay")
-            spans.extend(parts)
-            pointers[i + 1] = len(parts)
-        np.save(out / "pointers.npy", np.cumsum(pointers))
-        np.save(out / "spans.npy", np.asarray(spans, dtype=np.int32).reshape(-1, 2))
+        write_spans(out, replay, start, counts)
 
     old_index = read_index(args.root / "val" / f"cluster_{cluster:02}" / "val")
     vlen = old_index[0]
@@ -364,23 +426,8 @@ def prepare(args, out):
         duration_stats["shared_suffix_target_tokens"] = int(tail_counts.sum())
     else:
         np.random.default_rng(args.seed).shuffle(docs)
-    need = extra * args.length + 1
-    available = int(lengths[docs].sum())
-    if available < need:
-        raise ValueError(f"insufficient fresh target documents for C: need {need} tokens, have {available} "
-                         f"across {len(docs)} documents after exclusions")
-    cutoff = int(np.searchsorted(np.cumsum(lengths[docs], dtype=np.int64), need)) + 1
-    docs = docs[:cutoff]
-    buffer = np.lib.format.open_memmap(out / "extra.npy", mode="w+", dtype=tokens.dtype, shape=(need,))
-    cursor = 0
-    for doc in docs:
-        offset = int(offsets[doc] // tokens.itemsize)
-        size = min(need - cursor, int(lengths[doc]))
-        buffer[cursor:cursor + size] = tokens[offset:offset + size]
-        cursor += size
-    if cursor != need:
-        raise ValueError("insufficient fresh target documents for C")
-    buffer.flush()
+    docs = pack_documents(out / "extra.npy", (lengths, offsets, tokens), docs, extra * args.length + 1,
+                          "fresh target documents for C after exclusions")
     np.save(out / "extra_docs.npy", docs)
 
     # Audit collateral changes as well: E moves whole mixed blocks, and C replaces
@@ -412,15 +459,7 @@ def prepare(args, out):
                   background_weight=(1 - args.factor * stats["A"]["token_share"]) / (1 - stats["A"]["token_share"]),
                   validation_docs=int(vmask.sum()), validation_tokens=int(vlen[vmask].sum()),
                   extra_fresh_docs=len(docs), extra_target_blocks=extra, repeated_extra_docs=0, **duration_stats)
-    # Content identity also namespaces checkpoints across separately prepared plans.
-    digest = hashlib.sha256(json.dumps(report, sort_keys=True).encode())
-    for path in sorted(out.glob("*")):
-        with path.open("rb") as f:
-            for chunk in iter(lambda: f.read(1 << 20), b""):
-                digest.update(chunk)
-    report["id"] = digest.hexdigest()
-    (out / "plan.json").write_text(json.dumps(report, indent=2) + "\n")
-    print(json.dumps(report, indent=2))
+    write_plan(report, out)
 
 
 def main():

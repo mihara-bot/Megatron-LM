@@ -9,13 +9,33 @@ import torch
 WEIGHTED_ARMS = ("B", "D")
 
 
+def arm_spec(plan, arm):
+    """Order file, extra-token buffer and loss weighting of one arm, or None if the plan lacks it.
+
+    Version 2 plans list their arms; version 1 plans name them implicitly (short A/E/B/C/D or
+    duration A/C-short/C-long).
+    """
+    if "arms" in plan:
+        return plan["arms"].get(arm)
+    allowed = ("A", "C-short", "C-long") if plan.get("short_steps", 0) else ("A", "B", "C", "D", "E")
+    if arm not in allowed:
+        return None
+    order = {"B": "A", "D": "E", "C-short": "C", "C-long": "C"}.get(arm, arm)
+    return dict(order=order, extra="extra" if order == "C" else None, weighted=arm in WEIGHTED_ARMS)
+
+
+def weighted_arm(directory, arm):
+    plan = json.loads((Path(directory) / "plan.json").read_text())
+    return bool((arm_spec(plan, arm) or {}).get("weighted"))
+
+
 class PilotDataset:
     def __init__(self, base, directory, arm):
         self.base = base
         self.index_split = base.index_split
         directory = Path(directory)
         self.plan = json.loads((directory / "plan.json").read_text())
-        if self.plan["version"] != 1 or self.plan["cache_hash"] != base.unique_description_hash:
+        if self.plan["version"] not in (1, 2) or self.plan["cache_hash"] != base.unique_description_hash:
             raise ValueError("pilot plan and training dataset cache differ")
         self.arm = arm
         self.start = self.plan["start"] * self.plan["gbs"]
@@ -25,18 +45,18 @@ class PilotDataset:
         def load(name):
             return np.load(directory / (name + ".npy"), mmap_mode="r", allow_pickle=False)
 
-        short_steps = self.plan.get("short_steps", 0)
-        allowed = ("A", "C-short", "C-long") if short_steps else ("A", "B", "C", "D", "E")
-        if arm not in allowed:
+        spec = arm_spec(self.plan, arm)
+        if spec is None:
             raise ValueError(f"arm {arm} is incompatible with plan {directory}")
+        short_steps = self.plan.get("short_steps", 0)
         self.short_offset = self.active - short_steps * self.plan["gbs"] if arm == "C-short" else 0
-        order_name = {"B": "A", "D": "E", "C-short": "C", "C-long": "C"}.get(arm, arm)
-        self.order = load(order_name)
-        if arm in WEIGHTED_ARMS:
+        self.order = load(spec["order"])
+        self.weighted = bool(spec.get("weighted"))
+        if self.weighted:
             self.pointers = load("pointers")
             self.spans = load("spans")
-        if order_name == "C":
-            self.extra = load("extra")
+        if spec.get("extra"):
+            self.extra = load(spec["extra"])
 
     def __len__(self):
         return self.start + len(self.order)
@@ -55,11 +75,11 @@ class PilotDataset:
         sample = self.base[source]
         if not torch.all(sample["loss_mask"] == 1):
             raise ValueError("merged training block has masked labels outside the R1 replay convention")
-        if self.arm in WEIGHTED_ARMS:
+        if self.weighted:
             weights = torch.ones(self.length)
             if local < self.active:
                 weights.fill_(self.plan["background_weight"])
-                # The frozen label spans are indexed in A's original order, even for D.
+                # The frozen label spans are indexed in A's original order, even for moved blocks.
                 original = source - self.start
                 begin, end = self.pointers[original:original + 2]
                 for a, b in self.spans[begin:end]:

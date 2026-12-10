@@ -575,3 +575,41 @@ C-short doubles code for the 960 steps 21041–22000; C-long doubles it for
   2/164 and 4/500 for every arm and checkpoint. C-long's 12-task mean at 27500
   is 0.98 points below A, mostly from BoolQ (−5.0) and CommonsenseQA (−2.9),
   the two answer-prior tasks.
+
+## Llama R2 code arms during the decay
+
+The TPP-50 results show that the decay erases most of a stable-phase lead, so this
+experiment intervenes during the decay itself and measures every arm on the final model.
+All arms fork from the TPP-50 experiment's A checkpoint at 22000 and train through
+27500 with A's TPP-50 schedule and geometry (two nodes with four GPUs each). Each one
+reads the same natural blocks as A from step 22001, except where noted:
+
+| Run | Plan arm | Training data | Compared with |
+|---|---|---|---|
+| A2 | A | A's blocks again | A: the run-to-run noise floor |
+| B | B | A's blocks, target label tokens weighted 2× | A: reweighting |
+| Burst | Burst | A's blocks; in each 20-step window every target-bearing block moves into the middle step(s) | A: clustered versus natural order |
+| C-fresh | C-fresh | target-free blocks replaced with unseen code documents (code share 2×) | A: more unique data |
+| C-rep | C-rep | C-fresh's positions, filled with the code documents A sees in this phase, in order of first appearance | B: repetition versus weighting at equal unique data |
+
+A2 repeats A exactly, so A2 − A measures GPU nondeterminism at the endpoint. C-fresh and
+C-rep give the target the same token share and differ only in whether the extra documents
+are new. C-fresh excludes every document visible to A through 27500, the `target` and
+`target_large` sets of the TPP-50 plan, and their content duplicates. All arms validate
+on the TPP-50 cohort's sets every 500 steps, so A's own log is a valid baseline.
+
+Use the Megatron environment in the experiment checkout on Polaris:
+
+```bash
+python -m data_mixing.r2_anneal --dry-run   # preview the graph
+python -m data_mixing.r2_anneal             # CPU planning job, then all arms
+```
+
+The CPU job writes `$OUT_ROOT/pilot_plans/r2_c11_anneal_v1` with `data_mixing/anneal_plan.py`.
+This plan uses version 2 of `plan.json`, which lists each arm's order, extra-token buffer
+and loss weighting. It then submits the five arms on standard QoS, with no dependencies
+between them, and a CPU report that waits for all five. The report writes `anneal.tsv`
+under the printed run prefix `r2_c11_anneal_<plan id>`. For every 500-step checkpoint
+and for `target_large`, `target`, `all` and the mean of the eight group losses, it gives
+each arm's loss, its difference from A, and its difference from A2. Each arm takes about
+2.3 hours.
