@@ -542,6 +542,32 @@ def test_burst_concentrates_and_keeps_relative_orders():
     assert np.array_equal(burst(np.zeros(8, dtype=int), 4), np.arange(8))
 
 
+def test_target_pieces_read_the_trained_label_tokens():
+    from data_mixing.pilot_plan import Replay
+
+    lengths = np.array([5, 3, 9, 4, 6])
+    targets = np.array([True, False, True, True, False])
+    starts = np.r_[0, np.cumsum(lengths)[:-1]]
+    tokens = np.arange(lengths.sum()) + 100  # unique values: an off-by-one shows
+    perm = np.array([2, 0, 4, 3, 1])
+    stream = np.concatenate([tokens[starts[d]:starts[d] + lengths[d]] for d in perm])
+    length = 4
+    ends = np.cumsum(lengths[perm])
+    absolute = np.arange(0, len(stream), length)
+    doc_ix = np.searchsorted(ends, absolute, side="right")
+    sample = np.column_stack((doc_ix, absolute - np.insert(ends, 0, 0)[doc_ix])).astype("int32")
+    shuffle = np.arange(len(sample) - 1)[::-1].copy()
+    replay = Replay((perm, sample, shuffle), lengths, targets)
+    owner = np.repeat(np.arange(len(lengths)), lengths)
+    for position in range(len(shuffle)):
+        lo = int(shuffle[position]) * length
+        labels = stream[lo + 1:lo + length + 1]
+        want = labels[targets[owner[labels - 100]]].tolist()
+        got = [t for d, o, n in replay.target_pieces(position) for t in tokens[starts[d] + o:starts[d] + o + n]]
+        assert got == want
+        assert len(got) == replay.counts(np.array([position]))[0]
+
+
 @pytest.fixture
 def anneal(pilot, tmp_path):
     from data_mixing import anneal_plan
@@ -575,15 +601,14 @@ def test_anneal_arms_follow_the_frozen_plan(anneal):
         seen.update(base[pos]["tokens"].tolist())
         seen.update(base[pos]["labels"].tolist())
     fresh = set(np.load(out / "extra_docs.npy") + 1)
-    repeat = set(np.load(out / "repeat_docs.npy") + 1)
     held = set(np.fromfile(duration / "target_large.bin", np.int32))
     assert fresh and not (fresh & (seen | held))
-    labelled = set()
+    trained = []
     for pos in range(start, end):
         labels = base[pos]["labels"].numpy()
-        labelled.update(labels[target[labels - 1]].tolist())
-    assert repeat == labelled
-    masses = {}
+        trained.extend(labels[target[labels - 1]].tolist())
+    assert plan["repeat_tokens"] == len(trained) == plan["treatment_target_tokens"]["A"]
+    masses, repeated = {}, {}
     for arm, ds in data.items():
         assert len(ds) == end
         rows = []
@@ -598,14 +623,22 @@ def test_anneal_arms_follow_the_frozen_plan(anneal):
                 torch.testing.assert_close(sample["pilot_weights"], want.float())
             source = int(ds.order[pos - start])
             if source < 0:
-                pool = fresh if arm == "C-fresh" else repeat
-                assert mask.all() and set(sample["labels"].tolist()) <= pool
+                assert mask.all()
+                if arm == "C-fresh":
+                    assert set(sample["labels"].tolist()) <= fresh
+                else:
+                    repeated[-1 - source] = sample["labels"].tolist()
         masses[arm] = np.reshape(rows, (-1, args.gbs)).sum(1)
         # genfromtxt drops the hyphen from column names.
         np.testing.assert_array_equal(masses[arm], audit[arm.replace("-", "") + "_tokens"])
     assert abs(sum(data["B"][i]["pilot_weights"].double().sum().item() for i in range(start, end))
                - (end - start) * args.length) < 0.001
     np.testing.assert_array_equal(data["C-fresh"].order, data["C-rep"].order)
+    # C-rep's extra labels are A's own target labels of this phase, in A's order.
+    extra = plan["extra_target_blocks"]
+    stream = (trained * plan["repeat_cycles"])[1:extra * args.length + 1]
+    assert sorted(repeated) == list(range(extra))
+    assert sum((repeated[j] for j in range(extra)), []) == stream
     assert abs(masses["C-fresh"].sum() - args.factor * masses["A"].sum()) <= args.length / 2
     window = args.window * args.gbs
     for lo in range(0, end - start, window):

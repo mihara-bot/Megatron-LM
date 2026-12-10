@@ -8,9 +8,9 @@ through the end of the decay, so each effect is measured on the final model:
   Burst    the natural blocks; in each window, every target-bearing block moves into the
            middle step(s), keeping the relative order of target and background blocks
   C-fresh  replaces target-free blocks with unseen target documents (target share x factor)
-  C-rep    the same positions as C-fresh, filled with the target documents A itself sees in
-           this phase, in order of first appearance: the same unique data as A and B, each
-           document seen about factor times
+  C-rep    the same positions as C-fresh, filled with the target label tokens A itself trains
+           on in this phase, in A's order: the same unique tokens as A and B, each seen about
+           factor times, the repeat within about one window of the original
 
 The held-out code sets (target, target_large) and their content are excluded from C-fresh.
 """
@@ -54,15 +54,33 @@ def burst(counts, gbs):
     return order
 
 
-def first_seen(replay, positions):
-    """Target documents with labels in these blocks, in order of first appearance."""
-    seen, docs = set(), []
-    for position in positions:
-        for doc in replay.target_docs(position):
-            if doc not in seen:
-                seen.add(doc)
-                docs.append(doc)
-    return np.asarray(docs, dtype=np.int64)
+def repeat_buffer(path, index, replay, positions, counts, need):
+    """Concatenate the target label tokens of these blocks in order, cycling until need tokens.
+
+    GPTDataset shuffles fixed-length samples, so a long document's other pieces fall elsewhere
+    in the run. Only the pieces trained on in these blocks are repeated, not whole documents.
+    """
+    _, offsets, tokens = index
+    pieces = []
+    for position, count in zip(positions, counts):
+        found = replay.target_pieces(position)
+        if sum(n for _, _, n in found) != count:
+            raise ValueError("target pieces disagree with replay")
+        pieces.extend(found)
+    pieces = np.asarray(pieces, dtype=np.int64).reshape(-1, 3)
+    total = int(pieces[:, 2].sum())
+    cycles = -(-need // total)
+    buffer = np.lib.format.open_memmap(path, mode="w+", dtype=tokens.dtype, shape=(need,))
+    cursor = 0
+    for doc, offset, n in np.tile(pieces, (cycles, 1)):
+        size = min(n, need - cursor)
+        start = int(offsets[doc]) // tokens.itemsize + int(offset)
+        buffer[cursor:cursor + size] = tokens[start:start + size]
+        cursor += size
+        if cursor == need:
+            break
+    buffer.flush()
+    return pieces, total, cycles
 
 
 def prepare(args, out):
@@ -116,11 +134,11 @@ def prepare(args, out):
     np.random.default_rng(args.seed).shuffle(pool)
     fresh = pack_documents(out / "extra.npy", index, pool, need, "fresh target documents for C-fresh")
     np.save(out / "extra_docs.npy", fresh)
-    # C-rep: A's own target documents of this phase again, cycling when factor > 2.
-    repeat = first_seen(replay, orders["A"][counts > 0])
-    cycles = -(-need // int(lengths[repeat].sum()))
-    pack_documents(out / "extra_rep.npy", index, np.tile(repeat, cycles), need, "repeated target documents")
-    np.save(out / "repeat_docs.npy", repeat)
+    # C-rep: A's own target tokens of this phase again, cycling when factor > 2.
+    hit = counts > 0
+    pieces, repeat_tokens, cycles = repeat_buffer(out / "extra_rep.npy", index, replay, orders["A"][hit],
+                                                  counts[hit], need)
+    np.save(out / "repeat_pieces.npy", pieces)
 
     (out / "manifest_pilot.json").write_text(json.dumps({"tokenizer": manifest["tokenizer"]}))
     report = dict(version=2, kind="anneal", target=args.target, root=str(args.root.resolve()), cache_hash=cache_hash,
@@ -129,7 +147,8 @@ def prepare(args, out):
                   duration_plan=str(args.duration_plan.resolve()), duration_plan_id=dur["id"], stats=stats,
                   background_weight=(1 - args.factor * stats["A"]["token_share"]) / (1 - stats["A"]["token_share"]),
                   extra_target_blocks=extra, extra_fresh_docs=len(fresh), fresh_pool_tokens=int(lengths[pool].sum()),
-                  repeat_docs=len(repeat), repeat_tokens=int(lengths[repeat].sum()), repeat_cycles=cycles,
+                  repeat_pieces=len(pieces), repeat_docs=len(np.unique(pieces[:, 0])),
+                  repeat_tokens=repeat_tokens, repeat_cycles=cycles,
                   treatment_target_tokens={"A": int(rows["A"].sum()), "C": int(rows["C"].sum())})
     write_plan(report, out)
 

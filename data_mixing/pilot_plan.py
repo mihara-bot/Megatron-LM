@@ -128,9 +128,13 @@ class Replay:
         ends = np.cumsum(sizes)
         return [(int(b - n), int(b)) for b, n, hit in zip(ends, sizes, self.targets[docs]) if hit and n]
 
-    def target_docs(self, position):
+    def target_pieces(self, position):
+        """(document, token offset, count) of every target label run in one block, in block order."""
         docs, sizes = self.pieces(position)
-        return [int(d) for d, n, hit in zip(docs, sizes, self.targets[docs]) if hit and n]
+        # Labels are text[1:]: the first document's labels start one token after the block does.
+        first = int(self.samples[self.shuffle[position]][1]) + 1
+        return [(int(d), first if k == 0 else 0, int(n))
+                for k, (d, n, hit) in enumerate(zip(docs, sizes, self.targets[docs])) if hit and n]
 
     def fresh_docs(self, consumed, tail):
         # Exclude even partially observed documents, including boundary/context tokens.
