@@ -4,6 +4,8 @@ Five arms fork from the TPP-50 duration experiment's A checkpoint at 22000 and t
 the end of its decay at 27500 on two nodes with four GPUs each (data_mixing/anneal_plan.py
 describes the arms). A CPU job freezes the plan and submits the arms, which do not depend on
 each other, followed by a CPU report that pairs every arm with both A runs.
+ANNEAL_QOS selects the training arms' QoS (default standard, e.g. polaris_idle);
+the CPU jobs always use standard QoS.
 """
 import argparse
 import contextlib
@@ -54,6 +56,7 @@ def launch(plan, prefix, fork, env, queue, dry=False):
     ledger = prefix / "jobs.tsv"
     train = ["--nodes=2", "--ntasks-per-node=1", "--gpus-per-node=4", "--cpus-per-task=64",
              "--mem=256G", "--time=24:00:00"]
+    qos = env.get("ANNEAL_QOS", "polaris_std_zhuangxinlin")
     jobs = []
     for label, arm in RUNS.items():
         run = prefix.with_name(prefix.name + "_" + label)
@@ -67,7 +70,7 @@ def launch(plan, prefix, fork, env, queue, dry=False):
                          CONFIG="llama3_r2", MODE="pilot", OPT="muon", LR="2e-3", SEED="1234", GPUS_PER_NODE="4")
         print(f"{label}: arm {arm}, load {fork} iter {DECAY}, train through {END}", flush=True)
         jobs.append(submit(run.name, ["bash", "data_mixing/pilot_arm.sh", "--slurm"], train,
-                           stage_env, queue, ledger, None, dry))
+                           stage_env, queue, ledger, None, dry, qos=qos))
     if dry or not (prefix / "report.DONE").exists():
         cmd = ["python", "-m", "data_mixing.r2_anneal", "--report", str(prefix)]
         submit(prefix.name + "_report", cmd, ["-N1", "-n1", "-c2", "--mem=16G", "--time=01:00:00"],

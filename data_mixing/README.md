@@ -603,6 +603,7 @@ Use the Megatron environment in the experiment checkout on Polaris:
 ```bash
 python -m data_mixing.r2_anneal --dry-run   # preview the graph
 python -m data_mixing.r2_anneal             # CPU planning job, then all arms
+ANNEAL_QOS=polaris_idle python -m data_mixing.r2_anneal   # training arms on idle QoS
 ```
 
 The CPU job writes `$OUT_ROOT/pilot_plans/r2_c11_anneal_v1` with `data_mixing/anneal_plan.py`.

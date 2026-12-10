@@ -649,6 +649,10 @@ def test_anneal_graph_runs_arms_in_parallel(tmp_path, monkeypatch):
     assert submitted[0][1]["RUN"] == "anneal_A2"
     report = submitted[-1][0]
     assert "--dependency=afterok:9001:9002:9003:9004:9005" in report and report[-1].endswith("--report " + str(prefix))
+    submitted.clear()
+    r2_anneal.launch(tmp_path / "plan", prefix, fork, {"ANNEAL_QOS": "polaris_idle"}, {})
+    assert all("--qos=polaris_idle" in cmd for cmd, _ in submitted[:5])
+    assert "--qos=polaris_std_zhuangxinlin" in submitted[-1][0]
 
 
 def test_anneal_report_pairs_both_baselines(tmp_path):
