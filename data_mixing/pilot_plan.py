@@ -18,6 +18,7 @@ TARGETS = {
     "c11-code": (11, r"(?im)(?:```(?:python|py|javascript|js|java|cpp|c\+\+)\b|^\s*def [A-Za-z_]\w*\s*\()"),
     "c01-qa": (1, r"(?is)\b(?:question|problem)\s*[:\d].*?\b(?:solution|answer)\s*:"),
     "c05-business": (5, None),
+    "c06-research": (6, None),
 }
 
 
@@ -293,23 +294,44 @@ def unique_unseen(index, fresh, excluded=()):
     return np.array(sorted(candidates.values()), dtype=np.int64)
 
 
-def duration_pool(index, fresh, old_index, old_docs, args, out):
-    """Reserve independent code validation before drawing the long arm's extra documents."""
+def holdout_pool(index, fresh, excluded, args, out):
+    """Reserve independent target validation (out/target_large) before drawing extra documents from the rest.
+
+    The unique unseen documents are shuffled with --seed; the held-out set takes the first --holdout-docs
+    documents, or more until --holdout-tokens. Returns the remaining documents, still shuffled.
+    """
     lengths = index[0]
-    docs = unique_unseen(index, fresh, [(old_index, old_docs)])
+    docs = unique_unseen(index, fresh, excluded)
     np.random.default_rng(args.seed).shuffle(docs)
     cumulative = np.cumsum(lengths[docs], dtype=np.int64)
     n = max(args.holdout_docs, int(cumulative.searchsorted(args.holdout_tokens)) + 1)
     if n > len(docs):
-        raise ValueError(f"insufficient unique unseen code for validation: {len(docs)} docs, "
+        raise ValueError(f"insufficient unique unseen target documents for validation: {len(docs)} docs, "
                          f"{int(lengths[docs].sum())} tokens")
     holdout = docs[:n]
     write_documents(out / "target_large", index, holdout)
     np.save(out / "target_large_docs.npy", holdout)
-    return docs[n:], dict(short_steps=args.short_steps, suffix="natural",
-                          unique_fresh_docs=len(docs), unique_fresh_tokens=int(cumulative[-1]),
+    return docs[n:], dict(unique_fresh_docs=len(docs), unique_fresh_tokens=int(cumulative[-1]),
                           large_validation_docs=n, large_validation_tokens=int(cumulative[n - 1]),
                           available_extra_tokens=int(lengths[docs[n:]].sum()))
+
+
+def duration_pool(index, fresh, old_index, old_docs, args, out):
+    """Reserve independent code validation before drawing the long arm's extra documents."""
+    docs, stats = holdout_pool(index, fresh, [(old_index, old_docs)], args, out)
+    return docs, dict(short_steps=args.short_steps, suffix="natural", **stats)
+
+
+def write_target(manifest, args, out):
+    """The target's documents among the v1 validation documents of its cluster, written as out/target."""
+    cluster, pattern = TARGETS[args.target]
+    index = read_index(args.root / "val" / f"cluster_{cluster:02}" / "val")
+    mask, _ = document_labels(manifest, args.raw_root, "val", cluster, pattern)
+    if len(mask) != len(index[0]) or index[0][mask].sum() < args.length + 1:
+        raise ValueError("target validation has fewer than one full context or rows do not match")
+    docs = np.flatnonzero(mask)
+    write_documents(out / "target", index, docs)
+    return index, docs
 
 
 def load_train(args):
@@ -380,7 +402,7 @@ def write_plan(report, out):
 
 def prepare(args, out):
     manifest, (lengths, offsets, tokens), labels, clusters, cache_hash, indices = load_train(args)
-    cluster, pattern = TARGETS[args.target]
+    cluster = TARGETS[args.target][0]
     replay = Replay(indices, lengths, labels)
     orders, counts, extra, stats = plan_orders(replay, args)
     start = args.start * args.gbs
@@ -407,13 +429,7 @@ def prepare(args, out):
     if not short:  # Both B and D look up spans by original source block.
         write_spans(out, replay, start, counts)
 
-    old_index = read_index(args.root / "val" / f"cluster_{cluster:02}" / "val")
-    vlen = old_index[0]
-    vmask, _ = document_labels(manifest, args.raw_root, "val", cluster, pattern)
-    if len(vmask) != len(vlen) or vlen[vmask].sum() < args.length + 1:
-        raise ValueError("target validation has fewer than one full context or rows do not match")
-    old_docs = np.flatnonzero(vmask)
-    write_documents(out / "target", old_index, old_docs)
+    old_index, old_docs = write_target(manifest, args, out)
 
     # C draws fresh, uniformly shuffled target documents, packs through EOS, and uses
     # the same one-token lookahead as GPTDataset. Negative sample IDs index this buffer.
@@ -461,7 +477,7 @@ def prepare(args, out):
                   train_iters=args.train_iters, seed=args.seed, gbs=args.gbs, length=args.length, start=args.start, steps=args.steps,
                   tail=args.tail, window=args.window, factor=args.factor, stats=stats,
                   background_weight=(1 - args.factor * stats["A"]["token_share"]) / (1 - stats["A"]["token_share"]),
-                  validation_docs=int(vmask.sum()), validation_tokens=int(vlen[vmask].sum()),
+                  validation_docs=len(old_docs), validation_tokens=int(old_index[0][old_docs].sum()),
                   extra_fresh_docs=len(docs), extra_target_blocks=extra, repeated_extra_docs=0, **duration_stats)
     write_plan(report, out)
 

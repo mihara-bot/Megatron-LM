@@ -1,7 +1,8 @@
 """Plan decay-phase (anneal) arms on the natural suffix of a frozen duration experiment.
 
 Every arm forks from the duration experiment's A checkpoint at the decay start and trains
-through the end of the decay, so each effect is measured on the final model:
+through the end of the decay, so each effect is measured on the final model. The duration plan
+fixes the stream (sampler cache, natural order); the target may differ from its own:
 
   A        the natural order again: a rerun of the duration A, which sets the noise floor
   B        the natural order, with target label tokens weighted by --factor
@@ -12,7 +13,13 @@ through the end of the decay, so each effect is measured on the final model:
            on in this phase, in A's order: the same unique tokens as A and B, each seen about
            factor times, the repeat within about one window of the original
 
-The held-out code sets (target, target_large) and their content are excluded from C-fresh.
+Validation of the target (excluded from C-fresh together with its content duplicates):
+  - the duration plan's target and target_large when it has the same target;
+  - otherwise this plan's own: target from the v1 validation documents of the target's cluster
+    (as pilot_plan.py), target_large reserved from the unique unseen target documents
+    (--holdout-docs/--holdout-tokens) before C-fresh draws from the rest.
+plan.json's group_tokens gives every topic group's training tokens in the phase for the A and C
+orders (A, B and Burst train on the same blocks; C-fresh and C-rep on the same positions).
 """
 from __future__ import annotations
 
@@ -25,8 +32,8 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from data_mixing.pilot_plan import (TARGETS, Replay, load_train, pack_documents, plan_orders, read_index,
-                                    step_stats, unique_unseen, write_plan, write_spans)
+from data_mixing.pilot_plan import (TARGETS, Replay, holdout_pool, load_train, pack_documents, plan_orders,
+                                    read_index, step_stats, unique_unseen, write_plan, write_spans, write_target)
 
 ARMS = {
     "A": dict(order="A"),
@@ -83,16 +90,32 @@ def repeat_buffer(path, index, replay, positions, counts, need):
     return pieces, total, cycles
 
 
+def group_tokens(indices, lengths, clusters, orders, length, target_cluster):
+    """Training tokens of every topic group over the phase, per order. An extra block is all target."""
+    groups = json.loads((Path(__file__).parent / "configs/climbmix_groups_v1.json").read_text())["groups"]
+    if not np.isin(clusters, [i for group in groups for i in group["clusters"]]).all():
+        raise ValueError("training rows contain an unknown cluster ID")
+    totals = {name: {} for name in orders}
+    for group in groups:
+        replay = Replay(indices, lengths, np.isin(clusters, group["clusters"]))
+        for name, order in orders.items():
+            base = order >= 0
+            extra = int((~base).sum()) * length if target_cluster in group["clusters"] else 0
+            totals[name][group["slug"]] = int(replay.counts(order[base]).sum()) + extra
+    return totals
+
+
 def prepare(args, out):
-    manifest, index, labels, _, cache_hash, indices = load_train(args)
+    manifest, index, labels, clusters, cache_hash, indices = load_train(args)
     lengths = index[0]
     replay = Replay(indices, lengths, labels)
     g, length = args.gbs, args.length
     dur = json.loads((args.duration_plan / "plan.json").read_text())
-    if ((dur["cache_hash"], dur["gbs"], dur["length"], dur["seed"], dur["target"], dur["train_iters"])
-            != (cache_hash, g, length, args.seed, args.target, args.train_iters)
+    if ((dur["cache_hash"], dur["gbs"], dur["length"], dur["seed"], dur["train_iters"])
+            != (cache_hash, g, length, args.seed, args.train_iters)
             or dur.get("suffix") != "natural" or dur["start"] + dur["steps"] != args.start or dur["tail"] != args.steps):
         raise ValueError(f"the anneal phase must be the natural suffix of {args.duration_plan}")
+    shared = dur["target"] == args.target
     orders, counts, extra, stats = plan_orders(replay, SimpleNamespace(**{**vars(args), "tail": 0, "short_steps": 0}))
     del orders["E"], stats["E"]
     start, n = args.start * g, len(counts)
@@ -123,15 +146,23 @@ def prepare(args, out):
 
     need = extra * length + 1
     # C-fresh: documents never visible to A through the end of decay, nor equal in content to the
-    # duration experiment's validation sets or to any other training document.
-    excluded = []
-    for name in ("target", "target_large"):
-        held = read_index(args.duration_plan / name)
-        excluded.append((held, np.arange(len(held[0]))))
-    pool = unique_unseen(index, replay.fresh_docs(start + n, np.empty(0, dtype=np.int64)), excluded)
-    if np.isin(np.load(args.duration_plan / "target_large_docs.npy"), pool).any():
-        raise ValueError("held-out validation documents remain in the fresh pool")
-    np.random.default_rng(args.seed).shuffle(pool)
+    # target's validation sets or to any other training document.
+    unseen = replay.fresh_docs(start + n, np.empty(0, dtype=np.int64))
+    if shared:
+        excluded = []
+        for name in ("target", "target_large"):
+            held = read_index(args.duration_plan / name)
+            excluded.append((held, np.arange(len(held[0]))))
+        pool = unique_unseen(index, unseen, excluded)
+        if np.isin(np.load(args.duration_plan / "target_large_docs.npy"), pool).any():
+            raise ValueError("held-out validation documents remain in the fresh pool")
+        np.random.default_rng(args.seed).shuffle(pool)
+        validation = dict(validation_sets="duration")
+    else:
+        held, held_docs = write_target(manifest, args, out)
+        pool, validation = holdout_pool(index, unseen, [(held, held_docs)], args, out)
+        validation.update(validation_sets="plan", validation_docs=len(held_docs),
+                          validation_tokens=int(held[0][held_docs].sum()))
     fresh = pack_documents(out / "extra.npy", index, pool, need, "fresh target documents for C-fresh")
     np.save(out / "extra_docs.npy", fresh)
     # C-rep: A's own target tokens of this phase again, cycling when factor > 2.
@@ -149,7 +180,10 @@ def prepare(args, out):
                   extra_target_blocks=extra, extra_fresh_docs=len(fresh), fresh_pool_tokens=int(lengths[pool].sum()),
                   repeat_pieces=len(pieces), repeat_docs=len(np.unique(pieces[:, 0])),
                   repeat_tokens=repeat_tokens, repeat_cycles=cycles,
-                  treatment_target_tokens={"A": int(rows["A"].sum()), "C": int(rows["C"].sum())})
+                  treatment_target_tokens={"A": int(rows["A"].sum()), "C": int(rows["C"].sum())},
+                  group_tokens=group_tokens(indices, lengths, clusters, {k: orders[k] for k in ("A", "C")},
+                                            length, TARGETS[args.target][0]),
+                  **validation)
     write_plan(report, out)
 
 
@@ -164,8 +198,10 @@ def main():
                           ("length", 4096), ("train-iters", 55000)):
         ap.add_argument("--" + name, type=int, default=default)
     ap.add_argument("--factor", type=float, default=2)
+    ap.add_argument("--holdout-docs", type=int, default=1000, help="own target_large: at least these documents")
+    ap.add_argument("--holdout-tokens", type=int, default=1_000_000, help="own target_large: at least these tokens")
     a = ap.parse_args()
-    if (min(a.steps, a.gbs, a.length, a.window, a.start) < 1 or a.steps % a.window
+    if (min(a.steps, a.gbs, a.length, a.window, a.start, a.holdout_docs, a.holdout_tokens) < 1 or a.steps % a.window
             or a.start + a.steps > a.train_iters or not np.isfinite(a.factor) or a.factor <= 1):
         ap.error("invalid anneal dimensions, window or factor")
     if not a.manifest:

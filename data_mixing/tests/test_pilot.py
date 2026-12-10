@@ -634,6 +634,9 @@ def test_anneal_arms_follow_the_frozen_plan(anneal):
     assert abs(sum(data["B"][i]["pilot_weights"].double().sum().item() for i in range(start, end))
                - (end - start) * args.length) < 0.001
     np.testing.assert_array_equal(data["C-fresh"].order, data["C-rep"].order)
+    assert plan["validation_sets"] == "duration" and not (out / "target_large.bin").exists()
+    tokens = (end - start) * args.length
+    assert {k: sum(v.values()) for k, v in plan["group_tokens"].items()} == {"A": tokens, "C": tokens}
     # C-rep's extra labels are A's own target labels of this phase, in A's order.
     extra = plan["extra_target_blocks"]
     stream = (trained * plan["repeat_cycles"])[1:extra * args.length + 1]
@@ -691,6 +694,7 @@ def test_anneal_graph_runs_arms_in_parallel(tmp_path, monkeypatch):
 def test_anneal_report_pairs_both_baselines(tmp_path):
     import csv
 
+    RUNS = r2_anneal.EXPERIMENTS["c11"]["runs"]
     runs = tmp_path / "runs"
     names = ["all", "target", "target_large"] + [f"all_g{i}" for i in range(8)]
     def log(run, shift):
@@ -699,19 +703,178 @@ def test_anneal_report_pairs_both_baselines(tmp_path):
             f"validation-{name} loss at iteration {it} | lm loss value: {2.0 + shift + (name == 'target_large') * shift}\n"
             for it in (22000, 22500, 27500) for name in names))
     log("tpp50_A", 0.0)
-    for i, label in enumerate(r2_anneal.RUNS):
+    for i, label in enumerate(RUNS):
         log("anneal_" + label, 0.01 * i)
     prefix = runs / "anneal"
-    prefix.mkdir()
+    for directory in (runs / "tpp50", prefix):
+        directory.mkdir()
+        (directory / "valid_sets.tsv").write_text("".join(f"{name}\t/val/{name}\n" for name in names))
     (prefix / "cohort.json").write_text(json.dumps(dict(duration_prefix=str(runs / "tpp50"))))
     r2_anneal.report(prefix)
     with (prefix / "anneal.tsv").open() as f:
         rows = list(csv.DictReader(f, delimiter="\t"))
     assert {int(r["iteration"]) for r in rows} == {22500, 27500}
     final = {r["arm"]: r for r in rows if r["iteration"] == "27500" and r["validation_set"] == "target_large"}
-    assert list(final) == ["A", *r2_anneal.RUNS]
+    assert list(final) == ["A", *RUNS]
     assert float(final["B"]["minus_A"]) == pytest.approx(0.02) and float(final["B"]["minus_A2"]) == pytest.approx(0.02)
     assert float(final["A"]["minus_A2"]) == 0 and float(final["C-rep"]["minus_A"]) == pytest.approx(0.08)
     group = [r for r in rows if r["validation_set"] == "group_mean" and r["arm"] == "Burst"]
     assert float(group[-1]["minus_A"]) == pytest.approx(0.02)
     assert (prefix / "report.DONE").is_file()
+
+
+def test_anneal_builds_its_own_target_validation(anneal, monkeypatch, tmp_path):
+    from data_mixing import anneal_plan
+
+    args, duration, _, base, target = anneal
+    # The duration plan's documents under another target name: this plan must hold out its own sets.
+    monkeypatch.setitem(TARGETS, "c11-def", (11, r"def "))
+    own = SimpleNamespace(**{**vars(args), "target": "c11-def", "holdout_docs": 2, "holdout_tokens": 10})
+    out = tmp_path / "own"
+    out.mkdir()
+    anneal_plan.prepare(own, out)
+    plan = json.loads((out / "plan.json").read_text())
+    assert plan["validation_sets"] == "plan" and plan["large_validation_docs"] >= 2
+    assert plan["validation_docs"] == 2 and plan["validation_tokens"] == 20
+    assert (out / "target.bin").read_bytes() == (duration / "target.bin").read_bytes()
+    start, end = args.start * args.gbs, (args.start + args.steps) * args.gbs
+    seen = set()
+    for pos in range(end):
+        seen.update(base[pos]["tokens"].tolist())
+        seen.update(base[pos]["labels"].tolist())
+    held = set(np.fromfile(out / "target_large.bin", np.int32))
+    fresh = set(np.load(out / "extra_docs.npy") + 1)
+    assert held == set(np.load(out / "target_large_docs.npy") + 1)
+    assert held and fresh and not (held & fresh or (held | fresh) & seen)
+    assert all(target[t - 1] for t in held | fresh)
+    # Fixture documents are cluster 11 (computing) when targeted or every third, else cluster 1 (education).
+    for arm, order in (("A", "A"), ("C-fresh", "C")):
+        ds = PilotDataset(base, out, arm)
+        computing = 0
+        for pos in range(start, end):
+            doc = ds[pos]["labels"].numpy() - 1
+            computing += int((target[doc] | (doc % 3 == 0)).sum())
+        tokens = plan["group_tokens"][order]
+        assert tokens["computing"] == computing and sum(tokens.values()) == (end - start) * args.length
+    assert plan["group_tokens"]["C"]["computing"] > plan["group_tokens"]["A"]["computing"]
+
+
+def test_anneal_valid_sets_follow_the_plan_validation(tmp_path):
+    root, previous, plan = tmp_path / "root", tmp_path / "tpp50", tmp_path / "plan"
+    (root / "val_groups").mkdir(parents=True)
+    (root / "val_groups/valid_sets.tsv").write_text("all\t/r/val_all/val\nall_g\t/r/g/val\n")
+    previous.mkdir()
+    (previous / "valid_sets.tsv").write_text("copied\n")
+    assert r2_anneal.valid_sets({"target": "c11-code"}, plan, root, previous) == "copied\n"
+    lines = r2_anneal.valid_sets({"target": "c06-research", "validation_sets": "plan"}, plan, root, previous)
+    names = [line.split()[0] for line in lines.splitlines()]
+    assert names[:4] == ["all", "all_g", "target", "target_large"]
+    assert names[4:] == [f"cluster_{c:02}" for c in range(1, 21) if c != 6]
+    assert lines.splitlines()[3].split()[1] == f"{plan}/target_large"
+    assert lines.splitlines()[4].split()[1] == f"{root}/val/cluster_01/val"
+    # A target selected by a rule is only part of its cluster, which keeps its own set.
+    lines = r2_anneal.valid_sets({"target": "c01-qa", "validation_sets": "plan"}, plan, root, previous)
+    assert len(lines.splitlines()) == 24
+
+
+def test_anneal_c06_graph_scores_benchmarks_after_all_arms(tmp_path, monkeypatch):
+    import subprocess
+
+    submitted = []
+    def sbatch(cmd, *, env, text):
+        submitted.append((cmd, env))
+        return str(9000 + len(submitted))
+    monkeypatch.setattr(subprocess, "check_output", sbatch)
+    prefix = tmp_path / "runs/c06"
+    prefix.mkdir(parents=True)
+    fork = tmp_path / "runs/tpp50_A/ckpt/pilot"
+    r2_anneal.launch(tmp_path / "plan", prefix, fork, {"ANNEAL_QOS": "polaris_idle"}, {}, "c06")
+    assert len(submitted) == 6
+    assert [env["RUN"] for _, env in submitted[:4]] == ["c06_A2", "c06_B", "c06_C-fresh", "c06_C-rep"]
+    assert [env["PILOT_ARM"] for _, env in submitted[:4]] == ["A", "B", "C-fresh", "C-rep"]
+    assert all("--qos=polaris_idle" in cmd and "--nodes=2" in cmd for cmd, _ in submitted[:4])
+    (report, _), (evaluation, _) = submitted[4:]
+    for cmd in (report, evaluation):
+        assert "--dependency=afterok:9001:9002:9003:9004" in cmd and "--qos=polaris_std_zhuangxinlin" in cmd
+    assert report[-1].endswith(f"--experiment c06 --report {prefix}")
+    assert "--gpus-per-node=1" in evaluation
+    assert evaluation[-1].endswith(f"data_mixing/r2_anneal_eval.sh {prefix} c06 A2 B C-fresh C-rep")
+    submitted.clear()
+    r2_anneal.launch(tmp_path / "plan", prefix, fork, {}, {}, "c11x3")
+    assert [env["PILOT_ARM"] for _, env in submitted[:-1]] == ["C-fresh"]
+    assert submitted[-1][0][-1].endswith(f"--experiment c11x3 --report {prefix}")
+
+
+def test_anneal_report_pairs_only_shared_sets(tmp_path):
+    import csv
+
+    runs = tmp_path / "runs"
+    groups = [f"all_g{i}" for i in range(8)]
+    def log(run, shift, names):
+        (runs / run).mkdir(parents=True)
+        (runs / run / "pilot.log").write_text("".join(
+            f"validation-{name} loss at iteration {it} | lm loss value: {2.0 + shift}\n"
+            for it in (22500, 27500) for name in names))
+    def cohort(prefix, sets):
+        prefix.mkdir(parents=True)
+        (prefix / "valid_sets.tsv").write_text("".join(f"{name} {path}\n" for name, path in sets))
+        (prefix / "cohort.json").write_text(json.dumps(dict(duration_prefix=str(runs / "tpp50"))))
+    shared = [(name, "/val/" + name) for name in ["all", *groups]]
+    cohort(runs / "tpp50", shared + [("target", "/plans/c11/target")])
+    log("tpp50_A", 0.0, ["all", *groups, "target"])
+    for i, label in enumerate(r2_anneal.EXPERIMENTS["c06"]["runs"]):
+        log("c06_" + label, 0.01 * i, ["all", *groups, "target", "cluster_07"])
+    cohort(runs / "c06", shared + [("target", "/plans/c06/target"), ("cluster_07", "/val/c07")])
+    r2_anneal.report(runs / "c06", "c06")
+    with (runs / "c06/anneal.tsv").open() as f:
+        rows = {(r["iteration"], r["arm"], r["validation_set"]): r for r in csv.DictReader(f, delimiter="\t")}
+    # The duration A's target is code, not c06: it is neither listed nor subtracted.
+    assert ("27500", "A", "target") not in rows and ("27500", "A", "all") in rows
+    assert rows[("27500", "B", "target")]["minus_A"] == "" and float(rows[("27500", "B", "target")]["minus_A2"]) == pytest.approx(0.01)
+    assert float(rows[("27500", "C-rep", "group_mean")]["minus_A"]) == pytest.approx(0.03)
+    assert rows[("27500", "C-rep", "cluster_07")]["minus_A"] == ""
+    # c11x3 has no A2; a run without one of its sets at the end fails.
+    log("x3_C-fresh", -0.03, ["all", *groups, "target"])
+    cohort(runs / "x3", shared + [("target", "/plans/c11/target")])
+    r2_anneal.report(runs / "x3", "c11x3")
+    with (runs / "x3/anneal.tsv").open() as f:
+        final = {r["validation_set"]: r for r in csv.DictReader(f, delimiter="\t")
+                 if r["iteration"] == "27500" and r["arm"] == "C-fresh"}
+    assert float(final["target"]["minus_A"]) == pytest.approx(-0.03) and final["target"]["minus_A2"] == ""
+    (runs / "x3/valid_sets.tsv").write_text("cluster_09 /val/c09\n")
+    with pytest.raises(ValueError, match="lacks cluster_09"):
+        r2_anneal.report(runs / "x3", "c11x3")
+
+
+def test_anneal_benchmarks_pair_with_the_first_run(tmp_path):
+    import csv
+
+    prefix = tmp_path / "c06"
+    labels = list(r2_anneal.EXPERIMENTS["c06"]["runs"])
+    tasks = ["arc_easy", "boolq"]
+    (prefix / "bench").mkdir(parents=True)
+    for i, label in enumerate(labels):
+        directory = prefix / "benchmark_small" / f"c06_{label}" / "pilot_iter27500"
+        directory.mkdir(parents=True)
+        (directory / "results.json").write_text(json.dumps({
+            "n-shot": {t: 0 for t in tasks}, "config": {"limit": None},
+            "n-samples": {t: {"effective": 10, "original": 10} for t in tasks},
+            "results": {t: {"acc,none": 0.5 + i / 100} for t in tasks}}))
+        bench = {"version": r2_anneal.BENCH_VERSION, "items_sha256": "x", "tasks": {
+            "arc_easy": {"bpb": 1.0 + i / 10, "choice_nll": 0.5 - i / 100, "acc": 0.6, "label": False},
+            "lambada_openai": {"bpb": 2.0, "label": False},
+            "boolq": {"bpb": 0.1, "choice_nll": 0.6, "acc": 0.5, "label": True}}}
+        (prefix / "bench" / f"{label}.json").write_text(json.dumps(bench))
+    r2_anneal.collect(prefix, "c06", tasks)
+    with (prefix / "benchmark_small/scores.tsv").open() as f:
+        scores = list(csv.DictReader(f, delimiter="\t"))
+    assert {r["arm"] for r in scores} == set(labels) and float(scores[-1]["delta_vs_A2"]) == pytest.approx(0.03)
+    with (prefix / "bench.tsv").open() as f:
+        bench = {(r["arm"], r["metric"]): r for r in csv.DictReader(f, delimiter="\t")}
+    # bench<k> leaves out the label task boolq; choice<k> also lambada, which has no choices.
+    assert float(bench[("B", "bench2")]["minus_A2"]) == pytest.approx(0.05)
+    assert float(bench[("C-rep", "choice1")]["minus_A2"]) == pytest.approx(-0.03)
+    assert ("A2", "boolq:choice_nll") in bench and ("A2", "lambada_openai:acc") not in bench
+    (prefix / "bench" / "C-rep.json").write_text(json.dumps({"version": 0, "items_sha256": "x", "tasks": {}}))
+    with pytest.raises(ValueError, match="another version"):
+        r2_anneal.collect(prefix, "c06", tasks)

@@ -590,11 +590,13 @@ reads the same natural blocks as A from step 22001, except where noted:
 | B | B | A's blocks, target label tokens weighted 2× | A: reweighting |
 | Burst | Burst | A's blocks; in each 20-step window every target-bearing block moves into the middle step(s) | A: clustered versus natural order |
 | C-fresh | C-fresh | target-free blocks replaced with unseen code documents (code share 2×) | A: more unique data |
-| C-rep | C-rep | C-fresh's positions, filled with the code documents A sees in this phase, in order of first appearance | B: repetition versus weighting at equal unique data |
+| C-rep | C-rep | C-fresh's positions, filled with the code tokens A trains on in this phase (its target label pieces, in A's order) | B: repetition versus weighting at equal unique data |
 
 A2 repeats A exactly, so A2 − A measures GPU nondeterminism at the endpoint. C-fresh and
-C-rep give the target the same token share and differ only in whether the extra documents
-are new. C-fresh excludes every document visible to A through 27500, the `target` and
+C-rep give the target the same token share and differ only in whether the extra tokens
+are new. C-rep repeats the pieces of code documents that A actually trains on, not whole
+documents. GPTDataset shuffles fixed-length samples, so the rest of a long document falls
+elsewhere in the run. C-fresh excludes every document visible to A through 27500, the `target` and
 `target_large` sets of the TPP-50 plan, and their content duplicates. All arms validate
 on the TPP-50 cohort's sets every 500 steps, so A's own log is a valid baseline.
 
@@ -614,3 +616,99 @@ under the printed run prefix `r2_c11_anneal_<plan id>`. For every 500-step check
 and for `target_large`, `target`, `all` and the mean of the eight group losses, it gives
 each arm's loss, its difference from A, and its difference from A2. Each arm takes about
 2.3 hours.
+
+### Results (`r2_c11_anneal_4c24368618ea`, seed 1234)
+
+All five arms and the report finished on 2026-12-10 on idle QoS. Preempted arms resumed
+from their checkpoints. In this phase A trains on 9,672,451 target tokens (0.17% of the
+phase). The C arms add the same number again in 2,361 blocks that replace target-free
+blocks, so C-rep's buffer is exactly one pass over A's pieces. The table gives the
+difference from A in unweighted CE (nats/token) on `target_large` (1,503 documents,
+1.0M tokens).
+
+| Step | A | A2 − A | Burst − A | B − A | C-rep − A | C-fresh − A |
+|---:|---:|---:|---:|---:|---:|---:|
+| 22500 | 1.860504 | +0.0009 | +0.0068 | −0.0003 | +0.0047 | −0.0359 |
+| 23000 | 1.821826 | −0.0002 | +0.0120 | −0.0044 | −0.0027 | −0.0438 |
+| 24000 | 1.761234 | +0.0006 | +0.0055 | −0.0136 | −0.0140 | −0.0528 |
+| 25000 | 1.714757 | +0.0006 | +0.0010 | −0.0170 | −0.0207 | −0.0544 |
+| 26000 | 1.676523 | +0.0000 | −0.0010 | −0.0209 | −0.0279 | −0.0538 |
+| 27500 | 1.639432 | −0.0000 | −0.0004 | −0.0242 | −0.0333 | −0.0547 |
+
+- **The endpoint noise is about 0.001.**
+  - A2 − A stays within 0.001 on `target_large` at every checkpoint, and within 0.002 on `target`.
+  - A2 replays A's order, so it measures only GPU nondeterminism.
+  - Burst only reorders target blocks within 20-step windows, and it also ends within 0.0004 of A. Order noise at the end of the decay is therefore of the same size.
+  - The 0.004 floor of the short experiments came from mid-run checkpoints on the 38-document set.
+- **Extra samples beat loss weights at equal unique data.**
+  - B and C-rep both expose the model to the same 9.67M target tokens twice. B does it by weighting the loss, C-rep by training on the tokens again in separate blocks.
+  - C-rep ends 0.009 below B (−0.033 against −0.024).
+  - C-rep starts above A (+0.005 at 22500) and overtakes B around 24000.
+  - This gap comes from a single seed.
+- **New data adds the most.** C-fresh ends at −0.055, another 0.021 below C-rep. Its lead at 27500 splits as follows:
+  - 0.024 from doubling exposure through weighting (B);
+  - 0.009 from delivering the repeat as samples (C-rep − B);
+  - 0.021 from new documents (C-fresh − C-rep).
+- **C-fresh saturates, while the repetition arms are still improving.**
+  - C-fresh is already at −0.036 by 22500 and stays between −0.053 and −0.057 from 24000.
+  - Its extra tokens are spread evenly over the phase (0.82M–0.93M per 500 steps), so the plateau does not come from running out of documents.
+  - B and C-rep are still falling at 27500, by 0.0007 and 0.0012 over the last 500 steps. A longer decay could widen their leads.
+- **Order within a 20-step window does not matter at the end.** Burst has exactly A's exposure. It is worse while the LR is high (+0.012 at 23000) and back at A by 25500.
+- **Data added during the decay is worth far more than data added before it.**
+  - C-fresh adds 9.67M fresh code tokens during the decay and ends 0.055 below A.
+  - In the TPP-50 experiment, C-long added 23.3M (5,685 blocks) before the decay and ended 0.022 below the same A.
+  - Per added token, the decay-phase arm gives about six times the final gain.
+- **The 38-document `target` set agrees.** At 27500 it gives −0.0004 for A2, −0.0011 for Burst, −0.0261 for B, −0.0347 for C-rep and −0.0531 for C-fresh.
+- **No lasting cost elsewhere.** At 22500 the group mean is 0.0014 above A for C-rep and 0.0010 above for B. From 23000 on, `all` and the group mean stay within ±0.0004 of A for every arm, and at 27500 within +0.0002.
+
+To lower a domain's final loss, raise its share during the decay and use new documents.
+Without new documents, repeat the existing ones as extra samples rather than raising their
+loss weight. Confirming the 0.009 gap between B and C-rep needs a second data-order seed for
+those two arms.
+
+## Llama R2 decay arms: a second domain and a higher dose
+
+These follow-ups check whether the code results hold for a large, less isolated domain, and
+how the gain grows with the dose. They use the same fork, schedule, geometry and 20-step windows
+as the code arms above. `--experiment` selects the experiment; `c11` (the default) is the code
+experiment above.
+
+| Experiment | Target | Factor | Runs | Baseline |
+|---|---|---:|---|---|
+| `c06` | c06-research: the whole cluster 6, Scientific Research and Electronics (12.3% of m1) | 2 | A2, B, C-fresh, C-rep | its own A2 |
+| `c11x3` | c11-code | 3 | C-fresh | the TPP-50 A, and A2 of the code experiment |
+
+- **Why c06.**
+  - Doubling it to about 25% takes about 14% of the share from every other group, so the cost elsewhere
+    becomes measurable. Code at 0.17% could not show it.
+  - It shares the science_nature group with c07, c09 and c16, so the per-cluster sets show transfer
+    within the group.
+  - The regmix2 benchmark objectives prefer more science than the validation loss does.
+- **Validation sets for c06.** The plan writes its own sets, because the duration plan's sets are code.
+  - `target`: the 806 v1 validation documents of cluster 6, 0.49M tokens.
+  - `target_large`: at least 1000 unseen c06 training documents and one million tokens, reserved
+    before C-fresh draws from the rest.
+  - The cohort also validates on the v1 validation set of each of the 19 other clusters
+    (`cluster_XX`), on `all` and on the eight groups.
+- **Why c11x3.** The unseen code pool holds 24.4M tokens. ×3 needs 19.3M of them, so ×3 is the
+  highest dose the 50B stream supports.
+- **Exposure.** `plan.json` records `group_tokens`: every group's training tokens in the phase
+  under A's order and under C's order.
+
+```bash
+ANNEAL_QOS=polaris_idle python -m data_mixing.r2_anneal --experiment c06
+ANNEAL_QOS=polaris_idle python -m data_mixing.r2_anneal --experiment c11x3
+python -m data_mixing.r2_anneal --experiment c06 --dry-run   # preview the graph
+```
+
+Outputs:
+- **Prefixes.** The run prefixes are `r2_<experiment>_anneal_<plan id>`.
+- **`anneal.tsv`.** The report now lists every validation set of the cohort.
+  - `minus_A` compares with the TPP-50 A only where the two cohorts validate on the same set with
+    the same prefix. For c06 that means `all` and the groups, not the targets or clusters.
+  - `minus_A2` is empty for c11x3, which has no rerun of its own.
+- **Benchmarks (c06 only).** One standard-QoS GPU job (`data_mixing/r2_anneal_eval.sh`) runs after
+  the arms and scores each run's 27500 checkpoint. All results are paired with A2.
+  - `benchmark_small/scores.tsv` has the 12 small lm-eval tasks.
+  - `bench.tsv` has the `data_mixing/bench_bpb.py` scores on `BENCH_ITEMS`. `bench9`, `choice9` and
+    `acc9` are the means over the nine tasks that are not label tasks, as in regmix2.

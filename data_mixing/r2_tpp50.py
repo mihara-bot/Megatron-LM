@@ -74,13 +74,13 @@ def launch(plan, prefix, parent, env, queue, dry=False):
         after = submit(prefix.name + "_" + suite, cmd, evaluation, env, queue, ledger, after, dry)
 
 
-def collect(prefix, suite, tasks):
-    """Check the six full harness runs and publish per-task paired scores."""
+def collect(prefix, suite, tasks, arms=("A", "C-short", "C-long"), iterations=(DECAY, END)):
+    """Check the full harness runs of every arm and iteration and publish scores paired with the first arm."""
     root = prefix / ("benchmark_" + suite)
     results = []
-    for it in (DECAY, END):
+    for it in iterations:
         baseline = {}
-        for arm in ("A", "C-short", "C-long"):
+        for arm in arms:
             path = root / (prefix.name + "_" + arm) / f"pilot_iter{it}" / "results.json"
             raw = json.loads(path.read_text())
             metrics = flatten_metrics(raw["results"])
@@ -98,7 +98,7 @@ def collect(prefix, suite, tasks):
             if suite == "small":
                 scores["macro_average_12"] = ("equal_task_weight", sum(v[1] for v in scores.values()),
                                               mean(v[2] for v in scores.values()))
-            if arm == "A":
+            if arm == arms[0]:
                 baseline = scores
             for task, (metric, n, score) in scores.items():
                 if (metric, n) != baseline[task][:2]:
@@ -107,7 +107,7 @@ def collect(prefix, suite, tasks):
     tmp = root / "scores.tsv.tmp"
     with tmp.open("w") as f:
         writer = csv.writer(f, delimiter="\t", lineterminator="\n")
-        writer.writerow(("iteration", "arm", "task", "metric", "n", "score", "delta_vs_A"))
+        writer.writerow(("iteration", "arm", "task", "metric", "n", "score", "delta_vs_" + arms[0]))
         writer.writerows(results)
     tmp.replace(root / "scores.tsv")
 
