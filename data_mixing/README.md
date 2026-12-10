@@ -399,7 +399,8 @@ Lower is better.
 | R2 | 9920 | 2.031059 | 2.037258 | 2.010675 | 1.997206 | 2.011338 | -0.025920 | +0.000663 | -0.005536 |
 
 On the all-domain validation set at the final checkpoint, D's loss was 2.973918
-for R1 and 2.840805 for R2, respectively 0.000543 and 0.000222 above B.
+for R1 and 2.840805 for R2, respectively 0.000543 and 0.000222 above B. Both
+differences are within noise (see below).
 
 R2 downstream scores are percentages. The mean gives each of the first 12 tasks
 equal weight. The final column reports zero-shot MMLU high-school computer science
@@ -424,24 +425,70 @@ for A, 22 and 22 for E, 22 and 17 for B, and 21 and 19 for C.
 
 #### Interpretation
 
-- **Weighting helped on the spread schedule.** D had lower target loss than E at
-  all four checkpoints. After the common suffix, the reduction was 0.043066
-  nats/token for R1 and 0.025920 for R2.
-- **Spreading samples at double weight had a smaller, inconsistent effect.**
-  At the end of the intervention D trailed B on R1 and led B on R2. After the
-  suffix D led B by 0.005258 on R1 and trailed B by 0.000663 on R2. The final
-  interaction was negative for both models because spreading at unit weight
-  increased loss relative to A by 0.006521 on R1 and 0.006199 on R2.
-  C retained the lowest target loss on both models at both endpoints.
-- **Downstream results depended on the checkpoint and task.** R2-D's 12-task mean
-  moved from 0.12 percentage points below A at step 9760 to 0.56 points above
-  A at step 9920. BoolQ accounted for 0.46 points of that final mean difference.
-  On MMLU, D answered 24/100 questions correctly and A answered 25/100.
-  Replication across seeds would test how reproducible these differences are.
+Every arm ran once, so the noise floor has to come from the runs themselves.
+Two facts set it. First, the 38-document target set moves by up to 0.015
+nats/token between consecutive checkpoints of the same arm at constant LR.
+Second, E hardly changes the schedule. A already places target tokens in 876
+of 960 steps on R1 and 888 on R2, with a P95 gap of one step. E only lowers the
+per-step standard deviation of target tokens from about 1,480 to 780. E − A is
+therefore close to a null contrast. Over all 14 checkpoints of both models it
+has mean +0.0019 and standard deviation 0.0040. Treat paired target differences
+below about 0.008 nats/token as noise.
+
+Contrasts over all seven checkpoints of each model (target CE, nats/token):
+
+| Contrast | R1 range | R2 range | Mean of 14 | SD of 14 |
+|---|---:|---:|---:|---:|
+| E − A | −0.0067 to +0.0070 | −0.0030 to +0.0062 | +0.0019 | 0.0040 |
+| D − B | −0.0053 to +0.0067 | −0.0033 to +0.0087 | +0.0007 | 0.0043 |
+| (D − B) − (E − A) | −0.0118 to +0.0041 | −0.0064 to +0.0073 | −0.0012 | 0.0051 |
+
+Weighting and resampling contrasts by phase. The first two checkpoints are
+160 and 320 steps into the intervention:
+
+| Contrast | R1 5760 / 5920 | R1 6560 | R1 6720 | R2 8960 / 9120 | R2 9760 | R2 9920 |
+|---|---:|---:|---:|---:|---:|---:|
+| B − A | +0.0110 / +0.0034 | −0.0202 | −0.0313 | +0.0034 / +0.0058 | −0.0164 | −0.0204 |
+| D − E | +0.0091 / +0.0029 | −0.0161 | −0.0431 | +0.0054 / +0.0131 | −0.0187 | −0.0259 |
+| C − A | −0.0234 / −0.0497 | −0.0723 | −0.0580 | −0.0399 / −0.0431 | −0.0519 | −0.0339 |
+| C − B | −0.0344 / −0.0531 | −0.0521 | −0.0267 | −0.0433 / −0.0489 | −0.0354 | −0.0135 |
+
+- **Spreading had no detectable effect at unit or double weight.** E − A,
+  D − B and the interaction all stay within the noise floor. An earlier reading
+  took the negative final interaction as evidence for spreading at double
+  weight. It rested on the two final checkpoints, where E − A happened to be
+  +0.006 on both models. At the other checkpoints E − A ranges from −0.007 to
+  +0.007. With A already this uniform, these arms cannot test spreading.
+- **Doubling the target weight lowered target loss, but slowly.** B and D
+  trailed their unit-weight partners at the first two checkpoints in all four
+  comparisons, by 0.003 to 0.013. They led from 480 to 640 steps onward, by
+  0.016 to 0.020 at the end of the intervention.
+- **Fresh target documents beat reweighting.** C gives the target the same
+  effective share as B (0.32%) by adding new documents. It led B at every
+  checkpoint, by 0.032 to 0.059 during the intervention. C also doubles the
+  unique target tokens. The comparison is therefore new data against
+  reweighting the same data, not sampling against weighting at equal unique
+  data.
+- **The common suffix does not test retention.** It removes every
+  target-bearing block. A's target loss rose by 0.075 on R1 and 0.043 on R2
+  over its 160 steps while the all-domain loss kept falling. Differences after
+  the suffix measure forgetting while the target is withheld. The TPP-50
+  experiment below uses a natural suffix instead.
+- **No arm had a measurable cost outside the target.** All-domain and group
+  losses differ by less than 0.001 between arms, the same size as E − A on
+  those sets.
+- **Downstream scores carry no signal at this scale.** MMLU high-school
+  computer science has 100 questions, a binomial standard error of about four
+  questions near 25%, and every arm is near chance. R1-A scored 15/100 at step
+  6720. BoolQ fell from about 61% to 51% in every R2 arm during the 160 suffix
+  steps, so R2-D's 0.56-point lead in the 12-task mean reflects answer bias.
+  BoolQ contributes 0.46 points of it. CommonsenseQA is at chance (about 20%).
 
 The Polaris cohort directories in the commands above contain the source tables.
-`loss_deltas.tsv` records A/E/B/C, `D_comparisons.tsv` records the factorial
-contrasts, and `benchmark` and `benchmark_small` contain the harness scores.
+`loss_deltas.tsv` records A/E/B/C at every checkpoint, `D_comparisons.tsv`
+records the factorial contrasts, D's own trajectory is in its run's `pilot.log`,
+and `benchmark` and `benchmark_small` contain the harness scores. The A/E/B/C run
+directories (logs and checkpoints) have been removed. D's checkpoints remain.
 
 ## Llama R2 code sampling through TPP 50
 
@@ -494,3 +541,37 @@ EVAL_DATASETS="openai/openai_humaneval google-research-datasets/mbpp" EVAL_METRI
 Unweighted validation CE and paired differences at available checkpoints are in
 `target_large.tsv` and `target.tsv` under the run prefix. All three training arms
 must have validation on both endpoints before downstream evaluation.
+
+### Results (`r2_c11_tpp50_3d02fc976563`, seed 1234)
+
+All three arms finished on 2026-12-09. The table gives the difference from A in
+unweighted CE (nats/token) on `target_large` (1,503 documents, 1.0M tokens).
+C-short doubles code for the 960 steps 21041–22000; C-long doubles it for
+8801–22000. The LR decays from 22000.
+
+| Step | A | C-short − A | C-long − A |
+|---:|---:|---:|---:|
+| 21500 | 1.939092 | −0.0379 | −0.0825 |
+| 22000 | 1.937884 | −0.0624 | −0.0929 |
+| 22500 | 1.860504 | −0.0211 | −0.0463 |
+| 23500 | 1.787054 | −0.0107 | −0.0321 |
+| 25000 | 1.714757 | −0.0071 | −0.0252 |
+| 27500 | 1.639432 | −0.0060 | −0.0217 |
+
+- **The decay removes most of the lead built at constant LR.** C-short keeps
+  about 10% of its lead at 22000 (0.006 of 0.062) and C-long about 25% (0.022 of
+  0.093). A short intervention measured right after it ends, as in the
+  short experiments above, therefore overstates the lasting effect by roughly an
+  order of magnitude.
+- **Longer exposure lasts longer.** C-long's lead at 27500 is 3.6 times
+  C-short's. This experiment has no A rerun, so the noise at 27500 is
+  unmeasured. C-short's 0.006 is at the size of the short experiments' noise floor.
+- **The 38-document `target` set agrees at the end.** At 27500 it gives −0.0082
+  for C-short and −0.0208 for C-long. During the stable phase it is noisier than
+  `target_large`.
+- **No cost elsewhere.** At 27500 the all-domain loss differs from A by less
+  than 0.00004 for both arms.
+- **Downstream scores carry no signal.** HumanEval and MBPP pass@1 are at most
+  2/164 and 4/500 for every arm and checkpoint. C-long's 12-task mean at 27500
+  is 0.98 points below A, mostly from BoolQ (−5.0) and CommonsenseQA (−2.9),
+  the two answer-prior tasks.
