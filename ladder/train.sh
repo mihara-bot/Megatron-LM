@@ -32,6 +32,7 @@
 #   HEAD, MARGIN_D, MARGIN_REVERSE, HEAD_SCALE, SFN_WEIGHT
 #                 LM head + token margin, see ladder/configs/head.sh (default: plain head)
 #   LR, MBS, SEED, RUN (run directory name, default <CONFIG>_<OPT>_lr<LR><HEAD_TAG>), WANDB_PROJECT, VENV
+#   PRETRAIN_DATA_CACHE  GPT shuffle indices (default $OUT_ROOT/data_cache)
 #   NNODES, NODE_RANK, MASTER_ADDR, MASTER_PORT, GPUS_PER_NODE   (set by the launchers)
 #   DRY_RUN=1     print the plan and the command, launch nothing
 #   EVAL_ONLY=1   validate the run's last checkpoint (--skip-train): no training, nothing saved. For a run
@@ -80,6 +81,7 @@ MODE=${MODE:-stable}
 SEED=${SEED:-1234}
 RUN=${RUN:-${CONFIG}_${OPT}_lr${LR}${HEAD_TAG}}
 RUN_DIR=$OUT_ROOT/runs/$RUN
+PRETRAIN_DATA_CACHE=${PRETRAIN_DATA_CACHE:-$OUT_ROOT/data_cache}
 
 NNODES=${NNODES:-1}
 NODE_RANK=${NODE_RANK:-0}
@@ -231,7 +233,7 @@ read -r -a VALID_LIST <<< "$VALID_DATA"
 DATA_ARGS=(
     --train-data-path "${TRAIN_LIST[@]}"
     --valid-data-path "${VALID_LIST[@]}"
-    --data-cache-path "$OUT_ROOT/data_cache"
+    --data-cache-path "$PRETRAIN_DATA_CACHE"
     --tokenizer-type HuggingFaceTokenizer
     --tokenizer-model "$TOKENIZER"
     --tokenizer-hf-no-include-special-tokens
@@ -301,7 +303,7 @@ if [ "$NODE_RANK" = 0 ] && [ "${SKIP_TOKENIZER_CHECK:-0}" != 1 ]; then
         "${TRAIN_PREFIXES[@]}" "${VALID_LIST[@]}"
 fi
 
-mkdir -p "$RUN_DIR/tb" "$RUN_DIR/ckpt" "$OUT_ROOT/data_cache"
+mkdir -p "$RUN_DIR/tb" "$RUN_DIR/ckpt" "$PRETRAIN_DATA_CACHE"
 if [ "$NODE_RANK" = 0 ]; then
     printf '%q ' "${PRETRAIN[@]}" "${ARGS[@]}" > "$RUN_DIR/cmd_${TAG}_$(date +%Y%m%d-%H%M%S).sh"
 fi

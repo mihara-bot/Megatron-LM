@@ -27,11 +27,13 @@ TRANSFER = ("harp_multi", "grid_shortest_multi")
 TEMPS = ("0.4", "0.6", "0.8", "1", "1.2", "1.4")
 
 
-def model_name(pre, sft=None):
+def model_name(pre, sft=None, *, config="qwen3_r2", seed=None):
     def suffix(stage):
         return ("_rev" if stage[2] == "1" else "") + "_d" + stage[1]
 
-    name = "qwen3_r2_muon_lr2e-3_sfn" + suffix(pre)
+    name = config + "_muon_lr2e-3_sfn" + suffix(pre)
+    if seed is not None:
+        name += "_seed" + str(seed)
     return name if sft is None else name + "_tpp50_sft_" + TAG + "_B" + suffix(sft)
 
 
@@ -40,7 +42,8 @@ def environment():
     corpus = ROOT / "megatron_data/qwen3/climbmix_v1_m1"
     data = ROOT / "data"
     for key in ("MODE", "TPP", "STOP_TPP", "WANDB_PROJECT", "SKIP_TOKENIZER_CHECK",
-                "HF_DATASETS_CACHE", "SFT_EVAL_INTERVAL", "NUM_SAMPLES", "ALLOW_UNFINISHED_PRETRAIN"):
+                "HF_DATASETS_CACHE", "SFT_EVAL_INTERVAL", "NUM_SAMPLES", "ALLOW_UNFINISHED_PRETRAIN",
+                "SFT_SHUFFLE_SEED", "TPP50_ITER"):
         env.pop(key, None)
     env.update(CONFIG="qwen3_r2", LR="2e-3", SFT_LR="0.000666667", SFT_OPT="muon",
                TOKENIZER=str(ROOT / "tokenizers/qwen3"), DATA_ROOT=str(data),
@@ -58,17 +61,34 @@ def wrapped(body):
     return "srun -n1 ht-run bash -c " + shlex.quote('set -euo pipefail\nsource "$VENV/bin/activate"\n' + body)
 
 
+def fresh_grid_body(temperatures):
+    return ('for t in ' + ' '.join(temperatures) + '; do\n'
+            '  TASKS=grid_shortest_multi DATA_ROOT="$SOURCE_BUNDLE/fresh" TEMPERATURE="$t" '
+            'EVAL_ROOT="$EVAL_ROOT/fresh" bash ladder/sft/eval.sh\ndone')
+
+
+def evaluation_body(stage, fresh_temperatures=("0.6",)):
+    model = ('$OUT_ROOT/runs/$PRETRAIN_RUN/hf/tpp50_iter$(tracked_iter "$PRETRAIN_CKPT")'
+             if stage == "pretrained" else '$SFT_DIR/hf/iter_$(tracked_iter "$SFT_DIR/ckpt")')
+    return (f'bash ladder/margin/r2_matrix_stage.sh {stage}\nsource ladder/sft/common.sh\n'
+            f'export MODEL="{model}"\n'
+            'TASKS="harp_multi grid_shortest_multi" DATA_ROOT="$SFT_DATA_DIR/test" TEMPERATURE=0.6 '
+            'EVAL_ROOT="$EVAL_ROOT/test" bash ladder/sft/eval.sh\n' + fresh_grid_body(fresh_temperatures))
+
+
+CPU = ["-N1", "--ntasks=1", "--kill-on-invalid-dep=yes"]
+EVAL = [*CPU, "--gpus-per-node=1", "-c16", "--mem=128G", "--qos=polaris_idle", "-t", "48:00:00"]
+SFT = ["-N1", "--gpus-per-node=4", "-c64", "--mem=256G", "--qos=polaris_idle",
+       "--kill-on-invalid-dep=yes", "-t", "24:00:00", TRAIN_SCRIPT]
+DATA_JOB = ('python -m ladder.margin.prepare_qwen3_grid_sft\n'
+            'python ladder/sft/datasets_cache.py --root "$OUT_ROOT/hf_datasets_cache" '
+            '"$SFT_DATA_DIR/train.parquet" "$SFT_DATA_DIR/valid.parquet"')
+
+
 def jobs(pretrain_only=False):
     pre_resources = ["-N2", "--kill-on-invalid-dep=yes", "-t", "24:00:00", TRAIN_SCRIPT]
-    cpu = ["-N1", "--ntasks=1", "--kill-on-invalid-dep=yes"]
-    eval_res = [*cpu, "--gpus-per-node=1", "-c16", "--mem=128G", "--qos=polaris_idle", "-t", "48:00:00"]
-    sft_res = ["-N1", "--gpus-per-node=4", "-c64", "--mem=256G", "--qos=polaris_idle",
-               "--kill-on-invalid-dep=yes", "-t", "24:00:00", TRAIN_SCRIPT]
     if not pretrain_only:
-        data_job = ('python -m ladder.margin.prepare_qwen3_grid_sft\n'
-                    'python ladder/sft/datasets_cache.py --root "$OUT_ROOT/hf_datasets_cache" '
-                    '"$SFT_DATA_DIR/train.parquet" "$SFT_DATA_DIR/valid.parquet"')
-        yield "data", [], {}, [*cpu, "-c16", "--mem=128G", "-t", "06:00:00", "--wrap", wrapped(data_job)]
+        yield "data", [], {}, [*CPU, "-c16", "--mem=128G", "-t", "06:00:00", "--wrap", wrapped(DATA_JOB)]
 
     ends = []
     for pre in STAGES:
@@ -89,22 +109,12 @@ def jobs(pretrain_only=False):
                 pair = key + "-" + sft[0]
                 overrides.update(SFT_MARGIN_D=sft[1], SFT_MARGIN_REVERSE=sft[2])
                 train = "sft-" + pair
-                yield train, parent, dict(overrides, GPUS_PER_NODE="4", ENTRY="ladder/margin/r2_matrix_stage.sh"), sft_res
+                yield train, parent, dict(overrides, GPUS_PER_NODE="4", ENTRY="ladder/margin/r2_matrix_stage.sh"), SFT
                 parent, name, stage = [train], "eval-" + pair, "final"
-            body = 'bash ladder/margin/r2_matrix_stage.sh ' + stage + '\nsource ladder/sft/common.sh\n'
-            if sft is None:
-                body += 'export MODEL="$OUT_ROOT/runs/$PRETRAIN_RUN/hf/tpp50_iter27500"\n'
-            else:
-                body += 'export MODEL="$SFT_DIR/hf/iter_$(tracked_iter "$SFT_DIR/ckpt")"\n'
-            body += ('export TEMPERATURE=0.6\n'
-                     'TASKS="harp_multi grid_shortest_multi" DATA_ROOT="$SFT_DATA_DIR/test" '
-                     'EVAL_ROOT="$EVAL_ROOT/test" bash ladder/sft/eval.sh\n'
-                     'TASKS=grid_shortest_multi DATA_ROOT="$SOURCE_BUNDLE/fresh" '
-                     'EVAL_ROOT="$EVAL_ROOT/fresh" bash ladder/sft/eval.sh')
-            yield name, parent, overrides, [*eval_res, "--wrap", wrapped(body)]
+            yield name, parent, overrides, [*EVAL, "--wrap", wrapped(evaluation_body(stage))]
             ends.append(name)
     if not pretrain_only:
-        yield "plot", ends, {}, [*cpu, "-c8", "--mem=32G", "-t", "06:00:00", "--wrap",
+        yield "plot", ends, {}, [*CPU, "-c8", "--mem=32G", "-t", "06:00:00", "--wrap",
                                  wrapped("python -m ladder.margin.report_qwen3_r2_margin_matrix")]
 
 

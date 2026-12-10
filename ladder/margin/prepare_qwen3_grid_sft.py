@@ -21,7 +21,7 @@ def checksum(path):
     return digest.hexdigest()
 
 
-def prepare_split(source, dest, split, tokenizer, grid_pairs):
+def prepare_split(source, dest, split, tokenizer, grid_pairs, order_seed=None):
     stat_file = "stats.json" if split == "train" else "valid_stats.json"
     original = json.loads((source / stat_file).read_text())
     rows = base_epoch(source / (split + ".parquet"), original)
@@ -32,8 +32,9 @@ def prepare_split(source, dest, split, tokenizer, grid_pairs):
                          return_token_type_ids=False, verbose=False)["input_ids"]
 
     lengths, reasons, prefixes = sft.encode(prompts, responses, tokenize, original["seq_len"])
+    seed = original["seed"] if order_seed is None else order_seed
     orders, stats = sft.plan(lengths, reasons, prefixes, epochs=original["epochs"],
-                             seq_len=original["seq_len"], seed=original["seed"], dp_sizes=[4])
+                             seq_len=original["seq_len"], seed=seed, dp_sizes=[4])
     if split == "train":
         found = Counter(row for row, reason in zip(rows, reasons) if row in grid_pairs and not reason)
         if found != grid_pairs:
@@ -42,7 +43,7 @@ def prepare_split(source, dest, split, tokenizer, grid_pairs):
     sft.megatron_check(tokenizer.name_or_path, [rows[i] for i in indices],
                        [prefixes[i] for i in indices], tokenizer.eos_token_id)
     output = dest / (split + ".parquet")
-    if stats["examples"] == len(rows):
+    if stats["examples"] == len(rows) and seed == original["seed"]:
         # Parquets contain raw text. Keep every epoch, ID and position byte-for-byte identical.
         try:
             os.link((source / output.name).resolve(), output)
@@ -90,6 +91,10 @@ def main():
                       source_sha256={f: checksum(source / f) for f in
                                      ("train.parquet", "valid.parquet", "stats.json", "valid_stats.json")},
                       bundle_sha256=file_hash(bundle / "manifest.json"), excluded_harp_ids=sorted(removed))
+    train_seed = os.environ.get("SFT_SHUFFLE_SEED")
+    if train_seed is not None:
+        train_seed = int(train_seed)
+        provenance["train_shuffle_seed"] = train_seed
     if output.exists():
         if json.loads((output / "manifest.json").read_text()) != provenance:
             raise ValueError(f"Different inputs already materialized in {output}")
@@ -99,7 +104,7 @@ def main():
         dest = Path(tmp) / "data"
         dest.mkdir()
         for split in ("train", "valid"):
-            prepare_split(source, dest, split, tok, pairs)
+            prepare_split(source, dest, split, tok, pairs, train_seed if split == "train" else None)
         (dest / "test").mkdir()
         write_jsonl(dest / "test/harp_multi.jsonl", clean)
         shutil.copyfile(held / "test/grid_shortest_multi.jsonl", dest / "test/grid_shortest_multi.jsonl")

@@ -40,10 +40,10 @@ def write_table(path, rows):
         writer.writerows(rows)
 
 
-def plot(scores, dest):
+def plot(scores, dest, labels=None, title="Qwen3 R2 SFN"):
     import matplotlib.pyplot as plt
 
-    labels = [s[0] for s in STAGES]
+    labels = [s[0] for s in STAGES] if labels is None else labels
     panels = list(dict.fromkeys((r["split"], r["task"]) for r in scores))
     values = {(r["split"], r["task"], r["pretrain"], r["sft"]): r for r in scores}
     for metric in METRICS:
@@ -55,11 +55,11 @@ def plot(scores, dest):
                 for j, v in enumerate(row):
                     ax.text(j, i, f"{v:.1f}", ha="center", va="center",
                             color="white" if im.norm(v) > 0.65 else "black", fontsize=8)
-            ax.set(xticks=range(7), yticks=range(7), xticklabels=labels, yticklabels=labels,
+            ax.set(xticks=range(len(labels)), yticks=range(len(labels)), xticklabels=labels, yticklabels=labels,
                    xlabel="SFT margin", ylabel="Pretraining margin", title=f"{task} ({split})")
         for ax in list(axes.flat)[len(panels):]:
             ax.axis("off")
-        fig.suptitle(f"Qwen3 R2 SFN · {metric} (%)")
+        fig.suptitle(f"{title} · {metric} (%)")
         fig.savefig(dest / f"matrix_{metric}.pdf")
         plt.close(fig)
 

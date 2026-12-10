@@ -383,6 +383,66 @@ losses with the archived A/E/B scores. The interaction is `(D − B) − (E − 
 in nats per token. A negative value means spreading samples reduces loss more
 at double target weight than at unit weight.
 
+#### Short-experiment results with D
+
+Both D runs and their evaluations finished on 2026-12-10 (seed 1234). The first
+checkpoint for each model is the end of the 960-step intervention. The second
+follows 160 identical target-free steps at unit weight. The table reports unweighted
+cross-entropy in nats/token on the same 38 held-out code documents (23,222 tokens).
+Lower is better.
+
+| Model | Step | A (original) | E (spread) | B (weighted) | C (resampled) | D (spread + weighted) | D − E | D − B | Interaction |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| R1 | 6560 | 2.168662 | 2.168628 | 2.148438 | 2.096372 | 2.152515 | -0.016113 | +0.004077 | +0.004111 |
+| R1 | 6720 | 2.243418 | 2.249939 | 2.212131 | 2.185419 | 2.206873 | -0.043066 | -0.005258 | -0.011779 |
+| R2 | 9760 | 1.987881 | 1.986854 | 1.971454 | 1.936029 | 1.968202 | -0.018652 | -0.003252 | -0.002225 |
+| R2 | 9920 | 2.031059 | 2.037258 | 2.010675 | 1.997206 | 2.011338 | -0.025920 | +0.000663 | -0.005536 |
+
+On the all-domain validation set at the final checkpoint, D's loss was 2.973918
+for R1 and 2.840805 for R2, respectively 0.000543 and 0.000222 above B.
+
+R2 downstream scores are percentages. The mean gives each of the first 12 tasks
+equal weight. The final column reports zero-shot MMLU high-school computer science
+accuracy on 100 questions.
+
+| Step | Arm | HellaSwag | ARC-Easy | ARC-Challenge | PIQA | WinoGrande | OpenBookQA | SciQ | BoolQ | LAMBADA-OpenAI | COPA | SocialIQA | CommonsenseQA | 12-task mean | MMLU HS CS |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 9760 | A | 44.09 | 58.71 | 32.17 | 70.13 | 53.04 | 34.60 | 84.80 | 61.10 | 34.15 | 71.00 | 39.66 | 23.10 | 50.55 | 28.00 |
+| 9760 | E | 44.40 | 57.74 | 31.91 | 70.29 | 51.70 | 33.80 | 84.00 | 60.55 | 33.84 | 70.00 | 39.56 | 22.19 | 50.00 | 26.00 |
+| 9760 | B | 44.54 | 58.33 | 31.91 | 70.40 | 52.80 | 35.20 | 84.70 | 61.41 | 36.31 | 67.00 | 39.66 | 21.38 | 50.30 | 28.00 |
+| 9760 | C | 44.59 | 58.96 | 32.51 | 69.48 | 52.01 | 35.20 | 85.00 | 60.55 | 35.20 | 69.00 | 40.07 | 22.03 | 50.38 | 29.00 |
+| 9760 | D | 44.32 | 59.22 | 32.42 | 70.02 | 51.62 | 34.80 | 85.40 | 60.61 | 33.84 | 72.00 | 39.71 | 21.13 | 50.43 | 23.00 |
+| 9920 | A | 44.29 | 57.83 | 31.66 | 69.42 | 52.33 | 34.60 | 82.50 | 51.01 | 33.13 | 72.00 | 39.36 | 19.16 | 48.94 | 25.00 |
+| 9920 | E | 44.52 | 57.53 | 32.42 | 69.04 | 51.30 | 34.40 | 82.30 | 50.95 | 31.55 | 72.00 | 39.61 | 20.07 | 48.81 | 28.00 |
+| 9920 | B | 44.33 | 57.41 | 31.23 | 69.15 | 52.25 | 34.00 | 82.90 | 51.83 | 32.12 | 71.00 | 39.30 | 20.07 | 48.80 | 22.00 |
+| 9920 | C | 44.41 | 58.04 | 31.83 | 69.59 | 52.17 | 33.40 | 83.00 | 52.11 | 31.28 | 71.00 | 39.15 | 20.15 | 48.84 | 28.00 |
+| 9920 | D | 44.44 | 57.95 | 31.66 | 69.59 | 51.30 | 34.20 | 82.40 | 56.54 | 33.59 | 72.00 | 39.51 | 20.80 | 49.50 | 24.00 |
+
+On the same MMLU task, R1-D answered 29/100 questions correctly at step 6560
+and 23/100 at step 6720. At those checkpoints the other arms scored 22 and 15
+for A, 22 and 22 for E, 22 and 17 for B, and 21 and 19 for C.
+
+#### Interpretation
+
+- **Weighting helped on the spread schedule.** D had lower target loss than E at
+  all four checkpoints. After the common suffix, the reduction was 0.043066
+  nats/token for R1 and 0.025920 for R2.
+- **Spreading samples at double weight had a smaller, inconsistent effect.**
+  At the end of the intervention D trailed B on R1 and led B on R2. After the
+  suffix D led B by 0.005258 on R1 and trailed B by 0.000663 on R2. The final
+  interaction was negative for both models because spreading at unit weight
+  increased loss relative to A by 0.006521 on R1 and 0.006199 on R2.
+  C retained the lowest target loss on both models at both endpoints.
+- **Downstream results depended on the checkpoint and task.** R2-D's 12-task mean
+  moved from 0.12 percentage points below A at step 9760 to 0.56 points above
+  A at step 9920. BoolQ accounted for 0.46 points of that final mean difference.
+  On MMLU, D answered 24/100 questions correctly and A answered 25/100.
+  Replication across seeds would test how reproducible these differences are.
+
+The Polaris cohort directories in the commands above contain the source tables.
+`loss_deltas.tsv` records A/E/B/C, `D_comparisons.tsv` records the factorial
+contrasts, and `benchmark` and `benchmark_small` contain the harness scores.
+
 ## Llama R2 code sampling through TPP 50
 
 Use the Megatron environment in the experiment checkout on Polaris. Preview the

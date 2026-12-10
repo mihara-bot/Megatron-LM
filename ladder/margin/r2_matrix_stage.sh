@@ -21,7 +21,7 @@ case "$stage" in
         if [[ $stage == pretrained ]]; then
             export TARGET=pretrained
             it=$(tracked_iter "$PRETRAIN_CKPT")
-            [[ $it == 27500 ]] || { echo "Incomplete TPP50 checkpoint: $it"; exit 1; }
+            [[ $it == "${TPP50_ITER:-27500}" ]] || { echo "Incomplete TPP50 checkpoint: $it"; exit 1; }
             export MODEL="$OUT_ROOT/runs/$PRETRAIN_RUN/hf/tpp50_iter$it"
         else
             export TARGET=sft

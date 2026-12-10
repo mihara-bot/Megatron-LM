@@ -66,6 +66,15 @@ def test_retokenize_same_grid_rows(tmp_path, monkeypatch):
     new = json.loads((dest/"stats.json").read_text())
     assert new["rows_out"] == 9 and new["tokenizer"] == "toy-qwen"
     assert new["supervised_tokens_per_epoch"] == sum(len(txt)+1 for txt in responses)
+    shuffled = tmp_path / "new-seed"
+    shuffled.mkdir()
+    data.prepare_split(src, shuffled, "train", Tokenizer(), Counter(rows[:2]), order_seed=2345)
+    table = pq.read_table(shuffled / "train.parquet").to_pylist()
+    assert [(r["sample_id"], r["epoch"]) for r in table] == [
+        (i, epoch) for epoch in range(3) for i in sft.epoch_order(len(rows), 2345, epoch)
+    ]
+    assert [(r["prompt"], r["response"]) for r in table] == [rows[r["sample_id"]] for r in table]
+    assert json.loads((shuffled / "stats.json").read_text())["seed"] == 2345
     with pytest.raises(ValueError, match="grid demonstrations"):
         data.prepare_split(src, dest, "train", Tokenizer(), Counter([("missing","path")]))
 
