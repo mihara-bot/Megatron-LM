@@ -194,6 +194,61 @@ def test_main_token_stats_in_chunks(tmp_path, monkeypatch):
     assert "token_stats" not in row
 
 
+class Preempted(Exception):
+    pass
+
+
+def test_main_resume_after_preemption(tmp_path, monkeypatch):
+    pytest.importorskip("yaml")
+    vllm = types.ModuleType("vllm")
+    vllm.SamplingParams, vllm.__version__ = FakeSamplingParams, "fake"
+    transformers = types.ModuleType("transformers")
+    transformers.AutoTokenizer = SimpleNamespace(
+        from_pretrained=lambda path: (lambda text, add_special_tokens=False: {"input_ids": [len(text)]}))
+    monkeypatch.setitem(sys.modules, "vllm", vllm)
+    monkeypatch.setitem(sys.modules, "transformers", transformers)
+    data = tmp_path / "toy.jsonl"
+    data.write_text("".join(json.dumps({"question": "q" * (i + 1), "answer": "#### 1"}) + "\n" for i in range(5)))
+    config = tmp_path / "config.yaml"
+    config.write_text(json.dumps({"tasks": {"toy": {"path": "{data_root}/toy.jsonl", "problem_field": "question",
+                                                    "gold_field": "answer", "grader": "gsm8k", "max_new_tokens": 8}}}))
+    out = tmp_path / "out"
+    argv = ["--model", str(tmp_path), "--config", str(config), "--data-root", str(tmp_path), "--output-dir", str(out),
+            "--tasks", "toy", "--num-samples", "2", "--no-greedy", "--token-stats", "--resume", "--chunk-problems", "2"]
+
+    class Killed(FakeLLM):           # preempted during the second generate call
+        def generate(self, prompts, params, use_tqdm=False):
+            if len(FakeLLM.calls) == 1:
+                raise Preempted
+            return super().generate(prompts, params, use_tqdm)
+
+    FakeLLM.calls = []
+    vllm.LLM = Killed
+    with pytest.raises(Preempted):
+        eval_vllm.main(argv)
+    journal = out / "partial" / "toy.sampled.jsonl"
+    assert len(journal.read_text().splitlines()) == 2             # header + chunk 0
+    with open(journal, "a") as f:
+        f.write('{"lo": 2, "rows": [{"tas')                       # a job killed while writing chunk 2
+    FakeLLM.calls = []
+    vllm.LLM = FakeLLM
+    eval_vllm.main(argv)
+    assert [n for n, _ in FakeLLM.calls] == [2, 1]                # chunks 2 and 4 only
+    rows = [json.loads(line) for line in (out / "toy.jsonl").read_text().splitlines()]
+    assert [(r["index"], r["sample"]) for r in rows] == [(i, j) for i in range(5) for j in range(2)]
+    assert json.loads((out / "summary.json").read_text())["metrics"]["toy/num_problems"] == 5
+    assert not (out / "partial").exists()
+    # different settings (here the temperature) never reuse another run's chunks
+    FakeLLM.calls = []
+    vllm.LLM = Killed
+    with pytest.raises(Preempted):
+        eval_vllm.main(argv + ["--temperature", "1"])
+    FakeLLM.calls = []
+    vllm.LLM = FakeLLM
+    eval_vllm.main(argv + ["--temperature", "0.5"])
+    assert [n for n, _ in FakeLLM.calls] == [2, 2, 1]
+
+
 def test_gsm8k_train_tasks():
     pytest.importorskip("yaml")
     cfg = eval_vllm.load_config(str(REPO / "ladder/sft/eval/math_passk.yaml"), "/data")
@@ -396,7 +451,7 @@ def test_stage_script_dry_run(tmp_path):
                                                     "--temperature", "--top-p", "--seed", "--output-dir")}
         assert flags == {"--model": "/m", "--tasks": task, "--num-samples": "64", "--max-problems": "1024",
                          "--temperature": "1", "--top-p": "1", "--seed": "1234", "--output-dir": f"{out}/{task}"}
-        assert "--token-stats" in cmd and "--no-greedy" in cmd
+        assert "--token-stats" in cmd and "--no-greedy" in cmd and "--resume" in cmd
     assert "--max-total-tokens" not in gsm and cd[cd.index("--max-total-tokens") + 1] == "512"
     env["FORCE"] = "1"
     text = subprocess.check_output(["bash", "ladder/rl/zero_phase0_stage.sh"], cwd=REPO, env=env, text=True)

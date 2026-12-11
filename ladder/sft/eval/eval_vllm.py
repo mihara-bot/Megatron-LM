@@ -27,12 +27,20 @@ signed logit margin in TOKEN_STAT_MARGINS, the sum, sum of squares and fork-toke
 1 / (1 - p + p e^-m). The probabilities are the model's own (vLLM returns them before temperature / top-p), i.e.
 what GRPO's old-policy log-probabilities are at sampling temperature 1. Generation then runs in chunks of
 --chunk-problems problems to bound the memory the per-token log-probabilities take.
+
+--resume (for preemptible jobs) also generates in chunks and appends each finished chunk's records to
+<output-dir>/partial/<task>.<greedy|sampled>.jsonl, after a header with the settings (model, sampling, the prompts'
+token digest, chunk size). A restart with the same settings reuses those chunks and generates only the rest; other
+settings start over. The partial directory is removed once the outputs are written. Resumed chunks are sampled
+from a fresh vLLM random stream, so a resumed run equals an uninterrupted one in distribution, not sample by sample.
 """
 
 import argparse
+import hashlib
 import json
 import math
 import os
+import shutil
 import sys
 import time
 from dataclasses import dataclass
@@ -114,6 +122,43 @@ def token_stat_metrics(rows: Sequence[Mapping[str, Any]], margins: Sequence[floa
             out[f"{prefix}margin_weight_fork_over_confident_{margin_key(m)}"] = (
                 (w_fork / fork) / ((w_sum - w_fork) / (n - fork)))
     return out
+
+
+class ChunkJournal:
+    """--resume: the graded records of finished generate chunks (module docstring), keyed by first problem index."""
+
+    def __init__(self, path: str, settings: Mapping[str, Any]):
+        self.path = path
+        self.done: Dict[int, List[Dict[str, Any]]] = {}
+        header = json.dumps({"settings": settings}, sort_keys=True)
+        kept = []
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                lines = f.read().split("\n")
+            if lines[0] == header:
+                for line in lines[1:]:
+                    try:
+                        record = json.loads(line)
+                    except ValueError:
+                        break   # the line a killed job was writing, and anything after it
+                    self.done[int(record["lo"])] = record["rows"]
+                    kept.append(line)
+        # Rewrite header + intact chunks atomically, so appends never follow a cut line.
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write("\n".join([header, *kept]) + "\n")
+        os.replace(tmp, path)
+
+    def add(self, lo: int, rows: Sequence[Mapping[str, Any]]) -> None:
+        with open(self.path, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"lo": lo, "rows": list(rows)}, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+
+
+def prompt_digest(prompts: Sequence[Mapping[str, Any]]) -> str:
+    return hashlib.sha256(json.dumps([p["prompt_token_ids"] for p in prompts]).encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -375,7 +420,9 @@ def main(argv=None) -> None:
     parser.add_argument("--token-stats", action="store_true",
                         help="per-token log-probability statistics of the sampled completions (module docstring)")
     parser.add_argument("--chunk-problems", type=int, default=64,
-                        help="with --token-stats: problems per vLLM generate call")
+                        help="with --token-stats or --resume: problems per vLLM generate call")
+    parser.add_argument("--resume", action="store_true",
+                        help="keep finished chunks under <output-dir>/partial and reuse them after a restart")
     parser.add_argument("--no-greedy", action="store_true")
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--tensor-parallel-size", type=int, default=1)
@@ -448,17 +495,33 @@ def main(argv=None) -> None:
                     if limit < 1:
                         raise ValueError(f"{task.name}: prompt exhausts the {args.max_total_tokens}-token budget")
                     params.append(SamplingParams(**sampling, max_tokens=limit, stop=stop))
-            chunk = args.chunk_problems if with_stats else max(len(prompts), 1)
+            chunk = args.chunk_problems if (with_stats or args.resume) else max(len(prompts), 1)
+            journal = None
+            if args.resume:
+                run = "greedy" if first_sample < 0 else "sampled"
+                settings = {"model": os.path.abspath(args.model), "task": task.name, "run": run,
+                            "sampling": sampling, "max_new_tokens": task.max_new_tokens, "stop": stop,
+                            "max_total_tokens": args.max_total_tokens, "seed": seed, "chunk": chunk,
+                            "token_stats": with_stats, "prompts": prompt_digest(prompts)}
+                journal = ChunkJournal(os.path.join(args.output_dir, "partial", f"{task.name}.{run}.jsonl"), settings)
+                if journal.done:
+                    print(f"[eval] {task.name} {run}: reusing {len(journal.done)} finished chunks", flush=True)
             for lo in range(0, len(prompts), chunk):
+                if journal is not None and lo in journal.done:
+                    results.extend(journal.done[lo])
+                    continue
                 chunk_params = params[lo:lo + chunk] if isinstance(params, list) else params
                 outputs = llm.generate(prompts[lo:lo + chunk], chunk_params, use_tqdm=False)
+                rows = []
                 for problem, out in zip(task_problems[lo:lo + chunk], outputs):
                     for j, comp in enumerate(out.outputs):
                         sample = -1 if first_sample < 0 else j
                         stats = token_stats(sampled_logprobs(comp.token_ids, comp.logprobs)) if with_stats else None
-                        results.append(grade_completion(task, problem, sample, comp.text, len(comp.token_ids),
-                                                        comp.finish_reason, getattr(comp, "stop_reason", None),
-                                                        stats))
+                        rows.append(grade_completion(task, problem, sample, comp.text, len(comp.token_ids),
+                                                     comp.finish_reason, getattr(comp, "stop_reason", None), stats))
+                results.extend(rows)
+                if journal is not None:
+                    journal.add(lo, rows)
             kind = "greedy" if first_sample < 0 else f"{num_samples} samples"
             print(f"[eval] {task.name} {kind}: {len(task_problems)} problems, {time.time() - t0:.0f}s", flush=True)
 
@@ -484,6 +547,8 @@ def main(argv=None) -> None:
         summary.update(token_stats_margins=list(TOKEN_STAT_MARGINS), fork_prob=GRPO_FORK_PROB)
     with open(os.path.join(args.output_dir, "summary.json"), "w") as f:
         json.dump(summary, f, indent=2)
+    if args.resume:
+        shutil.rmtree(os.path.join(args.output_dir, "partial"), ignore_errors=True)
     for key in sorted(metrics):
         print(f"{key}: {metrics[key]:.4f}")
     print(f"wrote {args.output_dir}")

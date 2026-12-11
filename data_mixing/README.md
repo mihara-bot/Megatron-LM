@@ -712,3 +712,94 @@ Outputs:
   - `benchmark_small/scores.tsv` has the 12 small lm-eval tasks.
   - `bench.tsv` has the `data_mixing/bench_bpb.py` scores on `BENCH_ITEMS`. `bench9`, `choice9` and
     `acc9` are the means over the nine tasks that are not label tasks, as in regmix2.
+
+### Results: c06-research ×2 (`r2_c06_anneal_4515ec847c77`, seed 1234)
+
+All four runs, the report and the benchmark job finished on 2026-12-11 on idle QoS.
+
+- **Exposure.** In this phase A trains on 0.702B c06 tokens, 12.2% of the 5.77B-token phase.
+  - The C arms add the same number again in 171,354 blocks. C-fresh's blocks come from 1,273,231 unseen documents. That raises c06 to 24.3%.
+  - Every other group loses about 14% of its tokens, siblings c07, c09 and c16 included (`group_tokens`).
+  - B keeps every block and weights the rest of the data by 0.861.
+- **Validation sets.** `target_large` has 1,798 documents (1.0M tokens) and `target` has 806 (0.49M).
+
+The table gives the difference from A2 in unweighted CE, as `target_large` / group mean:
+
+| Step | A2 `target_large` | A2 group mean | B − A2 | C-rep − A2 | C-fresh − A2 |
+|---:|---:|---:|---:|---:|---:|
+| 22500 | 2.625948 | 2.681474 | −0.0029 / +0.0086 | +0.0026 / +0.0156 | −0.0227 / +0.0028 |
+| 23000 | 2.601650 | 2.658439 | −0.0079 / +0.0103 | −0.0028 / +0.0179 | −0.0268 / +0.0046 |
+| 24000 | 2.567244 | 2.623286 | −0.0130 / +0.0096 | −0.0088 / +0.0161 | −0.0326 / +0.0048 |
+| 25000 | 2.539582 | 2.594619 | −0.0174 / +0.0099 | −0.0140 / +0.0157 | −0.0347 / +0.0050 |
+| 26000 | 2.513651 | 2.570332 | −0.0206 / +0.0097 | −0.0174 / +0.0145 | −0.0353 / +0.0051 |
+| 27500 | 2.489584 | 2.545903 | −0.0237 / +0.0092 | −0.0213 / +0.0132 | −0.0364 / +0.0051 |
+
+- **The target gains, but by less than code did.**
+  - At 27500, C-fresh is −0.036 on `target_large`, B −0.024 and C-rep −0.021. The 806-document `target` set agrees: −0.035, −0.022 and −0.019.
+  - Code at the same factor gained −0.055.
+  - B and C-rep are still falling at 27500, by 0.0017 and 0.0023 over the last 1000 steps.
+- **Every other cluster pays.**
+  - All 19 other clusters end worse than A2 in all three arms.
+  - The order is the same on every cluster: C-fresh pays least, then B, then C-rep.
+  - C-fresh's cost ranges from +0.0022 (c09) to +0.0105 (c13), with a median of +0.0068.
+  - The games_arts clusters (8, 13–15) pay the most, +0.0075 to +0.0105. The computing clusters (11, 18) pay less, +0.0036 and +0.0037.
+  - Among the siblings, c09 pays the least of any cluster, c16 is below the median (+0.0044) and c07 is at it (+0.0068). Transfer within the group is therefore uneven.
+  - The cost is set by 23000 and then stays flat for C-fresh and B. C-rep's cost falls from +0.018 at 23000 to +0.013.
+  - On the shared sets (`all` and the groups), A2 stays within 0.0014 of A at every checkpoint.
+- **Weights beat repeated samples here, the reverse of code.**
+  - B ends 0.0024 below C-rep on `target_large` and 0.004 below it on the group mean.
+  - C-rep replaces 14% of the phase's unique background blocks with repeats. B keeps all of them, at weight 0.86.
+  - For code the displaced share was 0.17%, so only the advantage of extra samples showed.
+  - All of this comes from one seed.
+- **Fresh data wins on both sides.** C-fresh has the largest target gain and the smallest cost on every cluster.
+- **Benchmarks move a little, mostly through sciq.** The differences from A2 at 27500 are:
+
+  | Metric | A2 | B | C-fresh | C-rep |
+  |---|---:|---:|---:|---:|
+  | bench9 | 1.0771 | −0.0092 | −0.0105 | −0.0084 |
+  | choice9 | 1.0184 | −0.0019 | −0.0031 | −0.0027 |
+  | acc9 | 0.5739 | −0.0011 | +0.0036 | −0.0005 |
+  | lm-eval macro (12 tasks), pp | 54.12 | −0.03 | +0.23 | +0.07 |
+
+  - sciq's bpb alone falls by 0.051, 0.071 and 0.051, which accounts for 60–75% of the bench9 change.
+  - In lm-eval, sciq gains 0.8–1.6 pp and hellaswag (10,042 items) loses 0.7–0.9 pp in all three arms. The other tasks have mixed signs.
+  - A and A2 differ only by GPU nondeterminism, and their lm-eval scores still differ by up to 0.7 pp on single tasks (winogrande, commonsense_qa) and by 0.07 pp on the macro.
+  - The seed noise of these scores at R2 has not been measured, so none of the accuracy changes is established.
+  - The direction matches regmix2: more science helps the benchmark objectives and hurts the validation loss.
+
+### Results: code ×3 (`r2_c11x3_anneal_5ef641282e4b`, seed 1234)
+
+C-fresh ×3 and its report finished on 2026-12-11. The run was preempted once, during the eval
+at 25000, so that checkpoint has no validation. It adds 4,723 blocks (19.35M tokens from 28,664
+unseen code documents), which puts code at 0.50% of the phase. It validates on the duration
+plan's sets, so its numbers compare directly with the ×2 table above. A is 1.639432 at 27500.
+
+| Step | ×2 C-fresh − A | ×3 C-fresh − A | ×3 / ×2 |
+|---:|---:|---:|---:|
+| 22500 | −0.0359 | −0.0677 | 1.89 |
+| 23000 | −0.0438 | −0.0820 | 1.87 |
+| 24000 | −0.0528 | −0.0847 | 1.60 |
+| 24500 | −0.0567 | −0.0903 | 1.59 |
+| 26000 | −0.0538 | −0.0875 | 1.63 |
+| 27500 | −0.0547 | −0.0886 | 1.62 |
+
+- **The gain grows with the log of the share.**
+  - At 27500, ×2 gives −0.0547 (−0.079 per nat of ln 2) and ×3 gives −0.0886 (−0.081 per nat of ln 3).
+  - With A at 0, the three factors fit −0.08·ln(factor).
+  - The second 9.67M fresh tokens add −0.034, 62% of what the first 9.67M added.
+- **The share sets the level, not the number of tokens added.**
+  - Both doses reach about 96% of their final gain by 24000 and then stay flat. ×3 stays between −0.085 and −0.090.
+  - The extra tokens arrive at a constant rate, so the decay-phase loss follows the current share rather than accumulating.
+- **No cost at ×3.**
+  - At every checkpoint, `all` and the group mean stay within 0.0004 of A.
+  - The computing group, which contains c11, ends at −0.0031.
+  - The other seven groups stay between −0.0004 and +0.0011. The largest value is the 0.5M-token consumer set at 23000, where eval jitter is 0.005–0.01.
+  - Code at 0.5% displaces too little data to show a cost.
+- **The 38-document `target` set agrees.** It gives −0.0900 at 27500, against −0.0531 for ×2.
+
+### What the three decay experiments show together
+
+- **New documents are the best way to raise a domain's share during the decay.** C-fresh had the largest gain for both domains and, for c06, the smallest cost on every other cluster.
+- **The gain per doubling depends on the domain.** At ×2 the gain was −0.055 for code (0.17% of the data) and −0.036 for c06-research (12%). For code, the gain follows ln(share) up to ×3.
+- **Whether repeats beat weights depends on the dose.** For a small domain, repeat it as extra samples. For a large one, weight it, because repeats displace unique background data. Each comparison rests on one seed.
+- **Doubling a large domain has a measurable price.** For c06, the group mean rises by 0.005 with fresh data, 0.009 with weights and 0.013 with repeats. The noise floor is about 0.001. In return, bench9 improves by about 0.01, mostly through sciq.

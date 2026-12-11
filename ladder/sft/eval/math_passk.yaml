@@ -132,7 +132,7 @@ tasks:
     # The same problems after two worked examples (written for this file, not from GSM8K) that show the boxed
     # answer, the base-model prompt in the style of the countdown task
     <<: *gsm8k_train_task
-    prompt_template: |
+    prompt_template: &gsm8k_fewshot_prompt |
       Solve the following math problem. Make sure to put the answer (and only answer) inside \boxed{}.
 
       Problem:
@@ -158,6 +158,17 @@ tasks:
       {problem}
 
       Solution:
+  gsm8k_fewshot:
+    # The GSM8K test set with the same two worked examples and stop: zero-RL evaluation (ladder/rl/run_zero_rl.py)
+    default: false
+    path: "{data_root}/gsm8k/main/test-00000-of-00001.parquet"
+    expected_size: 1319
+    problem_field: question
+    gold_field: answer
+    grader: gsm8k
+    max_new_tokens: 512
+    stop: ["\nProblem:"]
+    prompt_template: *gsm8k_fewshot_prompt
 
 sampling:
   temperature: 0.6
