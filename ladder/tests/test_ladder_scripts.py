@@ -187,6 +187,30 @@ def test_train_eval_only(tmp_path):
     assert res.returncode != 0 and "no checkpoint" in res.stderr
 
 
+def test_train_fork_and_phase_plan(tmp_path):
+    """FORK_CKPT / FORK_ITER: a stable run's first start loads another run's checkpoint at that iteration, on its own
+    schedule, and later starts resume its own; PHASE_PLAN: data_mixing.pretrain_phase instead of pretrain_gpt.py.
+    Both are for MODE=stable only (data_mixing/mix_sweep.sh "fork" and "decay_groups")."""
+    parent, own = tmp_path / "runs/p/ckpt/main", tmp_path / "runs/f/ckpt/main"
+    fork = dict(OPT="muon", RUN="f", FORK_CKPT=parent, FORK_ITER=5600)
+    cmd = train_cmd("llama3_mix_r1", tmp_path, **fork)
+    assert arg(cmd, "--load", str) == str(parent) and arg(cmd, "--ckpt-step") == 5600 and "--exit-on-missing-checkpoint" in cmd
+    assert arg(cmd, "--save", str) == str(own) and arg(cmd, "--train-iters") == 7000 and cmd[0] == "pretrain_gpt.py"
+    assert "--override-opt-param-scheduler" not in cmd and "--exit-interval" not in cmd
+    own.mkdir(parents=True)
+    (own / "latest_checkpointed_iteration.txt").write_text("6000")
+    cmd = train_cmd("llama3_mix_r1", tmp_path, **fork)
+    assert arg(cmd, "--load", str) == str(own) and "--ckpt-step" not in cmd
+    full = {**os.environ, **FAKE_ENV, "OUT_ROOT": str(tmp_path), "CONFIG": "llama3_mix_r1", "RUN": "g",
+            "FORK_CKPT": str(parent), "FORK_ITER": "5600"}
+    res = subprocess.run(["bash", "ladder/train.sh"], cwd=REPO, env=full, capture_output=True, text=True)
+    assert res.returncode != 0 and "no checkpoint at iteration 5600" in res.stderr
+    cmd = train_cmd("llama3_mix_r1", tmp_path, OPT="muon", PHASE_PLAN="/x/plan.json")
+    assert cmd[:2] == ["-m", "data_mixing.pretrain_phase"]
+    res = train_run("llama3_r1", tmp_path, MODE="branch", TPP=20, PHASE_PLAN="/x/plan.json")
+    assert res.returncode != 0 and "MODE=stable only" in res.stderr
+
+
 def test_train_rejects_unknown_branch(tmp_path):
     full = {**os.environ, **FAKE_ENV, "OUT_ROOT": str(tmp_path), "CONFIG": "llama3_r1", "DRY_RUN": "1",
             "MODE": "branch", "TPP": "30"}

@@ -1,6 +1,6 @@
 """The validation objective of data-mixing runs, from their training logs.
 
-    python data_mixing/objective.py --pool DIR LOG [LOG ...] [--iteration N] [--json out.json]
+    python data_mixing/objective.py --pool DIR LOG [LOG ...] [--iteration N] [--json out.json] [--bench NAME]
 
 DIR is the local pool the runs trained on (its VALID_SETS gives every run one loss per topic group). Per run, at
 the last evaluation that has all validation sets (or at --iteration):
@@ -13,9 +13,14 @@ the last evaluation that has all validation sets (or at --iteration):
            without the label tasks (boolq, commonsense_qa: one-token labels, whose bpb is mostly the label prior)
   choice   mean over the lm-eval tasks of -log(the gold answer's share of the choices), a choice weighing
            exp(log-likelihood per byte)
-bench and choice come from <run dir>/bench.json (the run directory is in the log's "== run" line); empty for runs
-without one, or with one from before bench.json version 2 (data_mixing/bench_rescore.sh scores those again).
-Lower is better everywhere. Logs of one run (a resumed job) are merged. Stdlib only.
+  choice9  the same without the label tasks (the 9 tasks of "bench" for the small task set): the label tasks'
+           choice is mostly the letter prior (commonsense_qa) and noise
+  acc9     mean accuracy (lm-eval's acc) over the same tasks; higher is better, unlike every other column
+  acc      bench.json's mean accuracy over every task with choices, label tasks included
+bench, choice, choice9, acc9 and acc come from <run dir>/bench.json (the run directory is in the log's "== run"
+line), or another file there (--bench, e.g. bench_all.json from data_mixing/bench_rescore.sh BENCH_NAME=...); empty
+for runs without one, or with one from before bench.json version 2 (data_mixing/bench_rescore.sh scores those again).
+Lower is better except acc9 / acc. Logs of one run (a resumed job) are merged. Stdlib only.
 """
 
 from __future__ import annotations
@@ -64,12 +69,17 @@ def parse_log(path: str) -> Tuple[Optional[Tuple[str, str]], Dict[int, Dict[str,
     return run, losses, run_dir
 
 
-def read_bench(run_dir: str) -> Dict[str, Any]:
-    """{"bench", "choice": the summary scores or None, "bench_tasks": {task: bpb}, "choice_tasks": {task: choice_nll},
-    "bench_items": sha256 of the items scored, "bench_version": of bench.json, None without one}"""
-    path = os.path.join(run_dir, "bench.json")
-    out = {"bench": None, "choice": None, "bench_tasks": {}, "choice_tasks": {}, "bench_items": None,
-           "bench_version": None}
+def mean(xs: List[float]) -> Optional[float]:
+    return sum(xs) / len(xs) if xs else None
+
+
+def read_bench(run_dir: str, name: str = "bench.json") -> Dict[str, Any]:
+    """{"bench", "choice", "choice9", "acc9", "acc": the summary scores or None, "bench_tasks": {task: bpb},
+    "choice_tasks": {task: choice_nll}, "acc_tasks": {task: acc}, "bench_items": sha256 of the items scored,
+    "bench_version": of the file, None without one}"""
+    path = os.path.join(run_dir, name)
+    out = {"bench": None, "choice": None, "choice9": None, "acc9": None, "acc": None, "bench_tasks": {},
+           "choice_tasks": {}, "acc_tasks": {}, "bench_items": None, "bench_version": None}
     if not run_dir or not os.path.isfile(path):
         return out
     with open(path, encoding="utf-8") as f:
@@ -77,9 +87,16 @@ def read_bench(run_dir: str) -> Dict[str, Any]:
     out["bench_version"] = b.get("version", 1)
     if out["bench_version"] != BENCH_VERSION:   # another definition of "bench": not comparable
         return out
+    tasks = b["tasks"]
+    core = [t for t, d in tasks.items() if "choice_nll" in d and not d.get("label", False)]
+    accs = [tasks[t].get("acc") for t in core]
     return {**out, "bench": b["bench"], "choice": b["choice"], "bench_items": b["items_sha256"],
-            "bench_tasks": {t: d["bpb"] for t, d in b["tasks"].items()},
-            "choice_tasks": {t: d["choice_nll"] for t, d in b["tasks"].items() if "choice_nll" in d}}
+            "choice9": mean([tasks[t]["choice_nll"] for t in core]),
+            "acc9": mean(accs) if None not in accs else None,
+            "acc": b.get("acc"),
+            "bench_tasks": {t: d["bpb"] for t, d in tasks.items()},
+            "choice_tasks": {t: d["choice_nll"] for t, d in tasks.items() if "choice_nll" in d},
+            "acc_tasks": {t: d["acc"] for t, d in tasks.items() if "acc" in d}}
 
 
 def objective(losses: Dict[str, float], groups: Dict[str, Tuple[int, float]]) -> Dict[str, float]:
@@ -96,6 +113,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     p.add_argument("logs", nargs="+")
     p.add_argument("--iteration", type=int, default=None)
     p.add_argument("--json", default="", help="also write the table, with every group loss, as JSON")
+    p.add_argument("--bench", default="bench.json", help="the benchmark scores' file in every run directory")
     args = p.parse_args(argv)
 
     groups = read_pool(args.pool)
@@ -117,7 +135,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             continue
         it = max(done)
         rows.append({"run": run, "tag": tag, "iteration": it, **objective(by_iter[it], groups), "groups": by_iter[it],
-                     **read_bench(dirs[(run, tag)])})
+                     **read_bench(dirs[(run, tag)], args.bench)})
     rows.sort(key=lambda r: r["group"])
     shas = {r["bench_items"] for r in rows if r["bench"] is not None}
     if len(shas) > 1:
@@ -127,11 +145,12 @@ def main(argv: Optional[List[str]] = None) -> None:
     if old:
         print(f"warning: {len(old)} runs have a bench.json of another version (not shown; data_mixing/bench_rescore.sh "
               f"scores them again): {' '.join(old[:5])}{' ...' if len(old) > 5 else ''}", file=sys.stderr)
-    print(f"{'run':44} {'tag':6} {'iter':>7} {'group':>8} {'cluster':>8} {'bpb':>8} {'all':>8} {'bench':>8} {'choice':>8}")
+    print(f"{'run':44} {'tag':6} {'iter':>7} {'group':>8} {'cluster':>8} {'bpb':>8} {'all':>8} {'bench':>8} {'choice':>8} "
+          f"{'choice9':>8} {'acc9':>8}")
     for r in rows:
-        bench, choice = (f"{r[k]:8.4f}" if r[k] is not None else f"{'-':>8}" for k in ("bench", "choice"))
+        extra = " ".join(f"{r[k]:8.4f}" if r[k] is not None else f"{'-':>8}" for k in ("bench", "choice", "choice9", "acc9"))
         print(f"{r['run'][:44]:44} {r['tag']:6} {r['iteration']:7d} {r['group']:8.4f} {r['cluster']:8.4f} {r['bpb']:8.4f} "
-              f"{r['all']:8.4f} {bench} {choice}")
+              f"{r['all']:8.4f} {extra}")
     if args.json:
         with open(args.json, "w", encoding="utf-8") as f:
             json.dump(rows, f, indent=1)

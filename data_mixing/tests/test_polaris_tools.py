@@ -11,6 +11,7 @@ import contextlib
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -184,7 +185,7 @@ def test_pool_weights():
             pool_weights.main(args + ["5e9"])
             raise AssertionError("5 passes accepted")
         except SystemExit as e:
-            assert "cluster 5 (business) 5.0x" in str(e)
+            assert "cluster 5 (business) 5.00x" in str(e)
 
 
 def test_objective():
@@ -232,6 +233,17 @@ def test_objective():
         assert rows["A"]["choice"] == 0.75 and rows["A"]["choice_tasks"] == {"t1": 0.5}
         assert rows["B"]["bench"] is None and rows["B"]["choice"] is None and rows["B"]["bench_version"] == 1
         assert "1 runs have a bench.json of another version" in err.getvalue() and "bench_rescore.sh" in err.getvalue()
+        assert rows["A"]["choice9"] == 0.5 and rows["A"]["acc9"] is None and rows["A"]["acc"] is None   # no acc in it
+        # another items file's scores, kept apart (bench_rescore.sh BENCH_NAME): the label task leaves choice9 / acc9
+        _write(Path(d) / "runs/A/bench_all.json", json.dumps({
+            "version": 2, "bench": 1.0, "choice": 0.8, "acc": 0.5, "items_sha256": "t",
+            "tasks": {"t1": {"bpb": 1.0, "choice_nll": 0.4, "acc": 0.5, "label": False},
+                      "t2": {"bpb": 2.0, "choice_nll": 1.4, "acc": 0.3, "label": True},
+                      "t3": {"bpb": 1.0, "choice_nll": 0.6, "acc": 0.7, "label": False}}}).encode())
+        objective.main(["--pool", str(pool), a, a2, b, "--json", str(out), "--bench", "bench_all.json"])
+        r = {r["run"]: r for r in json.loads(out.read_text())}["A"]
+        assert r["bench"] == 1.0 and abs(r["choice9"] - 0.5) < 1e-12 and abs(r["acc9"] - 0.6) < 1e-12 and r["acc"] == 0.5
+        assert r["acc_tasks"] == {"t1": 0.5, "t2": 0.3, "t3": 0.7} and r["bench_items"] == "t"
 
 
 def test_mix_sweep_task():
@@ -240,7 +252,8 @@ def test_mix_sweep_task():
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
         (root / "data_mixing").mkdir()
-        shutil.copy(HERE.parent / "mix_sweep.sh", root / "data_mixing")
+        for f in ("mix_sweep.sh", "mix_list.py"):
+            shutil.copy(HERE.parent / f, root / "data_mixing")
         _write(root / "bin/python", f'#!/bin/bash\nexec "{sys.executable}" "$@"\n'.encode())
         os.chmod(root / "bin/python", 0o755)
         _write(root / "data_mixing/pool_weights.py", b"""import sys
@@ -378,6 +391,8 @@ def test_bench_rescore():
         assert len(rescore(DRY_RUN="1", FORCE="1").splitlines()) == 1 + 4
         assert rescore(str(runs / "B"), DRY_RUN="1").startswith("0 runs")
         assert not list((root / "logs").glob("bench_rescore_*.txt"))           # a dry run keeps no list
+        # other items into another file (BENCH_NAME): no run has that file yet
+        assert len(rescore(DRY_RUN="1", BENCH_NAME="bench_all.json").splitlines()) == 1 + 4
         rescore(JOBS="2")
         jobs = (root / "sbatch.log").read_text().splitlines()
         lst = next((root / "logs").glob("bench_rescore_*.txt"))
@@ -395,6 +410,13 @@ open(a[a.index("--out") + 1], "w").write(json.dumps(a))
         assert json.loads((runs / "C/bench.json").read_text()) == {"items_sha256": sha}   # the other job's
         rescore(RESCORE_TASK="1", RESCORE_TASKS="2", RESCORE_LIST=str(lst), FORCE="1")
         assert json.loads((runs / "C/bench.json").read_text())[-1] == f"{real(runs / 'C')}/bench.json"   # no --skip-current
+        rescore(RESCORE_TASK="0", RESCORE_TASKS="1", RESCORE_LIST=str(lst), BENCH_NAME="bench_all.json", BATCH_TOKENS="8192")   # bench.json stays
+        args = json.loads((runs / "A/bench_all.json").read_text())
+        assert args[args.index("--out") + 1] == f"{real(runs / 'A')}/bench_all.json" and args[args.index("--batch-tokens") + 1] == "8192"
+        assert json.loads((runs / "A/bench.json").read_text())[0] == "--model"            # untouched
+        r = subprocess.run(["bash", "data_mixing/bench_rescore.sh"], cwd=root, env={**env0, "BENCH_NAME": "a/b.json"},
+                           capture_output=True, text=True)
+        assert r.returncode != 0 and "file name" in r.stderr
 
 
 def test_regmix_sample():
@@ -416,7 +438,8 @@ def test_mix_sweep_submit_needs_bench_items():
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
         (root / "data_mixing").mkdir()
-        shutil.copy(HERE.parent / "mix_sweep.sh", root / "data_mixing")
+        for f in ("mix_sweep.sh", "mix_list.py"):
+            shutil.copy(HERE.parent / f, root / "data_mixing")
         _write(root / "pool/valid_sets_fast.tsv", b"all /p/val\n")
         _write(root / "list.jsonl", json.dumps({"name": "a", "groups": "m1", "lr": "1e-3", "seed": 1}).encode() + b"\n")
 
@@ -434,6 +457,15 @@ def test_mix_sweep_submit_needs_bench_items():
             assert "--gpus-per-node=1 --cpus-per-task=16 --mem=64G" in r.stdout
         r = submit(BENCH_ITEMS="", GPUS="4")                                      # the R1-sized proxy
         assert r.returncode == 0 and "--gpus-per-node=4 --cpus-per-task=64 --mem=256G" in r.stdout, r.stdout
+        with open(root / "list.jsonl", "a") as f:                                 # a parent and its fork: one job
+            f.write(json.dumps({"name": "p", "groups": "m1", "decay_groups": "m1", "lr": "1e-3", "seed": 1}) + "\n")
+            f.write(json.dumps({"name": "q", "groups": "m1", "decay_groups": "m1", "fork": "p", "lr": "1e-3", "seed": 1}) + "\n")
+        r = submit(BENCH_ITEMS="")
+        assert r.returncode == 0 and r.stdout.count("--job-name") == 2 and "MIX_TASKS=2" in r.stdout, r.stdout
+        with open(root / "list.jsonl", "a") as f:
+            f.write(json.dumps({"name": "x", "groups": "m1", "fork": "nobody", "lr": "1e-3", "seed": 1}) + "\n")
+        r = submit(BENCH_ITEMS="")
+        assert r.returncode != 0 and "not an earlier line" in r.stderr, r.stdout + r.stderr
 
 
 def test_regmix_sample_continues():
@@ -531,6 +563,254 @@ def test_check_download():
         assert "hash mismatch" not in "\n".join(check_download.check(str(root), listing, regex, 2, hash_files=False))
     assert check_download._next_link('<https://x/api?cursor=a>; rel="next"') == "https://x/api?cursor=a"
     assert check_download._next_link("") is None
+
+
+def _pool_domains(tokens=10 ** 9):
+    ref = json.loads((HERE.parent / "configs/climbmix_v1_m1_reference.json").read_text())["clusters"]
+    grp = {str(c): g["slug"] for g in json.loads((HERE.parent / "configs/climbmix_groups_v1.json").read_text())["groups"] for c in g["clusters"]}
+    return {"total_clusters": 20, "clusters": {c: {"group": grp[c], "m1_weight": r["weight"], "tokens": tokens,
+                                                   "shards": [{"prefix": f"clusters/cluster_{int(c):02d}-{k}", "tokens": tokens // 2}
+                                                              for k in range(2)]}
+                                               for c, r in ref.items()}}
+
+
+def test_pool_weights_phases():
+    """--decay-groups: TRAIN_DATA = the token-weighted union of the two mixtures, the plan = each phase's shard weights;
+    a phase run reads every cluster less than once."""
+    domains = _pool_domains()
+    with tempfile.TemporaryDirectory() as d:
+        (Path(d) / "domains.json").write_text(json.dumps(domains))
+        plan = Path(d) / "plan.json"
+        args = ["--pool", d, "--groups", "m1", "--train-tokens", "1e9", "--decay-groups", '{"business": 1}',
+                "--decay-tokens", "2e8", "--switch-iteration", "80", "--phase-plan", str(plan)]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            pool_weights.main(args)
+        words = out.getvalue().split()
+        union = {p: float(w) for w, p in zip(words[::2], words[1::2])}
+        m1 = pool_weights.cluster_weights(domains, None)
+        p = json.loads(plan.read_text())
+        assert p["version"] == 1 and p["switch_iteration"] == 80 and len(p["phases"]) == 2
+        a, b = p["phases"]
+        assert set(b) == {f"{d}/clusters/cluster_05-0", f"{d}/clusters/cluster_05-1"} and abs(sum(b.values()) - 1) < 1e-9
+        assert set(a) == set(union) and abs(a[f"{d}/clusters/cluster_01-0"] - m1["1"] / 2) < 1e-9
+        for k in union:   # 80% of the tokens on m1, 20% on business
+            assert abs(union[k] - (0.8 * a.get(k, 0) + 0.2 * b.get(k, 0))) < 1e-9, k
+        try:   # business (cluster 5, 1e9 tokens): 0.8 * m1 share + 0.2 of 5e9 tokens is more than once
+            pool_weights.main(args[:5] + ["5e9"] + args[6:9] + ["1e9"] + args[10:])
+            raise AssertionError("a phase run reading a cluster twice")
+        except SystemExit as e:
+            assert "--max-epochs 0.99" in str(e) and "cluster 5" in str(e)
+        try:
+            pool_weights.main(args[:8])
+            raise AssertionError("--decay-groups without a plan")
+        except SystemExit as e:
+            assert "--phase-plan" in str(e)
+
+
+def test_mix_list():
+    import mix_list
+
+    base = {"groups": "m1", "lr": "1e-3", "seed": 1}
+    runs = [{"name": "p", **base, "decay_groups": "m1"}, {"name": "a", **base},
+            {"name": "f", **base, "decay_groups": {"x": 1}, "fork": "p"}, {"name": "b", **base}]
+    assert mix_list.problems(runs) == []
+    assert mix_list.chains(runs) == [[0, 2], [1], [3]]
+    assert mix_list.lines(runs, 0, 2) == [0, 2, 3] and mix_list.lines(runs, 1, 2) == [1]
+    plain = [{"name": str(i), **base} for i in range(5)]
+    assert [mix_list.lines(plain, k, 2) for k in (0, 1)] == [[0, 2, 4], [1, 3]]   # without forks: as before
+    for bad, msg in [
+        ([runs[2], runs[0]], "not an earlier line"),
+        (runs[:3] + [{"name": "g", **base, "decay_groups": "m1", "fork": "f"}], "itself a fork"),
+        ([runs[0], {**runs[2], "seed": 2}], "differs from its parent"),
+        ([runs[1], {**runs[2], "fork": "a"}], "both need decay_groups"),
+        ([runs[0], runs[0]], "is also line 1"),
+        ([{"name": "x", "groups": "m1"}], "no ['lr', 'seed']"),
+    ]:
+        assert any(msg in p for p in mix_list.problems(bad)), (msg, mix_list.problems(bad))
+
+
+def test_mix_sweep_fork():
+    """A parent with decay_groups and its forks in one job: the forks start from the parent's checkpoint at the decay
+    start, every phase run gets a plan, and the parent keeps only that checkpoint until all its forks are done."""
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        (root / "data_mixing").mkdir()
+        for f in ("mix_sweep.sh", "mix_list.py"):
+            shutil.copy(HERE.parent / f, root / "data_mixing")
+        _write(root / "bin/python", f'#!/bin/bash\nexec "{sys.executable}" "$@"\n'.encode())
+        os.chmod(root / "bin/python", 0o755)
+        _write(root / "data_mixing/pool_weights.py", b"""import json, sys
+a = sys.argv[1:]
+opt = lambda k: a[a.index(k) + 1] if k in a else ""
+keys = ("--groups", "--train-tokens", "--decay-groups", "--decay-tokens", "--switch-iteration", "--phase-plan")
+open("pool_weights.calls", "a").write(json.dumps({k: opt(k) for k in keys}) + "\\n")
+if opt("--phase-plan"):
+    open(opt("--phase-plan"), "w").write("{}")
+print("0.5 /p/a 0.5 /p/b")
+""")
+        _write(root / "ladder/configs/llama3_mix.sh", (HERE.parents[1] / "ladder/configs/llama3_mix.sh").read_bytes())
+        _write(root / "valid_sets.tsv", b"all /p/val\n")
+        _write(root / "ladder/train.sh", b"""
+C=$OUT_ROOT/runs/$RUN/ckpt/main; F=$C/latest_checkpointed_iteration.txt
+if [ -f $F ] && [ $(cat $F) -ge 4000 ] && [ "${EVAL_ONLY:-0}" != 1 ]; then exit 0; fi
+if [ "${DRY_RUN:-0}" = 1 ]; then echo "== run $OUT_ROOT/runs/$RUN, mode stable (main), target iteration 4000, 1 x 1 GPUs"; exit 0; fi
+if [ "$RUN" = "${FAIL:-}" ]; then exit 7; fi
+echo "$RUN ${FORK_CKPT:-} ${FORK_ITER:-} ${PHASE_PLAN:-}" >> $OUT_ROOT/trained
+if [ -n "${FORK_CKPT:-}" ] && [ ! -d "$FORK_CKPT/iter_0003200" ]; then exit 9; fi
+mkdir -p $C/iter_0002800 $C/iter_0003200 $C/iter_0004000; echo 4000 > $F
+echo " validation-all loss at iteration 4000 on validation set | lm loss value: 3.0E+00 | "
+""")
+        _write(root / "ladder/export/export_hf.sh", b"""
+mkdir -p $OUT; echo '{"validation": {"passed": true}}' > $OUT/export_meta.json
+""")
+        base = {"groups": "m1", "lr": "1e-3", "seed": 1}
+        runs = [{"name": "p", **base, "decay_groups": "m1"}, {"name": "q", **base, "decay_groups": {"education": 1}, "fork": "p"},
+                {"name": "r", **base, "decay_groups": {"business": 1}, "fork": "p"}, {"name": "solo", **base}]
+        _write(root / "list.jsonl", "".join(json.dumps(r) + "\n" for r in runs).encode())
+
+        def task(rc=0, **env):
+            env = {**os.environ, "PATH": f"{root}/bin:{os.environ['PATH']}", "MIX_LIST": str(root / "list.jsonl"),
+                   "OUT_ROOT": str(root / "out"), "POOL": "/p", "BENCH_ITEMS": "", "MIX_TASK": "0", "MIX_TASKS": "1",
+                   "VALID_SETS": str(root / "valid_sets.tsv"), **env}
+            r = subprocess.run(["bash", "data_mixing/mix_sweep.sh"], cwd=root, env=env, capture_output=True, text=True)
+            assert r.returncode == rc, r.stdout + r.stderr
+            return r.stdout
+
+        out_runs = root / "out/runs"
+        assert "line 2 FAILED" in task(rc=1, FAIL="mix_q")          # q fails; p, r and solo finish
+        p_ckpt = out_runs / "mix_p/ckpt/main"
+        assert sorted(x.name for x in p_ckpt.iterdir()) == ["iter_0003200", "latest_checkpointed_iteration.txt"]
+        assert (p_ckpt / "latest_checkpointed_iteration.txt").read_text().strip() == "3200"
+        assert not (out_runs / "mix_r/ckpt").exists() and not (out_runs / "mix_solo/ckpt").exists()
+        task()                                                       # q now: then p's checkpoint goes
+        assert all((out_runs / f"mix_{r}/DONE").exists() for r in "pqr") and not (out_runs / "mix_p/ckpt").exists()
+        trained = [x.split(" ") for x in (root / "out/trained").read_text().splitlines()]
+        assert [t[0] for t in trained] == ["mix_p", "mix_r", "mix_solo", "mix_q"]
+        assert trained[0][1:] == ["", "", str(out_runs / "mix_p/phase_plan.json")]
+        assert trained[1][1:] == [str(p_ckpt), "3200", str(out_runs / "mix_r/phase_plan.json")]
+        assert trained[2][1:] == ["", "", ""]
+        calls = [json.loads(x) for x in (root / "pool_weights.calls").read_text().splitlines()]
+        assert calls[0] == {"--groups": "m1", "--train-tokens": str(4000 * 64 * 4096), "--decay-groups": "m1",
+                            "--decay-tokens": str(800 * 64 * 4096), "--switch-iteration": "3200",
+                            "--phase-plan": str(out_runs / "mix_p/phase_plan.json")}
+        assert [c["--decay-groups"] for c in calls] == ["m1", '{"education": 1}', '{"business": 1}', "", '{"education": 1}']
+        with open(root / "list.jsonl", "a") as f:                    # a fork added after its parent let its checkpoint go
+            f.write(json.dumps({"name": "late", **base, "decay_groups": "m1", "fork": "p"}) + "\n")
+        out = task(rc=1)
+        assert "has no checkpoint there" in (root / "logs/mix_late.out").read_text() and "line 5 FAILED" in out
+
+
+def test_regmix_front_pick_transfer_blend():
+    try:
+        import numpy  # noqa: F401
+    except ImportError:
+        print("skip test_regmix_front_pick_transfer_blend: no numpy")
+        return
+    import random as _random
+
+    groups = sorted(regmix.m1_groups())
+    rng = _random.Random(1)
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        lst, results = d / "small.jsonl", []
+        with open(lst, "w") as f:
+            for i in range(60):
+                w = regmix.dirichlet({g: 2.0 for g in groups}, rng)
+                f.write(json.dumps({"name": f"s{i}", "groups": w, "lr": "6e-3", "seed": 1234}) + "\n")
+                even = sum((w[g] - 0.125) ** 2 for g in groups)
+                # group wants less science, bench more: a trade-off, with an even mixture good for both
+                results.append({"run": f"mix_s{i}", "group": 3 + 0.5 * w["science_nature"] + even,
+                                "bench": 2 - 0.4 * w["science_nature"] + even, "all": 3 + even})
+            f.write(json.dumps({"name": "m1_s1234", "groups": "m1", "lr": "6e-3", "seed": 1234}) + "\n")
+        m1 = regmix.m1_groups()
+        even = sum((m1[g] - 0.125) ** 2 for g in groups)
+        results.append({"run": "mix_m1_s1234", "group": 3 + 0.5 * m1["science_nature"] + even,
+                        "bench": 2 - 0.4 * m1["science_nature"] + even, "all": 3 + even})
+        res = d / "small.json"
+        res.write_text(json.dumps(results))
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            regmix.main(["front", "--list", str(lst), "--results", str(res), "--also", "all", "--json", str(d / "front.json"),
+                         "--out", str(d / "comp.jsonl"), "--seeds", "1,2", "--lr", "3.4e-3", "--prefix", "r1_"])
+        front = json.loads((d / "front.json").read_text())
+        xs, ys = [p["group"] for p in front["front"]], [p["bench"] for p in front["front"]]
+        assert xs == sorted(xs) and ys == sorted(ys, reverse=True) and len(xs) > 5
+        rows = {r["name"]: r for r in front["rows"]}
+        assert rows["compromise"]["group"] <= rows["m1"]["group"] + 1e-12 and rows["compromise"]["bench"] < rows["m1"]["bench"]
+        assert rows["front 1"]["weights"]["science_nature"] < rows[f"front {len(rows) - 2}"]["weights"]["science_nature"]
+        comp = [json.loads(x) for x in (d / "comp.jsonl").read_text().splitlines()]
+        assert [c["name"] for c in comp] == ["r1_compromise_s1", "r1_compromise_s2"] and comp[0]["lr"] == "3.4e-3"
+        assert "compromise" in out.getvalue() and "dall" in out.getvalue()
+
+        pool = d / "pool"
+        _write(pool / "domains.json", json.dumps(_pool_domains(10 ** 9)).encode())
+        with contextlib.redirect_stdout(io.StringIO()):
+            regmix.main(["pick", "--list", str(lst), "--results", str(res), "--n", "6", "--out", str(d / "pick.jsonl"),
+                         "--pool", str(pool), "--tokens", "6e9", "--max-passes", "1.0", "--prefix", "t_"])
+        picked = [json.loads(x) for x in (d / "pick.jsonl").read_text().splitlines()]
+        assert len(picked) == 6 and all(p["name"].startswith("t_s") and p["lr"] == "3.4e-3" for p in picked)
+        domains = json.loads((pool / "domains.json").read_text())
+        small_groups = {"mix_" + r["name"]: r["groups"] for r in map(json.loads, lst.read_text().splitlines())}
+        ok = {r["run"]: r for r in results if isinstance(small_groups[r["run"]], dict)
+              and regmix.max_passes(domains, small_groups[r["run"]], 6e9) <= 1.0}
+        assert len(ok) < 60                                          # some mixtures were too much of one cluster
+        names = {p["name"][2:] for p in picked}
+        for t in ("group", "bench"):                                 # both ends of both targets
+            assert {min(ok, key=lambda r: ok[r][t])[4:], max(ok, key=lambda r: ok[r][t])[4:]} <= names
+
+        # the large scale: the picked mixtures and m1; group keeps its order, bench reverses it
+        large_list, large = d / "large.jsonl", []
+        with open(large_list, "w") as f:
+            for p in picked + [{"name": "big_m1_s1", "groups": "m1"}, {"name": "big_m1_s2", "groups": "m1"}]:
+                f.write(json.dumps({**p, "lr": "3.4e-3", "seed": 1}) + "\n")
+                small = next(r for r in results if r["run"] == ("mix_m1_s1234" if p["groups"] == "m1" else "mix_" + p["name"][2:]))
+                large.append({"run": "mix_" + p["name"], "group": 2 * small["group"], "bench": -small["bench"],
+                              "all": None})
+        (d / "large.json").write_text(json.dumps(large))
+        with contextlib.redirect_stdout(io.StringIO()):
+            regmix.main(["transfer", "--small-list", str(lst), "--small", str(res), "--large-list", str(large_list),
+                         "--large", str(d / "large.json"), "--targets", "group,bench,all", "--boot", "200",
+                         "--json", str(d / "transfer.json")])
+        tr = json.loads((d / "transfer.json").read_text())
+        assert tr["summary"]["group"]["n"] == 7 and abs(tr["summary"]["group"]["spearman"] - 1) < 1e-9
+        assert abs(tr["summary"]["bench"]["spearman"] + 1) < 1e-9 and "all" not in tr["summary"]
+        assert any(m["label"] == "big_m1" for m in tr["mixtures"])
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            regmix.main(["blend", "--b", f"{lst}:s3", "--t", "0.5", "--out", str(d / "mid.jsonl"), "--seeds", "7"])
+        mid = json.loads((d / "mid.jsonl").read_text())
+        s3 = json.loads(lst.read_text().splitlines()[3])["groups"]
+        assert mid["name"] == "r1_mid_s7" and mid["seed"] == 7
+        assert all(abs(mid["groups"][g] - (m1[g] / sum(m1.values()) + s3[g]) / 2) < 1e-4 for g in groups)
+
+
+def test_mix_compare():
+    import mix_compare
+
+    rows = [{"run": "mix_base_s1", "group": 3.0, "acc9": 0.5}, {"run": "mix_base_s2", "group": 3.2, "acc9": 0.5},
+            {"run": "mix_a_s1", "group": 2.9, "acc9": 0.6}, {"run": "mix_a_s2", "group": 3.0, "acc9": None},
+            {"run": "mix_one", "group": 2.0}]
+    with tempfile.TemporaryDirectory() as d:
+        path, out = Path(d) / "r.json", Path(d) / "o.json"
+        path.write_text(json.dumps(rows))
+        with contextlib.redirect_stdout(io.StringIO()):
+            mix_compare.main([str(path), "--base", "base", "--targets", "group,acc9", "--json", str(out)])
+        t = json.loads(out.read_text())["arms"]
+        assert abs(t["a"]["group"]["diff"] + 0.15) < 1e-12                       # 2.95 - 3.1
+        assert abs(t["a"]["group"]["se"] - math.sqrt(0.005 / 2 + 0.02 / 2)) < 1e-12
+        assert t["a"]["acc9"]["n"] == 1 and t["a"]["acc9"]["se"] is None and abs(t["a"]["acc9"]["diff"] - 0.1) < 1e-12
+        assert t["one"]["group"]["n"] == 1 and t["one"]["group"]["se"] is None
+        with contextlib.redirect_stdout(io.StringIO()):
+            mix_compare.main([str(path), "--base", "base", "--targets", "group", "--paired", "--json", str(out)])
+        a = json.loads(out.read_text())["arms"]["a"]["group"]
+        assert abs(a["diff"] + 0.15) < 1e-12 and abs(a["se"] - 0.05) < 1e-12 and abs(a["t"] + 3) < 1e-9   # diffs -0.1, -0.2
+        try:
+            mix_compare.main([str(path), "--base", "nope"])
+            raise AssertionError("unknown base")
+        except SystemExit as e:
+            assert "no arm nope" in str(e)
 
 
 if __name__ == "__main__":

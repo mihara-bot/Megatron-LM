@@ -750,9 +750,9 @@ The table gives the difference from A2 in unweighted CE, as `target_large` / gro
   - B ends 0.0024 below C-rep on `target_large` and 0.004 below it on the group mean.
   - C-rep replaces 14% of the phase's unique background blocks with repeats. B keeps all of them, at weight 0.86.
   - For code the displaced share was 0.17%, so only the advantage of extra samples showed.
-  - All of this comes from one seed.
+  - The second data order reproduces this gap (below): B ends 0.0026 and 0.0040 below C-rep.
 - **Fresh data wins on both sides.** C-fresh has the largest target gain and the smallest cost on every cluster.
-- **Benchmarks move a little, mostly through sciq.** The differences from A2 at 27500 are:
+- **Benchmarks show no reliable change.** In this data order the differences from A2 at 27500 are:
 
   | Metric | A2 | B | C-fresh | C-rep |
   |---|---:|---:|---:|---:|
@@ -764,8 +764,8 @@ The table gives the difference from A2 in unweighted CE, as `target_large` / gro
   - sciq's bpb alone falls by 0.051, 0.071 and 0.051, which accounts for 60–75% of the bench9 change.
   - In lm-eval, sciq gains 0.8–1.6 pp and hellaswag (10,042 items) loses 0.7–0.9 pp in all three arms. The other tasks have mixed signs.
   - A and A2 differ only by GPU nondeterminism, and their lm-eval scores still differ by up to 0.7 pp on single tasks (winogrande, commonsense_qa) and by 0.07 pp on the macro.
-  - The seed noise of these scores at R2 has not been measured, so none of the accuracy changes is established.
-  - The direction matches regmix2: more science helps the benchmark objectives and hurts the validation loss.
+  - The bench9 gains do not replicate. In the second data order, B and C-rep change bench9 by +0.0019 and +0.0012, and the two A2 runs differ by 0.0034. Across data orders, the arm differences in bench9 vary by about 0.01, as much as the effect above.
+  - None of the accuracy changes is established either.
 
 ### Results: code ×3 (`r2_c11x3_anneal_5ef641282e4b`, seed 1234)
 
@@ -801,8 +801,8 @@ plan's sets, so its numbers compare directly with the ×2 table above. A is 1.63
 
 - **New documents are the best way to raise a domain's share during the decay.** C-fresh had the largest gain for both domains and, for c06, the smallest cost on every other cluster.
 - **The gain per doubling depends on the domain.** At ×2 the gain was −0.055 for code (0.17% of the data) and −0.036 for c06-research (12%). For code, the gain follows ln(share) up to ×3.
-- **Whether repeats beat weights depends on the dose.** For a small domain, repeat it as extra samples. For a large one, weight it, because repeats displace unique background data. Each comparison rests on one seed.
-- **Doubling a large domain has a measurable price.** For c06, the group mean rises by 0.005 with fresh data, 0.009 with weights and 0.013 with repeats. The noise floor is about 0.001. In return, bench9 improves by about 0.01, mostly through sciq.
+- **Whether repeats beat weights depends on the dose.** For a small domain, repeat it as extra samples. For a large one, weight it, because repeats displace unique background data. The c06 side holds in two data orders; the code side has one so far.
+- **Doubling a large domain has a measurable price.** For c06, the group mean rises by 0.005 with fresh data, 0.009 with weights and 0.013 with repeats. The noise floor is about 0.001. Benchmarks show no reliable gain in return: bench9 moves by about 0.01 between data orders.
 
 ## Llama R2 decay arms: a second data order
 
@@ -836,3 +836,133 @@ experiments repeat B and C-rep on a second order of the same phase.
 ANNEAL_SERIAL=1 python -m data_mixing.r2_anneal --experiment c06s2
 ANNEAL_SERIAL=1 ANNEAL_AFTER=<last c06s2 arm> python -m data_mixing.r2_anneal --experiment c11s2
 ```
+
+### Results: c06s2 (`r2_c06s2_anneal_7ad23e4be8b4`, order seed 2)
+
+All three runs, the report and the benchmark job finished on 2026-12-11. Differences are from each order's own A2:
+
+| | B, order 1 | B, order 2 | C-rep, order 1 | C-rep, order 2 |
+|---|---:|---:|---:|---:|
+| `target_large` | −0.0237 | −0.0234 | −0.0213 | −0.0209 |
+| group mean | +0.0092 | +0.0091 | +0.0132 | +0.0131 |
+| bench9 | −0.0092 | +0.0019 | −0.0084 | +0.0012 |
+
+- **Weights beat repeats for c06 in both orders.** B leads C-rep by about 0.0025 on the target and 0.004 on the group mean, and is better on all 19 clusters in both orders.
+- **The data order itself moves the endpoint by about 0.001.** The two A2 runs differ by 0.0004 on `target_large`, 0.0001 on the group mean and at most 0.0011 on a single cluster, the same size as GPU nondeterminism.
+- **bench9 is not reliable at this scale.** The two A2 runs differ by 0.0034, and the arm differences change sign between orders.
+- c11s2 (code) is running.
+
+## RegMix follow-ups: trade-off, item noise, rank transfer, compromise, phases
+
+Five checks of the RegMix conflict (the group-mean optimum cuts science, the benchmark optimum raises it). New tools:
+`regmix.py front | pick | transfer | blend`, `mix_compare.py` (arms with seeds against a base, Welch or paired),
+`objective.py` columns `choice9` / `acc9` (the nine tasks that are not label tasks; acc9: higher is better) and
+`--bench NAME`, `bench_rescore.sh BENCH_NAME=`, and run lists with `decay_groups` / `fork` (`mix_list.py`,
+`phase_dataset.py`).
+
+The 65M results used below: `/fast/users/zhuangxinlin/tmp/regmix5/small.json`, built from
+`logs/archive/regmix_results.json` (the 192 RegMix runs; their per-run logs were archived and deleted on 2026-12-06) with
+`objective.read_bench` of every run directory, plus `objective.py` on the logs of the `best_*`, `m1_s*` and `m1b_s*` runs.
+
+### 1. The trade-off front and the val_all target (CPU)
+
+```bash
+S=data_mixing/configs/sweeps; R=/fast/users/zhuangxinlin/tmp/regmix5/small.json
+python data_mixing/regmix.py fit   --list $S/regmix.jsonl --list $S/regmix2.jsonl --results $R --target all
+python data_mixing/regmix.py front --list $S/regmix.jsonl --list $S/regmix2.jsonl --results $R --x group --y bench --also all,cluster,choice9
+python data_mixing/regmix.py front --list $S/regmix.jsonl --list $S/regmix2.jsonl --results $R --x all --y bench --also group,choice9
+```
+
+`front` fits both targets, keeps the mixtures in the range of the trained ones and of these the Pareto front; the
+"compromise" is the best y among mixtures predicted no worse than m1 on x. Results at 65M (2026-12-12; LOO rmse:
+group 0.0062, all 0.0060, bench 0.0109):
+
+- **val_all is not optimal at m1.** The fit predicts −0.019 for the best mixture (3.2× its LOO rmse), at TV 0.32 from m1:
+  more games_arts (24%) and education (20%), less consumer (1%) and health (2%). That mixture costs bench +0.005.
+- **Little benchmark gain is free.** At no group cost: bench −0.009 (science 39%, health 1%); at no val_all cost:
+  bench −0.011 (science 40%). Both are about one LOO rmse of the bench fit. Past that the price rises along the
+  group–bench front: the next −0.006 of bench costs +0.011 of group mean, the last −0.003 another +0.031.
+
+### 2. Benchmark scores on every training item
+
+```bash
+PER_TASK=0 VLLM_PYTHON=/fast/users/zhuangxinlin/envs/vllm/bin/python bash data_mixing/bench_items.sh
+#   -> /fast/users/zhuangxinlin/data/bench_items/small_train_all.jsonl (~16x the 10,400 items of n1000)
+BENCH_ITEMS=/fast/users/zhuangxinlin/data/bench_items/small_train_all.jsonl BENCH_NAME=bench_all.json \
+    bash data_mixing/bench_rescore.sh /fast/users/zhuangxinlin/ckpts/mix/runs/mix_r1_*_s*
+python data_mixing/objective.py --pool $POOL logs/mix_r1_*_s*.out --bench bench_all.json --json r1_all.json
+python data_mixing/mix_compare.py r1_all.json --base r1_m1
+```
+
+`bench.json` (the n1000 items, which the RegMix fits use) stays as it is.
+
+### 3. Rank transfer from 65M to R1
+
+An earlier sweep trained RegMix mixtures at R1 (`configs/sweeps/r1_fullpool_v1_{fit,holdout}.jsonl`, 40 runs, 38
+finished; OUT_ROOT `/fast/users/zhuangxinlin/ckpts/regmix_r1_fullpool_v1`, pool `climbmix_pool_r1_strat4b_s20261206`,
+with the same validation sets and bench items as the other pools). With the R1 verification runs they give 41
+mixtures at both scales:
+
+```bash
+python data_mixing/objective.py --pool $POOL logs/mix_r1pool_v1_*.out logs/mix_r1_*_s*.out --json large.json
+python data_mixing/regmix.py transfer --small-list $S/regmix.jsonl --small-list $S/regmix2.jsonl --small-list $S/verify1.jsonl \
+    --small-list $S/m1_seeds.jsonl --small-list $S/m1_seeds_bench.jsonl --small $R \
+    --large-list $S/r1_fullpool_v1_fit.jsonl --large-list $S/r1_fullpool_v1_holdout.jsonl --large-list $S/verify_r1.jsonl \
+    --large-list $S/verify_r1b.jsonl --large large.json
+```
+
+| target | mixtures | Spearman 65M → R1 | 95% interval |
+|---|---:|---:|---|
+| group | 41 | +0.98 | [+0.94, +0.99] |
+| cluster | 41 | +0.99 | [+0.96, +0.99] |
+| all | 41 | +0.98 | [+0.94, +0.99] |
+| bench | 25 | +0.72 | [+0.43, +0.87] |
+| choice9 | 25 | +0.80 | [+0.52, +0.93] |
+| acc9 | 25 | +0.76 | [+0.51, +0.89] |
+
+The validation-loss ranking carries over almost exactly; the benchmark ranking only roughly (the first 64 RegMix runs
+kept no weights, so only 25 of the 41 have a 65M benchmark score). `regmix.py pick` chooses more mixtures for a
+larger scale if needed (both ends of every target, then the farthest in rank; `--pool --tokens` leaves out mixtures
+that would read a cluster more than once).
+
+### 4. Compromise mixtures at R1
+
+`configs/sweeps/r1_compromise.jsonl`, 3 seeds each:
+- `r1_mid`: halfway between m1 and bench-best (`regmix.py blend --b $S/verify_r1b.jsonl:r1_bench_s1234`); science 46%
+- `r1_compromise`: the 65M group–bench compromise of section 1 (`regmix.py front ... --out ... --append`); science 39%
+
+```bash
+CONFIG=llama3_mix_r1 GPUS=4 POOL=/fast/users/zhuangxinlin/megatron_data/llama3/climbmix_pool_3e9 \
+    bash data_mixing/mix_sweep.sh data_mixing/configs/sweeps/r1_compromise.jsonl
+python data_mixing/mix_compare.py <objective.py --json of these and the mix_r1_* runs> --base r1_m1
+```
+
+At most 0.40 passes of a cluster on the 3e9 pool. Six R1 runs, ~90 GPU hours.
+
+### 5. A different mixture for the decay only (R1)
+
+`configs/sweeps/r1_phase.jsonl`: per seed, `r1_ph_m1` trains m1 through the whole run and keeps its checkpoint at the
+decay start (5600 of 7000); `r1_ph_bench` and `r1_ph_group` start from it and switch to bench-best / group-best for
+the decay (1400 iterations, 1.47B tokens).
+
+```bash
+CONFIG=llama3_mix_r1 GPUS=4 POOL=/fast/users/zhuangxinlin/megatron_data/llama3/climbmix_pool_3e9 \
+    bash data_mixing/mix_sweep.sh data_mixing/configs/sweeps/r1_phase.jsonl      # 3 jobs: one per seed, ~5 h each
+python data_mixing/mix_compare.py <objective.py --json of the r1_ph_* runs> --base r1_ph_m1 --paired
+```
+
+- **How a run switches.** A run with `decay_groups` trains through `data_mixing/pretrain_phase.py`
+  (`ladder/train.sh` with `PHASE_PLAN`). `phase_dataset.PhaseDataset` keeps Megatron's GPT dataset per shard and
+  chooses the shard of every sample itself: before the switch by the first mixture, after it by the second.
+- **Nothing is read twice or skipped.** Every shard continues where the first phase stopped, so the decay reads new
+  documents even from clusters the switch turns down. A plain resume with a new `TRAIN_DATA` would not do this:
+  Megatron would rebuild the blend and skip the consumed samples of the new one.
+- **The parent and its forks read the same data up to the switch.** The first phase depends only on its own mixture.
+  This needs every shard to be read less than one epoch (`pool_weights.py` refuses 0.99 passes or more), because Megatron shuffles one
+  epoch the same way whatever the requested size.
+- **Fork mechanics.** `fork` starts from the parent's checkpoint at the switch (`FORK_CKPT` / `FORK_ITER`, same
+  schedule, same seed). A job trains a parent and then its forks. The parent keeps only that checkpoint until all
+  its forks are done.
+- **Cost and pairing.** At most 0.35 passes on the 3e9 pool; ~62 GPU hours in all. The m1 parent is the paired
+  control of its forks (`--paired`), and the from-scratch `r1_bench` / `r1_group` runs show how much of their effect
+  the decay alone gets.

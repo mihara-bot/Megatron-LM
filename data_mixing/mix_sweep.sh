@@ -12,7 +12,13 @@
 # The default, one job per run, lets every run start as soon as GPUS GPUs of a node are free on the idle QoS.
 # LIST: JSON lines {"name": ..., "groups": "m1" or {group: weight}, "lr": "3e-3", "seed": 1234}. A run is called
 # mix_<name> and logs to logs/mix_<name>.out; names must be unique across lists, because a finished run is never
-# trained again. Environment (defaults in brackets):
+# trained again. Two optional keys (data_mixing/mix_list.py):
+#   "decay_groups"  the mixture from the decay start S of the run's schedule on (0.8 x its iterations; the first S on
+#                   "groups"), data_mixing/phase_dataset.py; runs/<run>/phase_plan.json
+#   "fork"          an earlier run of the list with "decay_groups" (same groups, lr, seed): start from its checkpoint
+#                   at S instead of from scratch. The parent keeps that checkpoint until its forks are done, and a
+#                   job trains a parent and its forks one after the other (the default JOBS: one per parent)
+# Environment (defaults in brackets):
 #   POOL    [/fast/users/zhuangxinlin/megatron_data/llama3/climbmix_pool_6e8]  from pool_polaris.sh fetch
 #   VALID_SETS [$POOL/valid_sets_fast.tsv]  2M tokens per set; runs validate once, at the end (~5 min)
 #   CONFIG  [llama3_mix]   OPT [muon]   QOS [polaris_idle]   TIME [24:00:00]
@@ -35,7 +41,7 @@ MIX_TASK=${MIX_TASK:-${SLURM_ARRAY_TASK_ID:-}}   # SLURM_ARRAY_TASK_ID: jobs sub
 
 if [ -z "$MIX_TASK" ]; then   # submit
     LIST=$(realpath "${1:?run list (.jsonl)}")
-    N=$(grep -c . "$LIST")
+    N=$(python data_mixing/mix_list.py jobs "$LIST")   # chains: a run and its forks (without forks, lines)
     [ -f "${VALID_SETS:-$POOL/valid_sets_fast.tsv}" ] || { echo "no pool at $POOL: run pool_polaris.sh fetch first" >&2; exit 1; }
     if [ -n "$BENCH_ITEMS" ] && [ ! -f "$BENCH_ITEMS" ]; then
         echo "no BENCH_ITEMS=$BENCH_ITEMS: build it with data_mixing/bench_items.sh, or set BENCH_ITEMS= to skip the" \
@@ -81,8 +87,9 @@ train_line() {   # train the run on line $1 of the list; 0 = finished, 3 = preem
     eval "$(sed -n "$1p" "$MIX_LIST" | python -c '
 import json, shlex, sys
 r = json.load(sys.stdin)
-g = r["groups"] if isinstance(r["groups"], str) else json.dumps(r["groups"])   # bash owns $GROUPS, hence MIX_GROUPS
-for k, v in {"RUN": "mix_" + r["name"], "LR": r["lr"], "SEED": r["seed"], "MIX_GROUPS": g}.items():
+g = lambda v: v if isinstance(v, str) else json.dumps(v)   # bash owns $GROUPS, hence MIX_GROUPS
+for k, v in {"RUN": "mix_" + r["name"], "LR": r["lr"], "SEED": r["seed"], "MIX_GROUPS": g(r["groups"]),
+             "DECAY_GROUPS": g(r.get("decay_groups", "")), "FORK": r.get("fork", "")}.items():
     print(f"export {k}={shlex.quote(str(v))}")')"
     local dir=$OUT_ROOT/runs/$RUN end
     if [ -f "$dir/DONE" ]; then echo "$RUN is done"; return 0; fi
@@ -95,10 +102,24 @@ for k, v in {"RUN": "mix_" + r["name"], "LR": r["lr"], "SEED": r["seed"], "MIX_G
         || return 1
     if [ -z "$end" ]; then echo "$RUN: no target iteration from a dry run of ladder/train.sh" | tee -a "logs/$RUN.out"; return 1; fi
     # the run's tokens (iterations x GBS x SEQ_LEN of its config): pool_weights checks how often it reads each cluster
-    local tokens
+    local tokens switch=$((end * 4 / 5))   # ladder/train.sh's decay start of a stable run
     tokens=$(bash -c 'source "ladder/configs/$CONFIG.sh" && echo $((GBS * SEQ_LEN))') || return 1
-    TRAIN_DATA=$(python data_mixing/pool_weights.py --pool "$POOL" --train-tokens $((end * tokens)) --groups "$MIX_GROUPS" \
-        2>> "logs/$RUN.out") || return 1
+    local pw=(--pool "$POOL" --train-tokens $((end * tokens)) --groups "$MIX_GROUPS")
+    if [ -n "$DECAY_GROUPS" ]; then
+        mkdir -p "$dir"
+        export PHASE_PLAN=$dir/phase_plan.json
+        pw+=(--decay-groups "$DECAY_GROUPS" --decay-tokens $(((end - switch) * tokens)) --switch-iteration "$switch"
+             --phase-plan "$PHASE_PLAN")
+    fi
+    if [ -n "$FORK" ]; then
+        local parent=$OUT_ROOT/runs/mix_$FORK/ckpt/main
+        if [ ! -d "$parent/iter_$(printf %07d "$switch")" ] && [ ! -f "$dir/ckpt/main/latest_checkpointed_iteration.txt" ]; then
+            echo "$RUN: forks from mix_$FORK at iteration $switch, but $parent has no checkpoint there" | tee -a "logs/$RUN.out"
+            return 1
+        fi
+        export FORK_CKPT=$parent FORK_ITER=$switch
+    fi
+    TRAIN_DATA=$(python data_mixing/pool_weights.py "${pw[@]}" 2>> "logs/$RUN.out") || return 1
     export TRAIN_DATA
     bash ladder/train.sh >> "logs/$RUN.out" 2>&1 || return 1
     if [ "$(cat "$dir/ckpt/main/latest_checkpointed_iteration.txt" 2>/dev/null)" != "$end" ]; then return 3; fi
@@ -112,20 +133,41 @@ for k, v in {"RUN": "mix_" + r["name"], "LR": r["lr"], "SEED": r["seed"], "MIX_G
         fi
     fi
     keep_final "$dir" "$end" >> "logs/$RUN.out" 2>&1 || return 1
-    rm -rf "$dir/ckpt"
+    local forks
+    forks=$(python data_mixing/mix_list.py forks "$MIX_LIST" "${RUN#mix_}") || return 1
+    if [ -n "$forks" ]; then keep_only "$dir/ckpt/main" "$switch" || return 1; else rm -rf "$dir/ckpt"; fi
     touch "$dir/DONE"
+    if [ -n "$FORK" ]; then release_parent "$FORK"; fi
+}
+
+keep_only() {   # keep_only <ckpt dir> <iteration>: the checkpoint the forks start from; the others are deleted
+    local keep x
+    keep=$1/iter_$(printf %07d "$2")
+    if [ ! -d "$keep" ]; then echo "no checkpoint $keep to keep for the forks" | tee -a "logs/$RUN.out"; return 1; fi
+    for x in "$1"/iter_*; do if [ "$x" != "$keep" ]; then rm -rf "$x"; fi; done
+    echo "$2" > "$1/latest_checkpointed_iteration.txt"
+}
+
+release_parent() {   # release_parent <name>: delete its checkpoint once every run that forks from it is done
+    local f
+    for f in $(python data_mixing/mix_list.py forks "$MIX_LIST" "$1"); do
+        if [ ! -f "$OUT_ROOT/runs/mix_$f/DONE" ]; then return 0; fi
+    done
+    rm -rf "$OUT_ROOT/runs/mix_$1/ckpt"
 }
 
 : "${VALID_SETS:?not set: jobs get it from the submission}"
-N=$(grep -c . "$MIX_LIST")
+TASKS=${MIX_TASKS:-$(python data_mixing/mix_list.py jobs "$MIX_LIST")}
+LINES=$(python data_mixing/mix_list.py lines "$MIX_LIST" "$MIX_TASK" "$TASKS")
 PORT=${MASTER_PORT:-29500}
-# job_env.sh already assigned each Slurm job its own port. Start its first run
-# there, regardless of its row in the list, including when two sweeps share a node.
-if [ -n "${SLURM_JOB_ID:-}" ]; then PORT=$((PORT - MIX_TASK)); fi
 FAILED=0
+j=0
 mkdir -p logs
-for ((i = MIX_TASK; i < N; i += ${MIX_TASKS:-$N})); do
-    export MASTER_PORT=$((PORT + i))   # a fresh port per run
+for i in $LINES; do
+    # a fresh port per run. job_env.sh already assigned each Slurm job its own port: its first run takes it, whatever
+    # its row in the list, including when two sweeps share a node
+    if [ -n "${SLURM_JOB_ID:-}" ]; then export MASTER_PORT=$((PORT + j * TASKS)); else export MASTER_PORT=$((PORT + i)); fi
+    j=$((j + 1))
     rc=0; (set +e; train_line $((i + 1))) || rc=$?
     if [ "$rc" = 3 ]; then echo "preempted; the requeued job continues here"; exit 0; fi
     if [ "$rc" != 0 ]; then echo "run on line $((i + 1)) FAILED ($rc), see its log"; FAILED=1; fi

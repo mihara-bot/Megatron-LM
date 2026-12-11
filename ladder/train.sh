@@ -29,6 +29,12 @@
 #   TPP           branch target (MODE=branch), one of the config's BRANCH_TPPS
 #   STOP_TPP      stable run only: stop at S(STOP_TPP) instead of finishing (LR sweeps stop at 100;
 #                 rerunning later without STOP_TPP continues the same run to TPP_MAX)
+#   FORK_CKPT, FORK_ITER
+#                 stable run only: start from another run's checkpoint (FORK_CKPT, its ckpt/main) at FORK_ITER
+#                 instead of from scratch, on the same schedule; once this run has a checkpoint of its own it
+#                 resumes from that (data_mixing/mix_sweep.sh "fork")
+#   PHASE_PLAN    stable run only: the training data's mixture changes at an iteration
+#                 (data_mixing/phase_dataset.py; data_mixing/mix_sweep.sh "decay_groups" writes it)
 #   HEAD, MARGIN_D, MARGIN_REVERSE, HEAD_SCALE, SFN_WEIGHT
 #                 LM head + token margin, see ladder/configs/head.sh (default: plain head)
 #   LR, MBS, SEED, RUN (run directory name, default <CONFIG>_<OPT>_lr<LR><HEAD_TAG>), WANDB_PROJECT, VENV
@@ -153,6 +159,14 @@ stable)
         SCHED_ARGS+=(--exit-interval "$TARGET")
     fi
     LOAD_ARGS=(--load "$CKPT")
+    if [ -n "${FORK_CKPT:-}" ] && [ "$(latest_iter "$CKPT")" -eq 0 ]; then
+        : "${FORK_ITER:?FORK_CKPT needs FORK_ITER, the iteration to start from}"
+        if [ ! -d "$FORK_CKPT/iter_$(printf %07d "$FORK_ITER")" ] && [ "${DRY_RUN:-0}" != 1 ]; then
+            echo "FORK_CKPT=$FORK_CKPT has no checkpoint at iteration $FORK_ITER" >&2; exit 1
+        fi
+        LOAD_ARGS=(--load "$FORK_CKPT" --ckpt-step "$FORK_ITER" --exit-on-missing-checkpoint)
+    fi
+    if [ -n "${PHASE_PLAN:-}" ]; then PRETRAIN=(-m data_mixing.pretrain_phase); fi
     SAVE_ARGS=(--save "$CKPT" --save-interval "$SAVE_INTERVAL" --save-retain-interval "$RETAIN")
     ;;
 branch)
@@ -215,6 +229,9 @@ pilot)
 *)
     echo "MODE must be stable, branch or pilot, got $MODE" >&2; exit 1 ;;
 esac
+if [ "$MODE" != stable ] && [ -n "${FORK_CKPT:-}${PHASE_PLAN:-}" ]; then
+    echo "FORK_CKPT and PHASE_PLAN are for MODE=stable only (MODE=$MODE)" >&2; exit 1
+fi
 
 if [ "${EVAL_ONLY:-0}" = 1 ]; then   # the last checkpoint of this run (or branch), validated as it is
     if [ "$(latest_iter "$CKPT")" -eq 0 ] && [ "${DRY_RUN:-0}" != 1 ]; then
@@ -288,6 +305,8 @@ ARGS=("${MODEL_ARGS[@]}" ${HEAD_ARGS[@]+"${HEAD_ARGS[@]}"} "${OPT_ARGS[@]}" "${S
 if [ "$NODE_RANK" = 0 ]; then
     print_plan
     echo "== run $RUN_DIR, mode $MODE ($TAG), target iteration $TARGET, $NNODES x $GPUS_PER_NODE GPUs"
+    if [ "${LOAD_ARGS[1]}" != "$CKPT" ]; then echo "   starts from ${LOAD_ARGS[*]}"; fi
+    if [ -n "${PHASE_PLAN:-}" ]; then echo "   data mixture by phase: $PHASE_PLAN"; fi
 fi
 if [ "${DRY_RUN:-0}" = 1 ]; then
     printf '%q ' "${PRETRAIN[@]}" "${ARGS[@]}"; echo
