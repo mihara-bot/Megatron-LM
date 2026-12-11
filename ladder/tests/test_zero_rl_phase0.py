@@ -287,6 +287,14 @@ def test_report_metrics(tmp_path):
     assert m["fork_token_fraction"] == pytest.approx(0.5)
     assert m["correct_fork_token_fraction"] == m["wrong_fork_token_fraction"] == pytest.approx(0.5)
     assert m["correct_mean_token_nll"] < m["wrong_mean_token_nll"]
+    # the last sample of every problem hit the length limit: "cut", the rest "ended" (problem 2's only correct
+    # answer is cut, so 13 correct ended answers: problem 1 sample 0 and problem 3 samples 0..11)
+    assert m["cut_token_share"] == pytest.approx(4 / 64) and m["cut_fork_token_fraction"] == pytest.approx(0.5)
+    wrong_nll = -(math.log(0.99) + math.log(0.3)) / 2
+    right_nll = -(math.log(0.99) + math.log(0.5)) / 2
+    assert m["ended_mean_token_nll"] == pytest.approx((13 * right_nll + 47 * wrong_nll) / 60)
+    assert m["cut_mean_token_nll"] == pytest.approx((right_nll + 3 * wrong_nll) / 4)
+    assert "ended_margin_weight_cv_m-1.2" in m and "cut_margin_weight_cv_m-1.2" in m
     sft = results[("r2_sft_d0_B_d0", "gsm8k_train")][1]
     assert sft["mix@8"] == 0.0 and math.isinf(sft["answers_per_useful_group@8"])
     rep.main(["--root", str(tmp_path)])
