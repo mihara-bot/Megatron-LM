@@ -198,10 +198,15 @@ def step_stats(counts, gbs, length):
                 hit_tokens_p95=float(np.percentile(nz, 95)) if len(nz) else None)
 
 
-def plan_orders(replay, args):
+def plan_orders(replay, args, base=None):
+    """Arm orders over the phase. base: A's order of the phase's natural blocks (default: natural).
+
+    counts, the window arithmetic and the C replacements follow base's slots."""
     g, length = args.gbs, args.length
     start, n, window = args.start * g, args.steps * g, args.window * g
-    ids = np.arange(start, start + n)
+    ids = np.arange(start, start + n) if base is None else np.asarray(base, dtype=np.int64)
+    if not np.array_equal(np.sort(ids), np.arange(start, start + n)):
+        raise ValueError("the base order must permute the phase's natural blocks")
     counts = replay.counts(ids)
     total = int(counts.sum())
     p = total / (n * length)

@@ -89,6 +89,10 @@ class RLConfig:
     """Signed logit margin for detached old-policy token weighting of the clipped surrogate.
     Positive values upweight confident tokens, negative values downweight them. Zero is vanilla."""
 
+    grpo_logit_margin_positive_only: bool = False
+    """Apply the grpo_logit_margin weight only to tokens with a positive advantage, divided by
+    exp(m) so a confident token keeps weight 1; tokens of other answers keep weight 1."""
+
     grpo_entropy_term_weight: float = 0.0
     """Entropy term weight in the GRPO loss."""
 
@@ -197,6 +201,8 @@ class RLConfig:
         max_margin = math.log(torch.finfo(torch.float32).max)
         if not math.isfinite(self.grpo_logit_margin) or self.grpo_logit_margin > max_margin:
             raise ValueError("grpo_logit_margin must be finite with exp(m) representable in fp32")
+        if self.grpo_logit_margin_positive_only and self.grpo_logit_margin == 0.0:
+            raise ValueError("grpo_logit_margin_positive_only needs a nonzero grpo_logit_margin")
 
         if self.refit_execution_batch_bytes is not None:
             assert self.refit_execution_batch_bytes > 0, (

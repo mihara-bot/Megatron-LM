@@ -20,6 +20,10 @@ Validation of the target (excluded from C-fresh together with its content duplic
     (--holdout-docs/--holdout-tokens) before C-fresh draws from the rest.
 plan.json's group_tokens gives every topic group's training tokens in the phase for the A and C
 orders (A, B and Burst train on the same blocks; C-fresh and C-rep on the same positions).
+
+--order-seed K (default 0: the natural order) permutes the phase's natural blocks with seed K and uses that as A's
+order: every arm then follows A's new order (B the same blocks, C's replacements and C-rep's repeats in that order),
+a second data order of the same phase. The fresh pool and the validation sets do not depend on it.
 """
 from __future__ import annotations
 
@@ -116,16 +120,22 @@ def prepare(args, out):
             or dur.get("suffix") != "natural" or dur["start"] + dur["steps"] != args.start or dur["tail"] != args.steps):
         raise ValueError(f"the anneal phase must be the natural suffix of {args.duration_plan}")
     shared = dur["target"] == args.target
-    orders, counts, extra, stats = plan_orders(replay, SimpleNamespace(**{**vars(args), "tail": 0, "short_steps": 0}))
-    del orders["E"], stats["E"]
-    start, n = args.start * g, len(counts)
+    start, n = args.start * g, args.steps * g
     natural = np.load(args.duration_plan / "A.npy", mmap_mode="r")[(args.start - dur["start"]) * g:]
-    if not np.array_equal(orders["A"], natural):
+    if not np.array_equal(natural, np.arange(start, start + n)):
         raise ValueError("the anneal stream differs from the duration experiment's A")
+    # --order-seed: A trains on the same blocks in another order, a second data order for every arm.
+    base = np.random.default_rng(args.order_seed).permutation(natural) if args.order_seed else None
+    orders, slots, extra, stats = plan_orders(replay, SimpleNamespace(**{**vars(args), "tail": 0, "short_steps": 0}),
+                                              base)
+    del orders["E"], stats["E"]
+    # slots: target labels per slot of A's order; counts: per natural position.
+    counts = np.empty_like(slots)
+    counts[orders["A"] - start] = slots
     window = args.window * g
     orders["Burst"] = orders["A"].copy()
     for lo in range(0, n, window):
-        moved = burst(counts[lo:lo + window], g)
+        moved = burst(slots[lo:lo + window], g)
         orders["Burst"][lo:lo + window] = orders["A"][lo:lo + window][moved]
     stats["Burst"] = step_stats(counts[orders["Burst"] - start], g, length)
     for arm, order in orders.items():
@@ -165,10 +175,10 @@ def prepare(args, out):
                           validation_tokens=int(held[0][held_docs].sum()))
     fresh = pack_documents(out / "extra.npy", index, pool, need, "fresh target documents for C-fresh")
     np.save(out / "extra_docs.npy", fresh)
-    # C-rep: A's own target tokens of this phase again, cycling when factor > 2.
-    hit = counts > 0
+    # C-rep: A's own target tokens of this phase again, in A's order, cycling when factor > 2.
+    hit = slots > 0
     pieces, repeat_tokens, cycles = repeat_buffer(out / "extra_rep.npy", index, replay, orders["A"][hit],
-                                                  counts[hit], need)
+                                                  slots[hit], need)
     np.save(out / "repeat_pieces.npy", pieces)
 
     (out / "manifest_pilot.json").write_text(json.dumps({"tokenizer": manifest["tokenizer"]}))
@@ -184,6 +194,8 @@ def prepare(args, out):
                   group_tokens=group_tokens(indices, lengths, clusters, {k: orders[k] for k in ("A", "C")},
                                             length, TARGETS[args.target][0]),
                   **validation)
+    if args.order_seed:
+        report["order_seed"] = args.order_seed
     write_plan(report, out)
 
 
@@ -198,11 +210,12 @@ def main():
                           ("length", 4096), ("train-iters", 55000)):
         ap.add_argument("--" + name, type=int, default=default)
     ap.add_argument("--factor", type=float, default=2)
+    ap.add_argument("--order-seed", type=int, default=0, help="permute the phase's blocks for A's order (0: natural)")
     ap.add_argument("--holdout-docs", type=int, default=1000, help="own target_large: at least these documents")
     ap.add_argument("--holdout-tokens", type=int, default=1_000_000, help="own target_large: at least these tokens")
     a = ap.parse_args()
     if (min(a.steps, a.gbs, a.length, a.window, a.start, a.holdout_docs, a.holdout_tokens) < 1 or a.steps % a.window
-            or a.start + a.steps > a.train_iters or not np.isfinite(a.factor) or a.factor <= 1):
+            or a.start + a.steps > a.train_iters or not np.isfinite(a.factor) or a.factor <= 1 or a.order_seed < 0):
         ap.error("invalid anneal dimensions, window or factor")
     if not a.manifest:
         files = [p for p in a.root.glob("manifest_*.json") if "files" in json.loads(p.read_text())]

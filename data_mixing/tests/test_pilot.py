@@ -568,8 +568,8 @@ def test_target_pieces_read_the_trained_label_tokens():
         assert len(got) == replay.counts(np.array([position]))[0]
 
 
-@pytest.fixture
-def anneal(pilot, tmp_path):
+@pytest.fixture(params=[0, 3], ids=["natural", "order3"])
+def anneal(pilot, tmp_path, request):
     from data_mixing import anneal_plan
 
     args, _, base, target = pilot
@@ -579,6 +579,7 @@ def anneal(pilot, tmp_path):
     prepare(dur_args, duration)
     anneal_args = SimpleNamespace(**{k: v for k, v in vars(args).items() if k != "tail"})
     anneal_args.duration_plan, anneal_args.start, anneal_args.steps, anneal_args.window = duration, 16, 4, 2
+    anneal_args.order_seed = request.param
     out = tmp_path / "anneal"
     out.mkdir()
     anneal_plan.prepare(anneal_args, out)
@@ -603,9 +604,14 @@ def test_anneal_arms_follow_the_frozen_plan(anneal):
     fresh = set(np.load(out / "extra_docs.npy") + 1)
     held = set(np.fromfile(duration / "target_large.bin", np.int32))
     assert fresh and not (fresh & (seen | held))
+    # A trains on the phase's natural blocks, in their natural order unless the plan has an order seed.
+    order = np.asarray(data["A"].order)
+    np.testing.assert_array_equal(np.sort(order), np.arange(start, end))
+    assert plan.get("order_seed", 0) == args.order_seed
+    assert np.array_equal(order, np.arange(start, end)) == (not args.order_seed)
     trained = []
-    for pos in range(start, end):
-        labels = base[pos]["labels"].numpy()
+    for source in order:
+        labels = base[int(source)]["labels"].numpy()
         trained.extend(labels[target[labels - 1]].tolist())
     assert plan["repeat_tokens"] == len(trained) == plan["treatment_target_tokens"]["A"]
     masses, repeated = {}, {}
@@ -617,7 +623,7 @@ def test_anneal_arms_follow_the_frozen_plan(anneal):
             mask = target[sample["labels"].numpy() - 1]
             rows.append(mask.sum())
             if arm in ("A", "B"):
-                assert torch.equal(sample["labels"], base[pos]["labels"])
+                assert torch.equal(sample["labels"], base[int(order[pos - start])]["labels"])
             if arm == "B":
                 want = torch.where(torch.tensor(mask), args.factor, plan["background_weight"])
                 torch.testing.assert_close(sample["pilot_weights"], want.float())
@@ -634,6 +640,8 @@ def test_anneal_arms_follow_the_frozen_plan(anneal):
     assert abs(sum(data["B"][i]["pilot_weights"].double().sum().item() for i in range(start, end))
                - (end - start) * args.length) < 0.001
     np.testing.assert_array_equal(data["C-fresh"].order, data["C-rep"].order)
+    kept = np.asarray(data["C-fresh"].order) >= 0
+    np.testing.assert_array_equal(np.asarray(data["C-fresh"].order)[kept], order[kept])
     assert plan["validation_sets"] == "duration" and not (out / "target_large.bin").exists()
     tokens = (end - start) * args.length
     assert {k: sum(v.values()) for k, v in plan["group_tokens"].items()} == {"A": tokens, "C": tokens}
@@ -646,7 +654,7 @@ def test_anneal_arms_follow_the_frozen_plan(anneal):
     window = args.window * args.gbs
     for lo in range(0, end - start, window):
         a, b = data["A"].order[lo:lo + window], data["Burst"].order[lo:lo + window]
-        np.testing.assert_array_equal(np.sort(b), a)
+        np.testing.assert_array_equal(np.sort(b), np.sort(a))
         steps = masses["Burst"][lo // args.gbs:(lo + window) // args.gbs]
         hits = np.flatnonzero(steps)
         assert steps.sum() == masses["A"][lo // args.gbs:(lo + window) // args.gbs].sum()
@@ -803,6 +811,35 @@ def test_anneal_c06_graph_scores_benchmarks_after_all_arms(tmp_path, monkeypatch
     r2_anneal.launch(tmp_path / "plan", prefix, fork, {}, {}, "c11x3")
     assert [env["PILOT_ARM"] for _, env in submitted[:-1]] == ["C-fresh"]
     assert submitted[-1][0][-1].endswith(f"--experiment c11x3 --report {prefix}")
+
+
+def test_anneal_second_order_runs_serially(tmp_path, monkeypatch):
+    import subprocess
+
+    assert r2_anneal.spec("c06s2")["order_seed"] == 2 and "order_seed" not in r2_anneal.spec("c06")
+    assert r2_anneal.spec("c06s2") == {**r2_anneal.spec("c06"), "order_seed": 2}
+    submitted = []
+    def sbatch(cmd, *, env, text):
+        submitted.append((cmd, env))
+        return str(9000 + len(submitted))
+    monkeypatch.setattr(subprocess, "check_output", sbatch)
+    prefix = tmp_path / "runs/c06s2"
+    prefix.mkdir(parents=True)
+    fork = tmp_path / "runs/tpp50_A/ckpt/pilot"
+    r2_anneal.launch(tmp_path / "plan", prefix, fork, {"ANNEAL_SERIAL": "1", "ANNEAL_AFTER": "8000"}, {}, "c06s2")
+    assert [env["RUN"] for _, env in submitted[:3]] == ["c06s2_A2", "c06s2_B", "c06s2_C-rep"]
+    assert [env["PILOT_ARM"] for _, env in submitted[:3]] == ["A", "B", "C-rep"]
+    deps = [[s for s in cmd if s.startswith("--dependency")] for cmd, _ in submitted]
+    assert deps[:3] == [["--dependency=afterok:8000"], ["--dependency=afterok:9001"], ["--dependency=afterok:9002"]]
+    assert all("--qos=polaris_std_zhuangxinlin" in cmd and "--nodes=2" in cmd for cmd, _ in submitted[:3])
+    assert deps[3:] == [["--dependency=afterok:9001:9002:9003"]] * 2
+    assert submitted[-1][0][-1].endswith(f"data_mixing/r2_anneal_eval.sh {prefix} c06s2 A2 B C-rep")
+    submitted.clear()
+    # Without ANNEAL_SERIAL every arm waits only for ANNEAL_AFTER.
+    r2_anneal.launch(tmp_path / "plan", prefix, fork, {"ANNEAL_AFTER": "8000"}, {}, "c11s2")
+    assert [[s for s in cmd if s.startswith("--dependency")] for cmd, _ in submitted[:3]] == \
+        [["--dependency=afterok:8000"]] * 3
+    assert len(submitted) == 4 and submitted[-1][0][-1].endswith(f"--experiment c11s2 --report {prefix}")
 
 
 def test_anneal_report_pairs_only_shared_sets(tmp_path):

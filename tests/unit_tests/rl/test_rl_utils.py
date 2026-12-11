@@ -73,6 +73,12 @@ SEQ = 4
 VOCAB = 768
 
 
+def test_positive_only_margin_needs_a_margin():
+    assert RLConfig(grpo_logit_margin=-3.0, grpo_logit_margin_positive_only=True)
+    with pytest.raises(ValueError, match="positive_only"):
+        RLConfig(grpo_logit_margin_positive_only=True)
+
+
 def test_disagg_refit_reads_migrated_rl_config(monkeypatch):
     """Refit uses RLConfig while shard layout remains a launch argument."""
     rl_config = RLConfig(refit_method="nccl", refit_execution_batch_bytes=4096)
@@ -1306,7 +1312,8 @@ class TestRLUtils:
 
     @pytest.mark.parametrize("margin", [-1.2, 0.0, 1.2])
     @pytest.mark.parametrize("packed", [False, True])
-    def test_grpo_logit_margin(self, margin, packed):
+    @pytest.mark.parametrize("positive_only", [False, True])
+    def test_grpo_logit_margin(self, margin, packed, positive_only):
         """Only the clipped response-token surrogate receives the frozen margin-CE gradient factor."""
         # .95 is the one scored confident token (above GRPO_FORK_PROB); the masked .9 sits on the threshold.
         old = torch.tensor([[.3, .95, .5], [.4, .2, .9]]).log()
@@ -1328,6 +1335,10 @@ class TestRLUtils:
         p = old.detach().exp()
         shifted = (p.logit() - margin).sigmoid()
         weights = (1 - shifted) / (1 - p)
+        if positive_only and margin:
+            # Good answers only, rescaled by exp(-m) so that a confident token (p -> 1) keeps weight 1.
+            weights = torch.where(token_adv > 0, weights * math.exp(-margin), torch.ones_like(weights))
+            assert torch.allclose(weights[token_adv > 0], 1 / (p + (1 - p) * math.exp(margin))[token_adv > 0])
         ratio = (current - old).exp()
         pg = -torch.minimum(ratio * token_adv, ratio.clamp(.8, 1.2) * token_adv)
         kl = (ref - current).expm1() - (ref - current)
@@ -1336,7 +1347,8 @@ class TestRLUtils:
         stats = {}
         loss, got_kl, got_ratio, got_entropy, *_ = rl_utils.calculate_grpo_loss(
             current, old, ref, advantages, .2, .2, .1, .03, grpo_logit_margin=margin,
-            response_mask=mask, margin_stats=stats, **layout
+            response_mask=mask, margin_stats=stats, grpo_logit_margin_positive_only=positive_only,
+            **layout
         )
         fork = mask & (p < rl_utils.GRPO_FORK_PROB)
         forks, scored = stats.pop("rl/fork_token_fraction")

@@ -324,6 +324,7 @@ def forward_step(data_iterator, model: GPTModel, loss_only: bool = False):
                     clamp_eps_upper=cfg.rl.grpo_clamp_eps_upper,
                     kl_beta=cfg.rl.grpo_kl_beta,
                     grpo_logit_margin=cfg.rl.grpo_logit_margin,
+                    grpo_logit_margin_positive_only=cfg.rl.grpo_logit_margin_positive_only,
                     response_mask=loss_mask,
                     margin_stats=margin_stats,
                     entropy_weight=cfg.rl.grpo_entropy_term_weight,

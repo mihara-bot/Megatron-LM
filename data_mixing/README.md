@@ -803,3 +803,36 @@ plan's sets, so its numbers compare directly with the ×2 table above. A is 1.63
 - **The gain per doubling depends on the domain.** At ×2 the gain was −0.055 for code (0.17% of the data) and −0.036 for c06-research (12%). For code, the gain follows ln(share) up to ×3.
 - **Whether repeats beat weights depends on the dose.** For a small domain, repeat it as extra samples. For a large one, weight it, because repeats displace unique background data. Each comparison rests on one seed.
 - **Doubling a large domain has a measurable price.** For c06, the group mean rises by 0.005 with fresh data, 0.009 with weights and 0.013 with repeats. The noise floor is about 0.001. In return, bench9 improves by about 0.01, mostly through sciq.
+
+## Llama R2 decay arms: a second data order
+
+The B versus C-rep ranking reverses between code (C-rep 0.009 ahead) and c06 (B 0.0024 ahead), and each
+comes from one data order. A2 − A measures only GPU nondeterminism, because A2 replays A's order. These
+experiments repeat B and C-rep on a second order of the same phase.
+
+- **The second order.** `anneal_plan.py --order-seed 2` permutes the phase's natural blocks with seed 2 and
+  uses the result as A's order.
+  - Every arm follows it. B trains on A's new order with the same weights, because the label spans
+    are looked up by original position. C replaces target-free slots of the new order. C-rep repeats A's
+    target pieces in the new order.
+  - The fork, the blocks, the fresh pool and the validation sets are unchanged. c06s2 rebuilds the c06
+    `target` and `target_large` sets with the same seed, so they hold the same documents.
+  - Without `--order-seed`, plans are unchanged, and so are their ids.
+- **Runs.** Each experiment runs A2, B and C-rep. A2 is A on the new order, the baseline of the other two.
+
+| Experiment | Target | Factor | Runs | Also measures |
+|---|---|---:|---|---|
+| `c06s2` | c06-research | 2 | A2, B, C-rep, plus benchmarks | benchmark noise across data orders (A2 of c06s2 against A2 of c06) |
+| `c11s2` | c11-code | 2 | A2, B, C-rep | data-order noise on the code sets (A2 of c11s2 against A) |
+
+- **Pairing.** `minus_A` compares A2 with the TPP-50 A on the shared sets, which gives the data-order noise
+  at the endpoint. `minus_A2` gives B and C-rep on the new order.
+- **Scheduling.**
+  - `ANNEAL_SERIAL=1` starts each arm after the previous one succeeds, so an experiment uses one 8-GPU job at a time.
+  - `ANNEAL_AFTER=JOB` makes the first arm wait for another job. Without `ANNEAL_SERIAL`, every arm waits for it.
+  - Each arm takes about 2.4 hours, so three arms take about 7.5 hours in series.
+
+```bash
+ANNEAL_SERIAL=1 python -m data_mixing.r2_anneal --experiment c06s2
+ANNEAL_SERIAL=1 ANNEAL_AFTER=<last c06s2 arm> python -m data_mixing.r2_anneal --experiment c11s2
+```

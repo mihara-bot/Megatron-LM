@@ -11,9 +11,13 @@ duration A and, when the experiment has one, with its own rerun A2. --experiment
          own target and target_large and every other cluster's v1 validation set. After the arms, one GPU scores
          the 27500 checkpoints on the 12 small lm-eval tasks and with data_mixing/bench_bpb.py
          (data_mixing/r2_anneal_eval.sh)
+  c06s2  c06 again on a second data order of the phase (anneal_plan.py --order-seed 2): A2 (A on that order), B,
+         C-rep, with the benchmarks. Same validation sets as c06 (the plan rebuilds them with the same seed)
+  c11s2  c11 on the second data order: A2 (A on that order), B, C-rep, on the duration experiment's validation sets
 
 ANNEAL_QOS selects the training arms' QoS (default standard, e.g. polaris_idle); the CPU and evaluation jobs always
-use standard QoS.
+use standard QoS. ANNEAL_AFTER=JOB makes the arms wait for that job to succeed. ANNEAL_SERIAL=1 starts each arm after
+the previous one succeeds instead (one 8-GPU job at a time; the first waits for ANNEAL_AFTER).
 """
 import argparse
 import contextlib
@@ -42,6 +46,11 @@ EXPERIMENTS = {
     "c11x3": dict(target="c11-code", factor=3, plan="r2_c11_anneal_x3_v1", runs={"C-fresh": "C-fresh"}),
     "c06": dict(target="c06-research", factor=2, plan="r2_c06_anneal_v1",
                 runs={"A2": "A", "B": "B", "C-fresh": "C-fresh", "C-rep": "C-rep"}, benchmarks=True),
+    # A second data order: A2 is A on that order, the baseline of B and C-rep.
+    "c06s2": dict(target="c06-research", factor=2, order_seed=2, plan="r2_c06_anneal_s2_v1",
+                  runs={"A2": "A", "B": "B", "C-rep": "C-rep"}, benchmarks=True),
+    "c11s2": dict(target="c11-code", factor=2, order_seed=2, plan="r2_c11_anneal_s2_v1",
+                  runs={"A2": "A", "B": "B", "C-rep": "C-rep"}),
 }
 COMMON = dict(start=DECAY, steps=END - DECAY, window=20, gbs=256, length=4096, train_iters=55000, seed=1234,
               cache_hash="007512f27f1018a6b238f0b65cedc363")
@@ -51,7 +60,8 @@ GROUPS = Path(__file__).resolve().parent / "configs/climbmix_groups_v1.json"
 
 def spec(name):
     experiment = EXPERIMENTS[name]
-    return dict(COMMON, target=experiment["target"], factor=experiment["factor"])
+    order = {"order_seed": experiment["order_seed"]} if experiment.get("order_seed") else {}
+    return dict(COMMON, target=experiment["target"], factor=experiment["factor"], **order)
 
 
 def duration_prefix(out, duration):
@@ -92,6 +102,8 @@ def launch(plan, prefix, fork, env, queue, name="c11", dry=False):
     train = ["--nodes=2", "--ntasks-per-node=1", "--gpus-per-node=4", "--cpus-per-task=64",
              "--mem=256G", "--time=24:00:00"]
     qos = env.get("ANNEAL_QOS", "polaris_std_zhuangxinlin")
+    serial = env.get("ANNEAL_SERIAL") == "1"
+    wait = env.get("ANNEAL_AFTER") or None
     jobs = []
     for label, arm in experiment["runs"].items():
         run = prefix.with_name(prefix.name + "_" + label)
@@ -104,8 +116,11 @@ def launch(plan, prefix, fork, env, queue, name="c11", dry=False):
                          VALID_SETS=str(prefix / "valid_sets.tsv"), VAL_GROUPS="1",
                          CONFIG="llama3_r2", MODE="pilot", OPT="muon", LR="2e-3", SEED="1234", GPUS_PER_NODE="4")
         print(f"{label}: arm {arm}, load {fork} iter {DECAY}, train through {END}", flush=True)
-        jobs.append(submit(run.name, ["bash", "data_mixing/pilot_arm.sh", "--slurm"], train,
-                           stage_env, queue, ledger, None, dry, qos=qos))
+        job = submit(run.name, ["bash", "data_mixing/pilot_arm.sh", "--slurm"], train,
+                     stage_env, queue, ledger, wait, dry, qos=qos)
+        jobs.append(job)
+        if serial:
+            wait = job
     after = ":".join(jobs) or None
     if dry or not (prefix / "report.DONE").exists():
         cmd = ["python", "-m", "data_mixing.r2_anneal", "--experiment", name, "--report", str(prefix)]

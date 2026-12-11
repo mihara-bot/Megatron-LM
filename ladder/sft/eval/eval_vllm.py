@@ -303,6 +303,15 @@ def summarize(results: Sequence[Mapping[str, Any]], problems: Mapping[str, Seque
                 raise RuntimeError(f"eval {task}: expected {num_samples} samples for every problem")
             for k in pass_k_values(num_samples):
                 metrics[f"{task}/pass@{k}"] = sum(pass_at_k(num_samples, c, k) for c in correct.values()) / n_prob
+            if task_problems and task_problems[0].grader == "gsm8k":
+                # The GSM8K grader falls back to the last number of the text; the zero-RL reward pays only a boxed
+                # correct answer (ladder/rl/gsm8k_agent.py), so report that too
+                boxed = {p.index: 0 for p in task_problems}
+                for r in sampled:
+                    boxed[r["index"]] += int(bool(r["correct"]) and bool(r["boxed"]))
+                for k in pass_k_values(num_samples):
+                    metrics[f"{task}/boxed_pass@{k}"] = sum(
+                        pass_at_k(num_samples, c, k) for c in boxed.values()) / n_prob
             if countdown_diagnostics and task_problems[0].grader == "countdown":
                 from countdown.countdown_solver import canonical, parse
 

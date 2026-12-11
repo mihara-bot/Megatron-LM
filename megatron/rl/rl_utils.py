@@ -2179,6 +2179,17 @@ def maybe_log_training_metrics(
         dist.broadcast_object_list(payload, src=0)
         pipeline_metrics = payload[0]
 
+    assembled = pipeline_metrics.get('rollout_pipeline_assembled_count', 0)
+    if tb_writer and assembled:
+        # With --grpo-filter-groups-with-same-reward, the share of sampled groups dropped (all answers
+        # got the same reward) and regenerated, and the groups sampled for this trainer batch.
+        tb_writer.add_scalar(
+            'rl/filtered_group_fraction',
+            pipeline_metrics['rollout_pipeline_filtered_count'] / assembled,
+            current_iteration,
+        )
+        tb_writer.add_scalar('rl/sampled_groups', assembled, current_iteration)
+
     if not wandb_writer:
         return
 
@@ -3151,6 +3162,7 @@ def calculate_grpo_loss(
     grpo_logit_margin: float = 0.0,
     response_mask: torch.Tensor | None = None,
     margin_stats: dict[str, torch.Tensor] | None = None,
+    grpo_logit_margin_positive_only: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Get GRPO loss, the kl term of the loss and the pi/pi_{old} ratios.
 
@@ -3170,6 +3182,8 @@ def calculate_grpo_loss(
         seq_lengths: (optional) For packed sequences: original lengths of each sequence.
         grpo_logit_margin: signed logit margin for weighting the policy surrogate by the
             margin-CE gradient factor evaluated at the frozen old policy.
+        grpo_logit_margin_positive_only: weight only tokens with a positive advantage, by the
+            factor divided by exp(m) so a confident token keeps weight 1; other tokens get 1.
         response_mask: scored tokens for reporting margin weights.
         margin_stats: optional output of [sum, token count] report entries: the share of scored
             tokens whose old-policy probability is below GRPO_FORK_PROB (also at margin 0) and,
@@ -3241,6 +3255,14 @@ def calculate_grpo_loss(
     if grpo_logit_margin != 0.0:
         old_ce = (-old_logprobs.detach().double()).clamp_min(0)
         weights = token_margin_scale(old_ce, grpo_logit_margin).float()
+        if grpo_logit_margin_positive_only:
+            # As in SFT, where every target is a good answer: the weight tilts only the tokens of
+            # answers being reinforced. It tends to exp(m) as p_old -> 1; divided by that, confident
+            # tokens keep weight 1, so good and bad answers stay balanced and only fork tokens of good
+            # answers change weight, up to exp(-m) as p_old -> 0.
+            weights = torch.where(
+                advantages > 0, weights * math.exp(-grpo_logit_margin), torch.ones_like(weights)
+            )
         is_weights = is_weights * weights
         if margin_stats is not None:
             if response_mask is None:

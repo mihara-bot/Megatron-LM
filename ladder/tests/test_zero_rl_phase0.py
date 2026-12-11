@@ -108,6 +108,8 @@ def test_summarize_endings_and_token_metrics():
             eval_vllm.grade_completion(task, p, 3, "\\boxed{2}", 2, "stop", None, stats)]
     m = eval_vllm.summarize(rows, {"gsm8k_train": [p]}, num_samples=4, greedy=False)
     assert m["gsm8k_train/pass@1"] == pytest.approx(2 / 4)    # the unboxed "so 1" counts (last number)
+    assert m["gsm8k_train/boxed_pass@1"] == pytest.approx(1 / 4)    # ... but not for the strict reward
+    assert m["gsm8k_train/boxed_pass@4"] == pytest.approx(1.0)
     assert m["gsm8k_train/boxed_rate"] == pytest.approx(2 / 4)
     assert m["gsm8k_train/eos_rate"] == pytest.approx(2 / 4)
     assert m["gsm8k_train/stop_string_rate"] == pytest.approx(1 / 4)
@@ -268,6 +270,10 @@ def test_gsm8k_train_tasks():
     assert pf.prompt.endswith(pz.prompt.split("\n\n", 1)[1])
     assert pf.prompt.count("Problem:\n") == 3 and pf.prompt.count("\\boxed{") == 3   # instruction + 2 answers
     assert "\\boxed{22}" in pf.prompt and "\\boxed{65}" in pf.prompt and pz.gold == pf.gold == "5"
+    # the zero-RL test task: the same template and stop on the test split
+    test = tasks["gsm8k_fewshot"]
+    assert test.path == "/data/gsm8k/main/test-00000-of-00001.parquet" and test.expected_size == 1319
+    assert (test.prompt_template, test.stop, test.grader, test.default) == (few.prompt_template, few.stop, "gsm8k", False)
 
 
 def dataclass_replace(task):
