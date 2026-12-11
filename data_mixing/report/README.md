@@ -48,35 +48,89 @@
 
 ## 模型驱动配比（RegMix）
 
-在 8 个主题组的权重上做 RegMix，能找到明显降低验证 loss 或 benchmark bpb 的配比，但两者不能兼得。这个冲突从 65M 保持到 377M。
+按验证 loss 挑和按 benchmark 挑，会得到方向相反的最优配比：前者把 science 从 34% 砍到 8%，后者把它加到 57%。原因是两个目标里 science 的分量不同，不是噪声；这个冲突在 65M 和 377M 上都成立。
 
-- **扫描**：围绕 m1 采样 192 个 Dirichlet 配比，每个在 65M 上训练 1.05B token。二次模型的 LOO rmse 为组均值 0.0062、bench9 0.0109，秩相关 0.88、0.74。
-- **信号与噪声**：配比之间的离散度除以 seed 噪声，组均值为 4.5，cluster 为 6.6，bench9 为 2.7，choice9 为 3.6。带上 boolq 和 commonsense_qa 两个标签任务的 11 任务平均只有 0.8，等于纯噪声，所以 benchmark 目标只用 9 个非标签任务。
-- **两类目标方向相反**：组均值与 bench9 的 Spearman 为 −0.16。science_nature 的权重与组均值正相关（+0.22，多 science 伤 loss），与 bench9 和 choice9 负相关（−0.59、−0.74，多 science 帮 benchmark）。
-- **原因在目标定义**：组均值给每组 1/8 的权重，而 m1 给 science 34% 的 token。在 m1 附近多给 1% 权重，science 只让组均值降 0.0003，business 降 0.0018。
-- **拟合方向可靠，幅度高估**：在最优点附近预测误差约 ±0.01；bench-best 的实测增益比预测少约 0.011。
+### 做了什么
+
+- **配比**：8 个主题组各占多少训练 token。基准是 m1（ClimbMix 原生配比），其中 science_nature 占 34%。
+- **挑选**：在 65M 小模型上训练 192 个随机配比（各 1.05B token），拟合一个回归模型预测任意配比的得分，再挑出预测最好的配比。
+- **两个打分目标**：
+    - 组均值 loss：验证集按 8 个主题组分开，每组算一个 loss，再简单平均。每组各占 1/8，不管它在训练数据里占多少。
+    - bench9：9 个 benchmark 任务上正确答案的 bpb（每字节比特数）平均，越低说明模型越倾向正确答案。用 bpb 而不用准确率，是因为这个规模下准确率接近随机。
+- **验证**：挑出的配比在 65M 和 377M 上各重新训练 3 个 seed，与 m1 比较。
+
+### 结果：两种目标挑出相反的配比
 
 ![RegMix 目标冲突](fig_regmix_tradeoff.png)
 
 *来源：Polaris tmp/regmix2：verify1.json（65M）与 r1_objective.json（377M）；标准误由 m1 的 seed 噪声估计。*
 
-四个配比的位置从 65M 到 377M 只有小幅移动，且都没有进入左下角。bench-best 在 377M 上的 bench9 增益反而变大（−0.0067 → −0.0164）。
+图中越靠左下越好。按组均值挑的 group-best 在左上（loss 更好、benchmark 更差），按 bench9 挑的 bench-best 在右下，没有配比进入左下角。从 65M 到 377M，各点的位置基本不变。
 
-| 配比 | 规模 | Δ 组均值 | Δ cluster | Δ bench9 | Δ choice9 |
-| --- | --- | --- | --- | --- | --- |
-| group-best | 65M | −0.016 | −0.002 | +0.025 | +0.006 |
-| cluster-best | 65M | +0.010 | −0.012 | +0.021 | +0.005 |
-| bench-best | 65M | +0.061 | +0.064 | −0.0067 | −0.0022 |
-| choice9-best | 65M | +0.068 | | +0.002 | −0.0017 |
-| group-best | 377M | −0.0122 | −0.0006 | +0.0231 | +0.0105 |
-| cluster-best | 377M | +0.0099 | −0.0097 | +0.0161 | +0.0073 |
-| bench-best | 377M | +0.0555 | +0.0600 | −0.0164 | −0.0019 |
-| choice9-best | 377M | +0.0588 | +0.0686 | −0.0112 | −0.0037 |
+| 主题组 | m1 | group-best | bench-best |
+| --- | --- | --- | --- |
+| science_nature | 34.2% | 7.9% | 57.1% |
+| health | 15.1% | 11.3% | 2.2% |
+| education | 14.3% | 13.5% | 0.6% |
+| consumer | 12.9% | 16.1% | 19.9% |
+| games_arts | 7.8% | 12.8% | 0.8% |
+| computing | 7.1% | 16.0% | 1.1% |
+| society | 4.9% | 12.5% | 18.2% |
+| business | 3.7% | 9.8% | 0.0% |
 
-各 3 个 seed，相对 m1；负数更好。
+group-best 接近 8 组均分，bench-best 把一半以上给了 science。
 
-- **377M 上其余指标**（3 个 seed，相对 m1）：cluster-best 把 cluster 目标降 0.0097，但组均值升 0.0099，说明它不是折中。choice9 上 bench-best 和 choice9-best 降 0.0019 和 0.0037，group-best 升 0.0105（seed 标准差 0.002）。
-- **准确率在这两个规模上没有信号**：65M 上 hellaswag、winogrande、piqa、copa 都在随机水平，acc 的离散度约等于二项噪声。
+### 为什么 group-best 要砍 science
+
+每个组的 loss 主要看自己的权重，而且边际递减：权重翻一倍带来的下降差不多是固定的，与原来是多少无关。所以一个组的 loss 变化取决于权重变了几倍，而不是变了几个百分点。
+
+| 主题组 | 权重变化 | 377M 上本组 loss 变化 |
+| --- | --- | --- |
+| science_nature | 34% → 8%（×0.23） | +0.111 |
+| health | ×0.75 | +0.027 |
+| consumer | ×1.25 | −0.006 |
+| education | ×0.94 | −0.002 |
+| games_arts | ×1.6 | −0.051 |
+| society | ×2.6 | −0.044 |
+| business | ×2.6 | −0.059 |
+| computing | ×2.3 | −0.074 |
+
+- **组均值把 8 个组同等看待**：science 一个组输 0.111，四个小组各赢 0.04–0.07，平均下来是 −0.012。
+- **在 m1 附近也一样**：science 已占 34%，再给 1% 只是 ×1.03，组均值降 0.0003；business 只占 3.7%，再给 1% 是 ×1.27，组均值降 0.0018。所以打分会一直把权重从 science 挪给小组。
+- **按真实数据分布衡量，模型并没有变好**：在按 token 比例构成的验证集（val_all，science 约占 34%）上，group-best 只变了 +0.0013。它的"改进"来自"每组算 1/8"的打分方式。
+
+### 为什么 bench-best 要加 science
+
+9 个 benchmark 里有 4 个是小学科学题（ARC-Easy、ARC-Challenge、OpenBookQA、SciQ），它们直接受益于 science 数据。
+
+| 任务 | group-best | bench-best |
+| --- | --- | --- |
+| sciq | +0.090 | −0.073 |
+| arc_easy | +0.075 | −0.037 |
+| arc_challenge | +0.054 | −0.029 |
+| openbookqa | +0.038 | −0.011 |
+| social_iqa | −0.032 | −0.032 |
+| 其余 4 个（copa、hellaswag、piqa、winogrande） | 约 0 | 约 0 |
+| bench9（9 个任务平均） | +0.023 | −0.016 |
+
+377M 上相对 m1 的 bpb 变化，越低越好。
+
+- **这 4 个科学任务决定了 bench9 的方向**：group-best 在它们上面变差，bench-best 在它们上面变好，其余任务大致抵消。
+- **bench-best 的代价**：它还把 consumer 和 society 加到约 20%，帮了 social_iqa 这类日常常识题；另外五个组被压到 2.2% 以下，这五组的 loss 上升 0.07–0.13，组均值和 val_all 都上升约 0.055。
+
+### 结论
+
+- **说"最优配比"之前，必须先说清楚用什么分布打分。** 组均值、按 token 比例、按聚类数、benchmark，四种打分给出四个答案。例如按聚类数打分时，science、games、education 各有 4 个聚类，于是各拿到 20–28%；这个配比在组均值上反而比 m1 差 0.010。
+- **差异远大于噪声**：377M 上组均值和 bench9 的 seed 标准差是 0.002 和 0.008，两个配比之间的差距是 0.012–0.056。
+- **两种目标之间能兼顾的空间很小**：65M 的拟合显示，组均值保持在 m1 水平时，bench9 最多降约 0.009。
+- **对论文**：这一节可以作为动机，说明配比优化前要先声明目标分布，loss 和 benchmark 不能互相替代。
+
+### 细节
+
+- 回归模型是二次的，留一误差为组均值 0.0062、bench9 0.0109。在最优点附近预测误差约 ±0.01：方向可靠，幅度偏大，bench-best 的实测增益比预测少约 0.011。
+- 配比之间的差异是 seed 噪声的 4.5 倍（组均值）和 2.7 倍（bench9）。boolq 和 commonsense_qa 的答案只是 yes/no 或一个字母，bpb 主要反映答案先验，加进来后信号消失，所以 bench9 去掉了这两个任务。
+- 377M 上 choice9（只在选项之间比较的另一种 benchmark 指标）与 bench9 同向：bench-best −0.0019，group-best +0.0105。
+- 准确率在两个规模上都没有信号：65M 上 hellaswag、winogrande、piqa、copa 都接近随机。
 
 ## 稳定期配对 pilot（A–E）
 

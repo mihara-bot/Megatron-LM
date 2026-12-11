@@ -4,6 +4,7 @@
 #   bash data_mixing/mix_sweep.sh data_mixing/configs/sweeps/m1_lr.jsonl        # submit from the repo root, env activated
 #   JOBS=8 bash data_mixing/mix_sweep.sh LIST                                   # at most 8 jobs (default: one per run)
 #   CONFIG=llama3_mix_r1 GPUS=4 POOL=... bash data_mixing/mix_sweep.sh LIST     # the R1-sized proxy, 4 GPUs per run
+#   CONFIG=llama3_mix_r2 GPUS=8 POOL=... bash data_mixing/mix_sweep.sh LIST     # the R2-sized proxy, 8 GPUs per run
 #   DRY_RUN=1 bash data_mixing/mix_sweep.sh LIST                                # print the sbatch commands only
 #   python data_mixing/objective.py --pool "$POOL" logs/mix_*.out               # results
 #
