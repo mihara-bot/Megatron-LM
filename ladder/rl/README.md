@@ -118,3 +118,36 @@ Adam. A weight metric of zero means the batch had no scored tokens of that kind.
 Set `SFT_RUN` to select another completed plain Llama3-R1 SFT run under
 `$OUT_ROOT/sft`; prepare its matching question pool and set `RL_DATA`. Use the
 same checkpoint and pool throughout a comparison, including on resume.
+
+## Zero-RL phase 0: training signal of the pretrained models
+
+Before any GRPO straight from a pretrained model (no SFT), `ladder/rl/zero_phase0.py` measures with vLLM, without
+training, whether such a run would get a gradient. Each model samples 64 answers at the rollout settings
+(temperature 1, top-p 1) for the first 1024 GSM8K training problems, once with the SFT prompt (`gsm8k_train`) and
+once after two worked examples (`gsm8k_train_fewshot`); both end an answer at "\nProblem:". The models are the five
+Llama3-R2 SFN pretraining margins of the 5x5 matrix (`--rungs r1` adds the five R1 runs). The reference is the R2
+SFT model the Llama R2 Countdown GRPO runs started from, on the same GSM8K problems and on the Countdown RL
+validation problems at their 512-token context. Every job passes `--token-stats` to `eval_vllm.py`, which keeps
+the sampled tokens' probabilities: the fork-token share (below 0.9, as `rl/fork_token_fraction`) and, for
+m = ±1.2 and ±3, how much the GRPO margin weight varies between tokens. Adam cancels a constant weight, so a fork /
+confident weight ratio near 1 means the margin cannot change the update; that is what made ±1.2 a no-op after SFT.
+
+~~~bash
+python3 -m ladder.rl.zero_phase0             # plan; MISSING lines name absent exports or data
+python3 -m ladder.rl.zero_phase0 --submit    # one 1-GPU job per model, polaris_idle (--qos to change)
+python3 -m ladder.rl.zero_phase0_report      # logs/zero_rl_phase0/report.md and table.csv
+python -m pytest ladder/tests/test_zero_rl_phase0.py -p no:cacheprovider -o addopts=""
+~~~
+
+The GSM8K tasks need HF `openai/gsm8k` `main/train-00000-of-00001.parquet` under the data root, next to the test
+file. The report gives, per model and prompt:
+
+- pass@1/8/64, and boxed pass@1: the GSM8K grader otherwise accepts the last number of the text, which an RL policy
+  can learn to game, so a strict reward pays only boxed answers;
+- how answers end (EOS, the stop string, the length limit): a base model that never stops needs the stop string
+  (Megatron inference supports stop words) or a length penalty;
+- mix@G: the share of groups of G answers that are neither all wrong nor all right, the only ones with a gradient,
+  and G / mix@G answers sampled per useful group with `--grpo-filter-groups-with-same-reward` (dropped groups are
+  regenerated). "Pool" filters problems by solvability on half of the samples and measures the other half;
+- fork-token share and margin weight ratios, for correct and wrong answers separately. In GRPO the margin weight
+  multiplies the surrogate for both advantage signs, and early in zero-RL most answers are wrong.

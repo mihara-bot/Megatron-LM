@@ -196,7 +196,8 @@ def test_eval_config_loads():
     cfg = eval_vllm.load_config(str(REPO / "ladder/sft/eval/math_passk.yaml"), "/data")
     tasks = {t.name: t for t in cfg["tasks"]}
     assert list(tasks) == ["gsm8k", "math", "math500", "amc23", "countdown", "countdown_sft",
-                           "countdown_rl_validation", "countdown_multi", "harp_multi", "grid_shortest_multi"]
+                           "countdown_rl_validation", "countdown_multi", "harp_multi", "grid_shortest_multi",
+                           "gsm8k_train", "gsm8k_train_fewshot"]
     assert tasks["harp_multi"].grader == "math"
     assert tasks["grid_shortest_multi"].grader == "shortest_path"
     assert [t.name for t in cfg["tasks"] if t.default] == ["gsm8k", "math", "amc23", "countdown"]

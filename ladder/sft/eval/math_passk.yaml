@@ -116,6 +116,48 @@ tasks:
     grader: shortest_path
     gold_fields: [shortest_paths]
     max_new_tokens: 512
+  gsm8k_train: &gsm8k_train_task
+    # HF openai/gsm8k, config main, split train: the zero-RL prompt pool (ladder/rl/zero_phase0.py measures the
+    # pretrained models on its first problems). The SFT prompt; a base model may go on with a new "Problem:"
+    # instead of EOS, so that ends the completion (SFT models never write it)
+    default: false
+    path: "{data_root}/gsm8k/main/train-00000-of-00001.parquet"
+    expected_size: 7473
+    problem_field: question
+    gold_field: answer
+    grader: gsm8k
+    max_new_tokens: 512
+    stop: ["\nProblem:"]
+  gsm8k_train_fewshot:
+    # The same problems after two worked examples (written for this file, not from GSM8K) that show the boxed
+    # answer, the base-model prompt in the style of the countdown task
+    <<: *gsm8k_train_task
+    prompt_template: |
+      Solve the following math problem. Make sure to put the answer (and only answer) inside \boxed{}.
+
+      Problem:
+      A bakery sells muffins for $3 each and cookies for $2 each. Mia buys 4 muffins and 5 cookies. How many dollars does she spend?
+
+      Solution:
+      The muffins cost 4 * 3 = 12 dollars.
+      The cookies cost 5 * 2 = 10 dollars.
+      In total she spends 12 + 10 = 22 dollars.
+
+      The answer is \boxed{22}.
+
+      Problem:
+      A water tank holds 120 liters. On Monday a quarter of the water is used, and on Tuesday another 25 liters are used. How many liters are left in the tank?
+
+      Solution:
+      On Monday 120 / 4 = 30 liters are used, which leaves 120 - 30 = 90 liters.
+      On Tuesday 25 more liters are used, which leaves 90 - 25 = 65 liters.
+
+      The answer is \boxed{65}.
+
+      Problem:
+      {problem}
+
+      Solution:
 
 sampling:
   temperature: 0.6

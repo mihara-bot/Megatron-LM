@@ -19,10 +19,19 @@ EOS or a stop string within max_new_tokens. vLLM samples differently from HF gen
 are not identical to the pipeline's, only equal in distribution.
 
 Output (--output-dir): <task>.jsonl (one record per completion, with gold), summary.json (metrics and settings).
+
+--token-stats (for RL planning, ladder/rl/zero_phase0.py) also asks vLLM for the log-probability of every sampled
+token and stores per-completion sums in the record's ``token_stats``: token count, summed NLL, the number of fork
+tokens (probability below GRPO_FORK_PROB, as rl/fork_token_fraction in megatron/rl/rl_utils.py) and, for each
+signed logit margin in TOKEN_STAT_MARGINS, the sum, sum of squares and fork-token sum of the GRPO margin weight
+1 / (1 - p + p e^-m). The probabilities are the model's own (vLLM returns them before temperature / top-p), i.e.
+what GRPO's old-policy log-probabilities are at sampling temperature 1. Generation then runs in chunks of
+--chunk-problems problems to bound the memory the per-token log-probabilities take.
 """
 
 import argparse
 import json
+import math
 import os
 import sys
 import time
@@ -42,6 +51,69 @@ from math_grader import (  # noqa: E402
     sympy_available,
 )
 from prepare_sft_data import PROMPT_TEMPLATE, render_template  # noqa: E402
+
+GRPO_FORK_PROB = 0.9                          # megatron/rl/rl_utils.py GRPO_FORK_PROB
+TOKEN_STAT_MARGINS = (-3.0, -1.2, 1.2, 3.0)   # signed GRPO logit margins m (= ±d * 60: d 0.02 and 0.05)
+
+
+def margin_weight(p: float, margin: float) -> float:
+    """GRPO margin weight of a token with old-policy probability p: 1 / (1 - p + p e^-m), the factor by which a
+    target-logit margin m scales the log-probability gradient (megatron token_margin_scale)."""
+    return 1.0 / (1.0 - p + p * math.exp(-margin))
+
+
+def margin_key(margin: float) -> str:
+    """Metric suffix of a signed margin: -1.2 -> 'm-1.2', 3.0 -> 'm+3'."""
+    return f"m{margin:+g}"
+
+
+def sampled_logprobs(token_ids: Sequence[int], logprobs: Optional[Sequence[Mapping[int, Any]]]) -> List[float]:
+    """The log-probability of each sampled token from vLLM's per-position {token id: Logprob} (logprobs=0)."""
+    if logprobs is None or len(logprobs) != len(token_ids):
+        raise ValueError(f"expected one logprob entry per generated token ({len(token_ids)}), "
+                         f"got {None if logprobs is None else len(logprobs)}")
+    return [float(step[tok].logprob) for tok, step in zip(token_ids, logprobs)]
+
+
+def token_stats(logprobs: Sequence[float], margins: Sequence[float] = TOKEN_STAT_MARGINS) -> Dict[str, Any]:
+    """Per-completion sums (see the module docstring); token_stat_metrics turns summed rows into rates."""
+    import numpy as np
+
+    lp = np.asarray(logprobs, dtype=np.float64)
+    p = np.exp(lp)
+    fork = p < GRPO_FORK_PROB
+    out: Dict[str, Any] = {"n": int(lp.size), "nll": float(-lp.sum()), "fork": int(fork.sum()),
+                           "w_sum": [], "w_sq": [], "w_fork": []}
+    for m in margins:
+        w = 1.0 / (1.0 - p + p * math.exp(-m))
+        out["w_sum"].append(float(w.sum()))
+        out["w_sq"].append(float((w * w).sum()))
+        out["w_fork"].append(float(w[fork].sum()))
+    return out
+
+
+def token_stat_metrics(rows: Sequence[Mapping[str, Any]], margins: Sequence[float] = TOKEN_STAT_MARGINS,
+                       prefix: str = "") -> Dict[str, float]:
+    """Pool the token_stats of rows: fork_token_fraction, mean_token_nll and, per margin, the fork / confident ratio
+    of mean weights (rl/margin_weight_fork over rl/margin_weight_confident in the GRPO logs) and the weights'
+    coefficient of variation over tokens. A constant weight is cancelled by Adam, so both measure the part of the
+    margin that can change an update (1 and 0 for a constant weight)."""
+    stats = [r["token_stats"] for r in rows]
+    n = sum(s["n"] for s in stats)
+    if n == 0:
+        return {}
+    fork = sum(s["fork"] for s in stats)
+    out = {f"{prefix}fork_token_fraction": fork / n, f"{prefix}mean_token_nll": sum(s["nll"] for s in stats) / n}
+    for i, m in enumerate(margins):
+        w_sum = sum(s["w_sum"][i] for s in stats)
+        w_sq = sum(s["w_sq"][i] for s in stats)
+        w_fork = sum(s["w_fork"][i] for s in stats)
+        mean = w_sum / n
+        out[f"{prefix}margin_weight_cv_{margin_key(m)}"] = math.sqrt(max(w_sq / n - mean * mean, 0.0)) / mean
+        if 0 < fork < n:
+            out[f"{prefix}margin_weight_fork_over_confident_{margin_key(m)}"] = (
+                (w_fork / fork) / ((w_sum - w_fork) / (n - fork)))
+    return out
 
 
 @dataclass(frozen=True)
@@ -223,14 +295,31 @@ def summarize(results: Sequence[Mapping[str, Any]], problems: Mapping[str, Seque
             metrics[f"{task}/mean_tokens"] = sum(int(r["num_tokens"]) for r in rows) / len(rows)
             if any("fallback" in r for r in rows):
                 metrics[f"{task}/fallback_rate"] = sum(int(bool(r.get("fallback"))) for r in rows) / len(rows)
+            if all("stop_reason" in r for r in rows):
+                # vLLM's stop_reason: None at EOS (or the length limit), the stop string that ended the completion
+                metrics[f"{task}/eos_rate"] = sum(
+                    int(bool(r["finished"]) and r["stop_reason"] is None) for r in rows) / len(rows)
+                metrics[f"{task}/stop_string_rate"] = sum(
+                    int(bool(r["finished"]) and isinstance(r["stop_reason"], str)) for r in rows) / len(rows)
+        with_tokens = [r for r in rows if "token_stats" in r]
+        if with_tokens:
+            metrics.update(token_stat_metrics(with_tokens, prefix=f"{task}/"))
     return metrics
 
 
+_UNSET = object()
+
+
 def grade_completion(task: EvalTask, problem: MathProblem, sample: int, text: str, num_tokens: int,
-                     finish_reason: Optional[str]) -> Dict[str, Any]:
+                     finish_reason: Optional[str], stop_reason: Any = _UNSET,
+                     stats: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     graded = GRADERS[task.grader](text, problem.gold)
     row = {"task": task.name, "index": problem.index, "sample": sample, "num_tokens": int(num_tokens),
            "finished": finish_reason == "stop", "finish_reason": finish_reason, **graded, "text": text}
+    if stop_reason is not _UNSET:
+        row["stop_reason"] = stop_reason
+    if stats is not None:
+        row["token_stats"] = stats
     if problem.problem_id is not None:
         row["problem_id"] = problem.problem_id
     return row
@@ -283,6 +372,10 @@ def main(argv=None) -> None:
     parser.add_argument("--top-p", type=float, default=None)
     parser.add_argument("--max-total-tokens", type=int, help="cap prompt plus generation for each question")
     parser.add_argument("--countdown-diagnostics", action="store_true")
+    parser.add_argument("--token-stats", action="store_true",
+                        help="per-token log-probability statistics of the sampled completions (module docstring)")
+    parser.add_argument("--chunk-problems", type=int, default=64,
+                        help="with --token-stats: problems per vLLM generate call")
     parser.add_argument("--no-greedy", action="store_true")
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--tensor-parallel-size", type=int, default=1)
@@ -291,6 +384,8 @@ def main(argv=None) -> None:
     parser.add_argument("--allow-hf-version-mismatch", action="store_true",
                         help="warn instead of failing when transformers / tokenizers differ from the export's")
     args = parser.parse_args(argv)
+    if args.chunk_problems < 1:
+        parser.error("--chunk-problems must be positive")
 
     hf_versions = local_hf_versions()
     export_hf_versions, hf_diff = compare_hf_versions(args.model, hf_versions)
@@ -341,6 +436,9 @@ def main(argv=None) -> None:
             runs.append((0, dict(n=num_samples, temperature=cfg["temperature"], top_p=cfg["top_p"])))
         for first_sample, sampling in runs:
             t0 = time.time()
+            with_stats = args.token_stats and first_sample >= 0
+            if with_stats:
+                sampling = dict(sampling, logprobs=0)   # the sampled token's log-probability only
             if args.max_total_tokens is None:
                 params = SamplingParams(**sampling, max_tokens=task.max_new_tokens, stop=stop)
             else:
@@ -350,12 +448,17 @@ def main(argv=None) -> None:
                     if limit < 1:
                         raise ValueError(f"{task.name}: prompt exhausts the {args.max_total_tokens}-token budget")
                     params.append(SamplingParams(**sampling, max_tokens=limit, stop=stop))
-            outputs = llm.generate(prompts, params, use_tqdm=False)
-            for problem, out in zip(task_problems, outputs):
-                for j, comp in enumerate(out.outputs):
-                    sample = -1 if first_sample < 0 else j
-                    results.append(grade_completion(task, problem, sample, comp.text, len(comp.token_ids),
-                                                    comp.finish_reason))
+            chunk = args.chunk_problems if with_stats else max(len(prompts), 1)
+            for lo in range(0, len(prompts), chunk):
+                chunk_params = params[lo:lo + chunk] if isinstance(params, list) else params
+                outputs = llm.generate(prompts[lo:lo + chunk], chunk_params, use_tqdm=False)
+                for problem, out in zip(task_problems[lo:lo + chunk], outputs):
+                    for j, comp in enumerate(out.outputs):
+                        sample = -1 if first_sample < 0 else j
+                        stats = token_stats(sampled_logprobs(comp.token_ids, comp.logprobs)) if with_stats else None
+                        results.append(grade_completion(task, problem, sample, comp.text, len(comp.token_ids),
+                                                        comp.finish_reason, getattr(comp, "stop_reason", None),
+                                                        stats))
             kind = "greedy" if first_sample < 0 else f"{num_samples} samples"
             print(f"[eval] {task.name} {kind}: {len(task_problems)} problems, {time.time() - t0:.0f}s", flush=True)
 
@@ -375,7 +478,10 @@ def main(argv=None) -> None:
                "vllm_version": getattr(vllm, "__version__", "?"), "hf_versions": hf_versions,
                "export_hf_versions": export_hf_versions, "num_samples": num_samples, "greedy": greedy,
                "max_problems": max_problems, "temperature": cfg["temperature"], "top_p": cfg["top_p"],
-               "seed": seed, "tasks": [t.name for t in tasks], "max_total_tokens": args.max_total_tokens}
+               "seed": seed, "tasks": [t.name for t in tasks], "max_total_tokens": args.max_total_tokens,
+               "token_stats": args.token_stats}
+    if args.token_stats:
+        summary.update(token_stats_margins=list(TOKEN_STAT_MARGINS), fork_prob=GRPO_FORK_PROB)
     with open(os.path.join(args.output_dir, "summary.json"), "w") as f:
         json.dump(summary, f, indent=2)
     for key in sorted(metrics):
