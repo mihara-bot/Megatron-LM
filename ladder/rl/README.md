@@ -151,3 +151,55 @@ file. The report gives, per model and prompt:
   regenerated). "Pool" filters problems by solvability on half of the samples and measures the other half;
 - fork-token share and margin weight ratios, for correct and wrong answers separately. In GRPO the margin weight
   multiplies the surrogate for both advantage signs, and early in zero-RL most answers are wrong.
+
+## GSM8K GRPO: zero-RL pilot and the margin after SFT
+
+Both graphs train with `ladder/rl/train_countdown.sh` and the agent `LadderGSM8KAgent` (`ladder/rl/gsm8k_agent.py`),
+run their stages through `ladder/rl/gsm8k_stage.sh` and share the question pool `$DATA/rlvr/gsm8k.json`
+(`ladder/rl/prepare_gsm8k.py`: the 7473 GSM8K training problems in a fixed shuffled order, the 1319 test problems in
+file order for online validation). The reward is 1 only for a boxed correct answer. Each update keeps 16 groups of
+8 answers. With `RL_FILTER_GROUPS=1` (`--grpo-filter-groups-with-same-reward`), a group whose answers all got the
+same reward is dropped and replaced by a group for a new question. TensorBoard `rl/filtered_group_fraction` is
+the share of groups dropped, and `rl/sampled_groups` the number of groups sampled for one update. Context: 1024
+tokens with at most 512 generated, as in phase 0. Validation every 25 (zero-RL) or 50 updates on the first 256
+test problems reports `ladder_gsm8k_eval_mean_*`:
+- `pass_at_1` (strict) and `lenient_pass_at_1` (with the grader's last-number fallback);
+- `missing_box_rate`;
+- `eos_rate`, `stop_word_rate` and `length_limit_rate`;
+- answer lengths, separately for correct and wrong answers.
+
+~~~bash
+python -m ladder.rl.run_zero_rl                 # zero-RL: plan; --submit; --arms d0 f0.05 (default) ...
+python -m ladder.rl.run_gsm8k_grpo              # margin after SFT: plan; --submit; --arms zero plus3 minus3 minus3pos
+PYTHONPATH=$PWD:/fast/users/zhuangxinlin/envs/megatron-rlvr-extra-033920da3 \
+    python -m pytest ladder/tests/test_zero_rl_pilot.py -p no:cacheprovider -o addopts=""
+~~~
+
+**Zero-RL** (`run_zero_rl.py`, logs `logs/zero_rl_pilot`). Each arm starts from one pretrained Llama3-R2 SFN
+model of the 5x5 matrix (step 27500, no SFT) at RL margin 0, so the question is whether the pretraining margin
+changes what zero-RL learns. The prompt puts the two worked examples of `gsm8k_fewshot` before the problem. A
+pretrained model goes on with a new problem instead of EOS, so generation stops at `Problem:`. Megatron matches
+stop words on token IDs, so the agent passes the three ways Llama-3 tokenizes `Problem:` after a line break, and it
+keeps the stop word's tokens in the answer that is trained. The graph:
+- `data`: builds the question pool;
+- `probe`: 6 updates;
+- per arm: `train`, `final` (HF export and vLLM evaluation of the last step on the GSM8K test set, few-shot prompt,
+  temperature 1, 16 samples and greedy, strict `boxed_pass@k` in the summary) and `base` (the same evaluation of
+  the pretrained model).
+
+**Margin after SFT** (`run_gsm8k_grpo.py`, logs `logs/gsm8k_grpo_margin`). The arms start from the R2 SFT model of
+the Countdown runs (no margin in either stage) with the SFT prompt (EOS ends an answer). They differ in the GRPO
+margin: 0, +3, −3, and −3 on tokens of answers with a positive advantage only (`RL_MARGIN_POSITIVE_ONLY=1`,
+`--grpo-logit-margin-positive-only`, run directory `..._m-3pos_...`). In that mode the weight
+1 / (p + (1 − p) e^m) is the usual one divided by e^m: confident tokens keep weight 1, as do all tokens of answers
+with a non-positive advantage, so the balance between good and bad answers does not change. A fork token of a good
+answer gets up to e^−m, about 20 at m = −3. This is the SFT analogue: in SFT every target is a good answer. With
+both advantage signs, the weight also tilts the tokens of wrong answers that are being pushed down.
+The graph:
+- `step0`: evaluates the SFT model;
+- `probe`: 6 updates of the positive-only arm;
+- per arm: `train` (1000 updates by default) and `final`, evaluated on the GSM8K test set with the SFT prompt,
+  temperature 1 and 32 samples.
+
+Dynamic sampling draws a new question for every dropped group. Only kept groups count as consumed samples, so a
+preempted and resumed run restarts earlier in the question order and repeats some questions.
