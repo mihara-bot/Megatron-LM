@@ -1935,3 +1935,11 @@ def test_rl_entrypoint_leaves_runtime_setup_to_pretrain(
     assert global_vars.get_run_config() is cfg
     assert global_vars._GLOBAL_TOKENIZER is None
     services.assert_not_called()
+    shutdown.assert_called_once_with(0)
+
+    # A training error is printed and ends the process non-zero: the shutdown's os._exit would hide it.
+    pretrain.side_effect = RuntimeError("rollout check failed")
+    monkeypatch.setattr(global_vars, "_GLOBAL_RUN_CONFIG", None)
+    with pytest.raises(RuntimeError, match="rollout check failed"):
+        runpy.run_path(str(Path(__file__).resolve().parents[3] / "train_rl.py"), run_name="__main__")
+    assert shutdown.call_args.args == (1,)

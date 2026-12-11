@@ -2,6 +2,8 @@
 
 import inspect
 import os
+import sys
+import traceback
 from contextlib import nullcontext
 from functools import partial
 
@@ -467,6 +469,7 @@ if __name__ == "__main__":
             **kwargs,
         )
 
+    exit_code = 0
     try:
         pretrain(
             full_config,
@@ -490,6 +493,17 @@ if __name__ == "__main__":
                 RLCheckpointCallback(),
             ],
         )
+    except SystemExit as exc:
+        # pretrain's early exits (--exit-interval, --exit-duration-in-mins, signal handler) call sys.exit.
+        exit_code = exc.code if isinstance(exc.code, int) else int(exc.code is not None)
+        raise
+    except BaseException:
+        # The shutdown below ends the process with os._exit, before Python would print the traceback:
+        # print it here and exit non-zero, so a failed run neither looks finished nor releases dependents.
+        traceback.print_exc()
+        sys.stderr.flush()
+        exit_code = 1
+        raise
     # RL owns the inference-interface shutdown.
     finally:
-        rl_inference_interface_shutdown()
+        rl_inference_interface_shutdown(exit_code)

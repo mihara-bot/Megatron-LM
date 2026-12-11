@@ -32,8 +32,8 @@ pool_dir="$OUT_ROOT/rlvr/$INIT_NAME/$(basename "$RL_DATA" .json)"
 export RL_RUN_DIR="$pool_dir/${RL_PRESET}_${margin_tag}_lr${RL_LR}_s${RL_SEQ_LEN}_seed${SEED}"
 
 evaluate() {  # evaluate MODEL_DIR OUTPUT_DIR
-    if [[ -s $2/$EVAL_TASK/summary.json && ${FORCE:-0} != 1 ]]; then
-        echo "$2/$EVAL_TASK/summary.json exists"; return
+    if [[ -s $2/summary.json && ${FORCE:-0} != 1 ]]; then   # eval_vllm writes summary.json, <task>.jsonl
+        echo "$2/summary.json exists"; return
     fi
     run bash ladder/sft/eval/run_isolated.sh "$VLLM_PYTHON" ladder/sft/eval/eval_vllm.py \
         --model "$1" --data-root "$DATA_ROOT" --output-dir "$2" --tasks "$EVAL_TASK" \
@@ -42,8 +42,10 @@ evaluate() {  # evaluate MODEL_DIR OUTPUT_DIR
 
 case "$stage" in
     train)
-        if [[ ${DRY_RUN:-0} != 1 ]]; then
-            read -r start < "$INIT_CKPT/latest_checkpointed_iteration.txt"
+        iter_file="$INIT_CKPT/latest_checkpointed_iteration.txt"
+        if [[ ${DRY_RUN:-0} != 1 || -f $iter_file ]]; then
+            # $(<file): Megatron writes the iteration without a final newline, on which `read` fails under set -e
+            start=$(<"$iter_file")
             [[ $start == "$INIT_ITER" ]] || { echo "$INIT_CKPT is at $start, expected $INIT_ITER" >&2; exit 1; }
         fi
         bash ladder/rl/train_countdown.sh   # prints its command under DRY_RUN=1

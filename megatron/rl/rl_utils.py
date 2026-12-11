@@ -3447,7 +3447,12 @@ def megatron_rl_inference_mode(
         logger.debug(f"[{dist.get_rank()}] Exiting inference mode")
 
 
-def rl_inference_interface_shutdown():
+def rl_inference_interface_shutdown(exit_code: int = 0):
+    """Shut down rollout generation and the inference interface, then end the process.
+
+    Args:
+        exit_code: process exit status; the training entry point passes a nonzero one after an error.
+    """
     global _INFERENCE_INTERFACE
     global _ROLLOUT_GENERATOR
     global _ROLLOUT_PIPELINE
@@ -3469,7 +3474,12 @@ def rl_inference_interface_shutdown():
     # It seem the Flask server has non-daemon threads that are preventing the program from exiting.
     # We need to find a way to gracefully complete all in progress requests and shutdown the Flask server.
     import os
-    os._exit(0)
+    import sys
+
+    # os._exit skips the interpreter's flush of the standard streams.
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(exit_code)
 
 
 def _pad_nonnull_with_zeros(data: list[Optional[torch.Tensor]], max_len: int) -> torch.Tensor:

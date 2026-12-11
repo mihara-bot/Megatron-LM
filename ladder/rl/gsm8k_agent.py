@@ -21,6 +21,7 @@ from megatron.rl.agent.pass_at_evaluation_agent import (
 )
 from megatron.rl.agent.reward_only_agent import RewardOnlyAgent
 from megatron.rl.inference import InferenceResponse, LLMChatMessage
+from megatron.rl.types import TokenRollout
 
 EVAL_CONFIG = Path(__file__).resolve().parents[1] / "sft" / "eval" / "math_passk.yaml"
 # Megatron matches stop words on token IDs, not text. Llama-3 splits ".\n\nProblem:\nA" into
@@ -118,6 +119,16 @@ class LadderGSM8KAgent(RewardOnlyAgent):
         if reply.finish_reason == "length":
             return "length"
         return "eos" if reply.token_ids[-1] == self._tokenizer.eod else "stop_word"
+
+    async def _rollout_from_episode(self, request, episode, golden):
+        rollout = await super()._rollout_from_episode(request, episode, golden)
+        reply = episode.responses[-1]
+        if isinstance(rollout, TokenRollout) and reply.token_ids[-1] != self._tokenizer.eod:
+            # Megatron accepts a single-turn answer shorter than the context without a final EOS only when it
+            # stops exactly at the rollout's generation cap (rl_utils.single_turn_termination_ok). Here that is an
+            # answer cut at max_new_tokens or ended by a stop word (get_rollout_response rejects anything else).
+            rollout = rollout.model_copy(update={"generation_cap": len(reply.token_ids) - reply.prompt_length})
+        return rollout
 
     async def evaluation(self, prompt, golden, request):
         # Keep the native token count and how the answer ended before the generic pass@k result reduces the

@@ -145,6 +145,15 @@ def test_stage_train_command(tmp_path):
                      "--env-id", "ladder_gsm8k", "--rollouts-per-step", "128"]
     probe = stage(tmp_path, "train", RL_PRESET="probe", RL_STEPS="6")
     assert "/gsm8k/probe_m0_lr1e-6_s1024_seed1234/ckpt" in probe
+    # the starting checkpoint's iteration, as Megatron writes it (no final newline)
+    iter_file = tmp_path / "ckpts/runs/llama3_r2_muon_lr2e-3_sfn_d0.05/ckpt/tpp50/latest_checkpointed_iteration.txt"
+    iter_file.parent.mkdir(parents=True)
+    iter_file.write_text("27500")
+    assert "torch.distributed.run" in stage(tmp_path, "train")
+    iter_file.write_text("22000")
+    wrong = subprocess.run(["bash", "ladder/rl/gsm8k_stage.sh", "train"], cwd=REPO, env=stage_env(tmp_path),
+                           capture_output=True, text=True)
+    assert wrong.returncode == 1 and "is at 22000, expected 27500" in wrong.stderr
 
 
 def test_train_script_defaults_unchanged_without_filter(tmp_path):
@@ -181,10 +190,10 @@ def test_stage_eval_commands(tmp_path):
         assert "--token-stats" in cmd and "--resume" in cmd and "--no-greedy" not in cmd
         if action == "final":
             assert f"{tmp_path}/ckpts/{model}" in text.split("+ bash")[0]      # the HF export comes first
-        done = tmp_path / "ckpts" / out / "gsm8k_fewshot"
+        done = tmp_path / "ckpts" / out
         done.mkdir(parents=True)
         (done / "summary.json").write_text("{}")
-        assert "summary.json exists" in stage(tmp_path, action)
+        assert f"{done}/summary.json exists" in stage(tmp_path, action)
     assert "+ python -m ladder.rl.prepare_gsm8k" in stage(tmp_path, "data")
 
 
@@ -308,6 +317,7 @@ def test_fewshot_rollout_stop_words_and_strict_reward(tmp_path, monkeypatch):
     from ladder.sft.prepare_sft_data import render_template
     from megatron.rl import GenericGenerationArgs
     from megatron.rl.agent.api import EvaluationRequest, GroupedRolloutRequest
+    from megatron.rl.rl_utils import single_turn_termination_ok
 
     agent, tokenizer = make_agent(tmp_path, monkeypatch)
     prompt = render_template(gsm8k_agent.prompt_template("fewshot"), {"problem": QUESTION})
@@ -331,6 +341,11 @@ def test_fewshot_rollout_stop_words_and_strict_reward(tmp_path, monkeypatch):
         rollout = await group.build_rollout(await group.run_episode())
         assert rollout.problem_id == "5" and rollout.reward == 1
         assert rollout.trajectory == [ids + [7, 8, 9]] and rollout.logprobs == [[-0.5] * 3]
+        # ended by a stop word, not EOS: the generation cap makes Megatron's termination check accept it
+        assert rollout.generation_cap == 3
+        assert single_turn_termination_ok(rollout, rollout.trajectory[0], 1024, tokenizer.eod)
+        assert not single_turn_termination_ok(rollout.model_copy(update={"generation_cap": None}),
+                                              rollout.trajectory[0], 1024, tokenizer.eod)
         gold = {"answer": "5"}
         assert await agent.get_reward("3 + 2 = 5, so 5", gold, "stop") == 0          # unboxed: lenient grader only
         assert await agent.get_reward("\\boxed{6}", gold, "stop") == 0
@@ -375,6 +390,8 @@ def test_sft_prompt_has_no_stop_words(tmp_path, monkeypatch):
     from megatron.rl import GenericGenerationArgs
     from megatron.rl.agent.api import GroupedRolloutRequest
 
+    from megatron.rl.rl_utils import single_turn_termination_ok
+
     agent, tokenizer = make_agent(tmp_path, monkeypatch, prompt="sft")
     seen = {}
 
@@ -388,7 +405,15 @@ def test_sft_prompt_has_no_stop_words(tmp_path, monkeypatch):
 
     async def exercise():
         group = await agent.prepare_group_rollout(request)
-        assert (await group.build_rollout(await group.run_episode())).reward == 1
+        rollout = await group.build_rollout(await group.run_episode())
+        assert rollout.reward == 1 and rollout.generation_cap is None          # ends in EOS: no cap needed
+        capped, _ = make_agent(tmp_path, monkeypatch, prompt="sft", max_new_tokens=8)
+        interface._openai_client.completions.create.side_effect = (
+            lambda **kw: reply(kw["prompt"], "1 2 3 4 5 6 7 8", list(range(8)), finish="length"))
+        group = await capped.prepare_group_rollout(request)
+        rollout = await group.build_rollout(await group.run_episode())
+        assert rollout.generation_cap == 8 and rollout.reward == 0              # cut at max_new_tokens
+        assert single_turn_termination_ok(rollout, rollout.trajectory[0], 512, tokenizer.eod)
 
     asyncio.run(exercise())
     assert "stop" not in seen and "include_stop_str_in_output" not in seen["extra_body"]
