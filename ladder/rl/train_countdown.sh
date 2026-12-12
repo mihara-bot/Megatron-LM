@@ -45,9 +45,14 @@ case "${RL_FILTER_GROUPS:-0}" in
     *) echo "RL_FILTER_GROUPS must be 0 or 1" >&2; exit 2 ;;
 esac
 if [[ -n ${RL_RETAIN_INTERVAL:-} ]]; then save_args+=(--save-retain-interval "$RL_RETAIN_INTERVAL"); fi
-# Single-node jobs can share a node. Use separate ports for torchrun, HTTP and the coordinator.
-port_offset=$((${SLURM_JOB_ID:-0} % 8000))
-export MEGATRON_RL_INFERENCE_SERVER_PORT=$((41000 + port_offset))
+# Single-node jobs can share a node, so each job takes its torchrun, HTTP and coordinator ports from its Slurm id
+# (an inherited MASTER_PORT is not used). All three stay below the kernel's ephemeral range (32768-60999 on
+# Polaris), from which any process on the node gets ports at any time: job 9054 failed to restart because its HTTP
+# port 42054 was taken. They also stay below the 20000 + id % 20000 torchrun ports of ladder/launch/job_env.sh.
+port_offset=$((${SLURM_JOB_ID:-0} % 3000))
+torchrun_port=$((10000 + port_offset))
+http_port=$((13000 + port_offset))
+coordinator_port=$((16000 + port_offset))
 export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1
 # Preserve the checkpoint's position limit while shortening each RL trajectory.
 for i in "${!MODEL_ARGS[@]}"; do
@@ -69,7 +74,7 @@ args=(
     ${filter_args[@]+"${filter_args[@]}"}
     --rl-default-temperature 1 --rl-default-top-p 1 --rl-default-top-k 0
     --no-rl-partial-rollouts --rl-generation-lag 0
-    --inference-coordinator-port "$((50000 + port_offset))"
+    --inference-coordinator-port "$coordinator_port"
     --inference-dynamic-batching-buffer-size-gb 4 --inference-dynamic-batching-num-cuda-graphs 1
     --inference-dynamic-batching-max-requests "${RL_MAX_REQUESTS:-32}" --inference-kv-cache-management-mode persist
     --inference-static-kv-memory-pointers
@@ -83,8 +88,9 @@ args=(
     --rl-prompts-per-eval "${RL_EVAL_PROMPTS:-16}" --seed "$SEED" --log-interval 1 --rl-profile --timing-log-level 1
     --log-throughput --tensorboard-dir "$RUN/tb" --log-memory-to-tensorboard
 )
-cmd=(python -m torch.distributed.run --nnodes 1 --node-rank 0 --nproc-per-node "$GPUS_PER_NODE"
-     --master-addr "${MASTER_ADDR:-localhost}" --master-port "${MASTER_PORT:-29500}" train_rl.py "${args[@]}")
+cmd=(env MEGATRON_RL_INFERENCE_SERVER_PORT="$http_port"
+     python -m torch.distributed.run --nnodes 1 --node-rank 0 --nproc-per-node "$GPUS_PER_NODE"
+     --master-addr "${MASTER_ADDR:-localhost}" --master-port "$torchrun_port" train_rl.py "${args[@]}")
 if [[ ${DRY_RUN:-0} == 1 ]]; then printf '%q ' "${cmd[@]}"; echo; exit 0; fi
 if [[ -n ${VENV:-} ]]; then source "$VENV/bin/activate"; fi
 source ladder/env/cuda_env.sh

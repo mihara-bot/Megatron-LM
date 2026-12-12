@@ -60,6 +60,25 @@ def test_launch_config_feature_norm_head(tmp_path):
     assert "/baseline_dp4_m-3_lr1e-6_s512_seed1234/" in argv[argv.index("--save") + 1]
 
 
+def test_launch_ports_avoid_ephemeral_range(tmp_path):
+    """Job 9054's restart failed on HTTP port 42054, which the kernel can hand to any process (ephemeral range)."""
+    repo = Path(__file__).resolve().parents[2]
+    env = {**os.environ, "DRY_RUN": "1", "RL_PRESET": "baseline", "RL_PROMPTS": "16", "GPUS_PER_NODE": "4",
+           "RL_STEPS": "10", "TOKENIZER": str(tmp_path), "OUT_ROOT": str(tmp_path), "MASTER_PORT": "29500"}
+
+    def ports(job_id):
+        argv = shlex.split(subprocess.check_output(["bash", "ladder/rl/train_countdown.sh"], cwd=repo,
+                                                   env={**env, "SLURM_JOB_ID": str(job_id)}, text=True))
+        assert argv[0] == "env" and argv[1].startswith("MEGATRON_RL_INFERENCE_SERVER_PORT=")
+        return (int(argv[argv.index("--master-port") + 1]), int(argv[1].split("=")[1]),
+                int(argv[argv.index("--inference-coordinator-port") + 1]))
+
+    assert ports(9054) == (10054, 13054, 16054)   # the inherited MASTER_PORT is not used
+    assert ports(11999) == (12999, 15999, 18999)  # largest offset: still below 20000 and 32768
+    used = [p for job_id in range(9050, 9055) for p in ports(job_id)]
+    assert len(set(used)) == len(used)           # jobs sharing a node get distinct ports
+
+
 def test_qwen_replication_graph_and_eval_commands(tmp_path):
     from ladder.rl.run_qwen3_r2 import REPO, environment, jobs
 
