@@ -338,8 +338,14 @@ python data_mixing/pilot_report.py "$RUN_PREFIX"
 ```
 
 The planner reads the original train cache and pairs each tokenized piece with the
-same parquet row groups listed in its tokenizer manifest. Set `PILOT_RAW_ROOT` if
-the original text tree has moved. The default target selects c11 documents containing
+same parquet row groups listed in its tokenizer manifest. On Polaris, the pilot,
+anneal and dataset preparation launchers now read M1 from
+`s3://bucket1/users/zhuangxinlin/archive/20261213-CDE/data/climbmix_v1/m1`.
+`ladder/data/m1.sh` loads the personal Polaris S3 configuration for the reader.
+Override `PILOT_RAW_ROOT` with a local M1 directory or another S3 prefix.
+Tokenized `climbmix_v1_m1` and the train cache stay on the shared filesystem.
+
+The default target selects c11 documents containing
 a recognized fenced code language or a Python function definition. Alternatives are
 `PILOT_TARGET=c01-qa` (question/solution documents) and `PILOT_TARGET=c05-business`
 (the entire business cluster). The target metric measures document-level language
@@ -901,7 +907,9 @@ python data_mixing/mix_compare.py r1_all.json --base r1_m1
 An earlier sweep trained RegMix mixtures at R1 (`configs/sweeps/r1_fullpool_v1_{fit,holdout}.jsonl`, 40 runs, 38
 finished; OUT_ROOT `/fast/users/zhuangxinlin/ckpts/regmix_r1_fullpool_v1`, pool `climbmix_pool_r1_strat4b_s20261206`,
 with the same validation sets and bench items as the other pools). With the R1 verification runs they give 41
-mixtures at both scales:
+mixtures at both scales. The original pool's `clusters` directory is in the
+[Polaris CDE archive](../ladder/EVAL.md#polaris-archive). Training restores all
+252.4 GiB if missing. The validation data and pool metadata stay under the original pool.
 
 ```bash
 python data_mixing/objective.py --pool $POOL logs/mix_r1pool_v1_*.out logs/mix_r1_*_s*.out --json large.json

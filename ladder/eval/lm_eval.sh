@@ -86,6 +86,10 @@ if [ "${ALLOW_HF_MISMATCH:-0}" = 1 ]; then PREFLIGHT_FLAGS+=(--allow-hf-version-
 # Expand globs now (inside the job), make the paths absolute (lm-eval runs from EVAL_DATA_DIR), order by version.
 # A pattern that matches nothing (a tag whose export was skipped) is only noted; a missing plain path is an error.
 MODELS=()
+if [ "${DRY_RUN:-0}" != 1 ]; then
+    read -r -a model_paths <<< "$MODEL"
+    python3 -m ladder.polaris_archive "${model_paths[@]}"
+fi
 for m in $MODEL; do
     if [ ! -d "$m" ]; then
         case "$m" in

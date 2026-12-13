@@ -63,6 +63,13 @@ def list_files(root: str) -> Dict[str, int]:
             for d, _, names in os.walk(root) for n in names}
 
 
+def parquet_file(path: str):
+    """Keep the configured Polaris endpoint for both metadata and row-group reads."""
+    import pyarrow.parquet as pq
+
+    return pq.ParquetFile(path[5:], filesystem=_s3()) if is_s3(path) else pq.ParquetFile(path)
+
+
 def open_in(path: str):
     """Random-access binary file: read(n), read_at(n, offset), size()."""
     import pyarrow as pa

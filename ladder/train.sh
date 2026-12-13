@@ -123,6 +123,9 @@ RETAIN=0
 for t in $BRANCH_TPPS; do RETAIN=$(gcd "$(decay_start "$t")" "$RETAIN"); done
 if [ "$RETAIN" -eq 0 ]; then RETAIN=$SAVE_INTERVAL; fi
 MAIN_CKPT=$RUN_DIR/ckpt/main
+if [ "${DRY_RUN:-0}" != 1 ]; then
+    python3 -m ladder.polaris_archive "$RUN_DIR" "${TRAIN_PREFIXES[@]}" "${FORK_CKPT:-}" "${PILOT_PARENT:-}"
+fi
 
 print_plan() {
     # ladder/analysis/lr_fit.py keys runs by this header: the head tag keeps margin runs apart from the

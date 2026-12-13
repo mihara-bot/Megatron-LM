@@ -83,6 +83,9 @@ TOKENIZER=${TOKENIZER:-$_TOKENIZER_DEFAULT}
 
 tracked_iter() {   # latest iteration in a Megatron checkpoint directory, empty if none
     local f=$1/latest_checkpointed_iteration.txt
+    if [ "$1" = "$PRETRAIN_CKPT" ] && [ "${DRY_RUN:-0}" != 1 ] && [ ! -f "$f" ]; then
+        python3 -m ladder.polaris_archive "$1" || return 1
+    fi
     if [ -f "$f" ]; then cat "$f"; fi
 }
 

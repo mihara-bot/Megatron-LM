@@ -36,6 +36,7 @@ sft)
     ;;
 pretrained)
     CKPT_DIR=$PRETRAIN_CKPT
+    if [ "${DRY_RUN:-0}" != 1 ]; then python3 -m ladder.polaris_archive "$CKPT_DIR"; fi
     EXPORT_HEAD=(HEAD="$HEAD" MARGIN_D="$MARGIN_D" MARGIN_REVERSE="$MARGIN_REVERSE")
     hf_dir() { echo "$(dirname "$(dirname "$CKPT_DIR")")/hf/${PRETRAIN_TAG}_iter$1"; }
     ;;

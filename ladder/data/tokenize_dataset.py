@@ -42,13 +42,14 @@ import json
 import os
 import sys
 import time
-from multiprocessing import Pool
+from multiprocessing import get_context
 
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")  # one process per core; no nested threads
 
 import numpy as np  # noqa: E402
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
+from data_mixing import storage  # noqa: E402
 from megatron.core.datasets.indexed_dataset import DType, IndexedDatasetBuilder  # noqa: E402
 
 SUFFIXES = (".parquet", ".jsonl", ".json", ".jsonl.gz", ".json.gz")
@@ -88,9 +89,7 @@ def _strip_suffix(path):
 
 def _iter_text_batches(path, key, batch_size, row_groups):
     if path.endswith(".parquet"):
-        import pyarrow.parquet as pq
-
-        for batch in pq.ParquetFile(path).iter_batches(
+        for batch in storage.parquet_file(path).iter_batches(
             batch_size=batch_size, row_groups=row_groups, columns=[key]
         ):
             yield batch.column(0).to_pylist()
@@ -121,6 +120,7 @@ def _process_chunk(job):
     in_path, row_groups, prefix, n_rows = job
     if _is_complete(prefix):
         s = _read_stats(prefix)
+        s["input"] = in_path  # Keep resumed pieces relative to the current manifest root.
         s["resumed"], s["rows_planned"] = True, n_rows
         return s
 
@@ -164,9 +164,7 @@ def _plan_file(path, base_prefix, docs_per_chunk):
     """Split one input file into chunk jobs: (path, row_groups or None, prefix, rows or None)."""
     if not path.endswith(".parquet"):
         return [(path, None, base_prefix, None)]
-    import pyarrow.parquet as pq
-
-    meta = pq.ParquetFile(path).metadata
+    meta = storage.parquet_file(path).metadata
     rows = [meta.row_group(i).num_rows for i in range(meta.num_row_groups)]
     if sum(rows) <= docs_per_chunk or len(rows) == 1:
         return [(path, None, base_prefix, sum(rows))]
@@ -218,8 +216,14 @@ def main():
 
     from tqdm import tqdm
 
-    files = sorted(f for f in glob.glob(os.path.join(args.input_root, args.input_glob), recursive=True)
-                   if os.path.isfile(f) and f.endswith(SUFFIXES))
+    if storage.is_s3(args.input_root):
+        if args.input_glob != "**/*.parquet":
+            p.error("s3:// input requires --input-glob '**/*.parquet'")
+        files = sorted(storage.join(args.input_root, name) for name in storage.list_files(args.input_root)
+                       if name.endswith(".parquet"))
+    else:
+        files = sorted(f for f in glob.glob(os.path.join(args.input_root, args.input_glob), recursive=True)
+                       if os.path.isfile(f) and f.endswith(SUFFIXES))
     if not files:
         raise SystemExit(f"no {'/'.join(SUFFIXES)} files match {args.input_glob} under {args.input_root}")
 
@@ -254,7 +258,9 @@ def main():
     bar = tqdm(total=sum(j[3] for j in jobs) if known_rows else len(jobs),
                unit="doc" if known_rows else "chunk", unit_scale=True, smoothing=0.05,
                mininterval=1 if sys.stderr.isatty() else 30, desc="tokenizing")
-    with Pool(args.workers, initializer=_init_worker, initargs=(args,)) as pool:
+    # PyArrow S3 clients own threads and cannot be inherited across fork.
+    ctx = get_context("spawn" if storage.is_s3(args.input_root) else None)
+    with ctx.Pool(args.workers, initializer=_init_worker, initargs=(args,)) as pool:
         for s in pool.imap_unordered(_process_chunk, jobs):
             results.append(s)
             total_tokens += s["tokens"]

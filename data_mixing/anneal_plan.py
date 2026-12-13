@@ -201,7 +201,8 @@ def prepare(args, out):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    for name in ("root", "raw-root", "cache", "out", "duration-plan"):
+    ap.add_argument("--raw-root", required=True, help="local directory or s3:// prefix")
+    for name in ("root", "cache", "out", "duration-plan"):
         ap.add_argument("--" + name, type=Path, required=True)
     ap.add_argument("--manifest", type=Path)
     ap.add_argument("--cache-hash")

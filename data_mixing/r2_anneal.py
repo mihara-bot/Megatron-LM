@@ -70,8 +70,7 @@ def duration_prefix(out, duration):
 
 def prepare(plan, duration, root, out, name):
     if not (plan / "plan.json").is_file():
-        args = [sys.executable, "-m", "data_mixing.anneal_plan", "--root", str(root),
-                "--raw-root", os.environ.get("PILOT_RAW_ROOT", str(BASE / "data/climbmix_v1/m1")),
+        args = ["bash", "ladder/data/m1.sh", sys.executable, "data_mixing.anneal_plan", "--root", str(root),
                 "--cache", str(out / "data_cache"), "--out", str(plan), "--duration-plan", str(duration)]
         for key, value in spec(name).items():
             args.extend(["--" + key.replace("_", "-"), str(value)])

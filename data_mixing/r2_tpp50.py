@@ -25,8 +25,7 @@ SPEC = dict(start=START, steps=DECAY - START, tail=END - DECAY, short_steps=DECA
 
 def prepare(plan, root, out):
     if not (plan / "plan.json").is_file():
-        args = [sys.executable, "-m", "data_mixing.pilot_plan", "--root", str(root),
-                "--raw-root", os.environ.get("PILOT_RAW_ROOT", str(BASE / "data/climbmix_v1/m1")),
+        args = ["bash", "ladder/data/m1.sh", sys.executable, "data_mixing.pilot_plan", "--root", str(root),
                 "--cache", str(out / "data_cache"), "--out", str(plan)]
         for key, value in SPEC.items():
             args.extend(["--" + key.replace("_", "-"), str(value)])

@@ -9,7 +9,8 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 mkdir -p logs
 
-RUN_DIR=/fast/users/zhuangxinlin/ckpts/runs/llama3_r1_muon_lr2.8e-3
+export OUT_ROOT=${OUT_ROOT:-/fast/users/zhuangxinlin/ckpts}
+RUN_DIR=$OUT_ROOT/runs/llama3_r1_muon_lr2.8e-3
 SBATCH_1GPU=(sbatch --parsable -A polaris -p polaris -N 1 --ntasks-per-node=1 --gpus-per-node=1 --cpus-per-task=16
              --mem=128G -o logs/%x-%j.out)
 

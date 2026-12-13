@@ -140,3 +140,21 @@ dependencies. It covers:
 - run_eval.sh: job graph.
 
 The first GPU check is one export with `TASKS=arc_easy,hellaswag LIMIT=200`.
+
+## Polaris archive
+
+The December 13 CDE archive is at `s3://bucket1/users/zhuangxinlin/archive/20261213-CDE/`.
+The training, export and evaluation scripts restore a missing archived run to its
+original directory before reading it. Only the named R1 and seeded Qwen3 runs in
+`ladder/polaris_archive.py` and the listed data directories are eligible. Existing
+directories are left alone. Dry runs skip the download.
+
+To stage a run before reserving GPUs, run this from the checkout on Polaris.
+
+```bash
+python3 -m ladder.polaris_archive /fast/users/zhuangxinlin/ckpts/runs/llama3_r1_muon_lr2.8e-3
+```
+
+Allow 5.7–20.1 GiB per run on `/fast`. The helper uses `polaris-data`, checks
+the index and file digests, then renames the temporary directory into place.
+Restored files stay on `/fast`. The M1 Parquet readers stream from OSS directly.

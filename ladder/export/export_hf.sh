@@ -33,6 +33,7 @@ source "ladder/configs/${CONFIG}.sh"
 source ladder/configs/head.sh
 
 CKPT=${CKPT%/}
+if [ "${DRY_RUN:-0}" != 1 ]; then python3 -m ladder.polaris_archive "$CKPT"; fi
 ITER_TAG=latest
 CKPT_ARGS=(--load "$CKPT")
 if [ -n "${ITER:-}" ]; then

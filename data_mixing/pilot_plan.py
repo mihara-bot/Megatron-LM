@@ -10,6 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
+from data_mixing import storage
 from data_mixing.pool_tokenize import DTYPES, idx_parts
 
 # These label documents. Every predicted token in a selected document, including EOS,
@@ -42,7 +43,6 @@ def read_index(prefix):
 def document_labels(manifest, raw_root, split, cluster, pattern):
     """Recover merge_indexed.py's sorted piece order and tokenize_dataset.py's row filter."""
     import pyarrow.compute as pc
-    import pyarrow.parquet as pq
 
     source = Path(manifest["input_root"])
     pieces = []
@@ -54,7 +54,7 @@ def document_labels(manifest, raw_root, split, cluster, pattern):
         raise ValueError(f"manifest has no {split} pieces")
     labels, clusters = [], []
     for _, rel, record in sorted(pieces, key=lambda x: x[0]):
-        parquet = pq.ParquetFile(raw_root / rel)
+        parquet = storage.parquet_file(storage.join(str(raw_root), rel.as_posix()))
         groups = record["row_groups"]
         rows = (parquet.metadata.num_rows if groups is None else
                 sum(parquet.metadata.row_group(i).num_rows for i in groups))
@@ -489,7 +489,8 @@ def prepare(args, out):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    for name in ("root", "raw-root", "cache", "out"):
+    ap.add_argument("--raw-root", required=True, help="local directory or s3:// prefix")
+    for name in ("root", "cache", "out"):
         ap.add_argument("--" + name, type=Path, required=True)
     ap.add_argument("--manifest", type=Path)
     ap.add_argument("--cache-hash")

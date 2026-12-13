@@ -108,6 +108,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     os.chdir(REPO)
     graph = list(jobs(args.rungs, args.out_root, args.qos, args.hours))
+    if args.submit and not args.skip_missing:
+        from ladder.polaris_archive import ensure_local
+
+        ensure_local(*(env["MODEL"] for _, _, env, _ in graph))
     gone_models = missing_models(env["MODEL"] for _, _, env, _ in graph)
     gone_data = missing_data(args.data_root)
     for name, _, env, options in graph:
