@@ -34,7 +34,7 @@ source ladder/configs/head.sh
 OPT=${OPT:-muon}
 OUT_ROOT=${OUT_ROOT:-/fast/users/zhuangxinlin/ckpts}
 RUN=${RUN:-${CONFIG}_${OPT}_lr${LR}${HEAD_TAG}}
-RUN_DIR=$OUT_ROOT/runs/$RUN
+RUN_DIR=$(python3 -m ladder.polaris_archive --map "$OUT_ROOT/runs/$RUN")
 if [ "${DRY_RUN:-0}" != 1 ]; then python3 -m ladder.polaris_archive "$RUN_DIR"; fi
 ITERS=${ITERS:-final}
 

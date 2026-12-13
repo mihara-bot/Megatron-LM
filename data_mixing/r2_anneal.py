@@ -33,9 +33,9 @@ from statistics import mean
 
 from data_mixing.bench_bpb import VERSION as BENCH_VERSION
 from data_mixing.pilot_plan import TARGETS
-from data_mixing.pilot_submit import submit
+from data_mixing.pilot_submit import public_validation, submit
 from data_mixing.r2_tpp50 import BASE, DECAY, END, collect as collect_scores
-
+from ladder.polaris_archive import PUBLIC_M1, map_path
 
 REPO = Path(__file__).resolve().parents[1]
 DURATION_PLAN = "r2_c11_tpp50_duration_v1"
@@ -77,6 +77,7 @@ def prepare(plan, duration, root, out, name):
         subprocess.run(args, check=True)
     report = json.loads((plan / "plan.json").read_text())
     expected = {**spec(name), "root": str(root), "kind": "anneal", "duration_plan": str(duration)}
+    report["root"] = map_path(report["root"])
     if any(report.get(k) != v for k, v in expected.items()):
         raise ValueError(f"incompatible anneal plan: {plan}")
     return report
@@ -86,7 +87,7 @@ def valid_sets(report, plan, root, previous):
     """The duration A's sets, in its order, when the plan shares its target validation. Otherwise the topic
     groups, the plan's target and target_large, and the v1 validation set of every cluster that is not the target."""
     if report.get("validation_sets", "duration") == "duration":
-        return (previous / "valid_sets.tsv").read_text()
+        return public_validation((previous / "valid_sets.tsv").read_text())
     cluster, pattern = TARGETS[report["target"]]
     clusters = sorted(c for group in json.loads(GROUPS.read_text())["groups"] for c in group["clusters"])
     lines = [(root / "val_groups/valid_sets.tsv").read_text().rstrip(),
@@ -247,7 +248,7 @@ def main():
     os.chdir(REPO)
     experiment = EXPERIMENTS[name]
     out = Path(os.environ.get("OUT_ROOT", BASE / "ckpts")).resolve()
-    root = Path(os.environ.get("DATA_ROOT", BASE / "megatron_data/llama3/climbmix_v1_m1")).resolve()
+    root = Path(map_path(os.environ.get("DATA_ROOT", PUBLIC_M1))).resolve()
     duration = out / "pilot_plans" / DURATION_PLAN
     plan = out / "pilot_plans" / experiment["plan"]
     ctl = plan.parent
@@ -295,7 +296,10 @@ def main():
             for filename, contents in (("valid_sets.tsv", valid), ("cohort.json", cohort)):
                 path = prefix / filename
                 if path.exists():
-                    if path.read_text() != contents:
+                    existing = path.read_text()
+                    if filename == "valid_sets.tsv":
+                        existing = public_validation(existing)
+                    if existing != contents:
                         raise ValueError(f"existing experiment has different metadata in {path}")
                 else:
                     tmp = path.with_suffix(".tmp")

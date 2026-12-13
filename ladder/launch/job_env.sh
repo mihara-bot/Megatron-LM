@@ -9,7 +9,11 @@ case "${CONFIG:-}" in
     *)       FAMILY=llama3; DEFAULT_TOKENIZER=/fast/users/zhuangxinlin/tokenizers/llama-3 ;;
 esac
 export TOKENIZER=${TOKENIZER:-$DEFAULT_TOKENIZER}
-export DATA_ROOT=${DATA_ROOT:-/fast/users/zhuangxinlin/megatron_data/$FAMILY/climbmix_v1_m1}
+if [ "$FAMILY" = llama3 ]; then
+    export DATA_ROOT=${DATA_ROOT:-/fast/public/datasets/megatron_data/llama3/climbmix_v1_m1}
+else
+    export DATA_ROOT=${DATA_ROOT:-/fast/users/zhuangxinlin/megatron_data/qwen3/climbmix_v1_m1}
+fi
 export TRAIN_DATA=${TRAIN_DATA:-$DATA_ROOT/train_merged}
 # VAL_GROUPS=1: validate on val_all plus its 8 topic groups (data_mixing/v1_val_groups.py lists them in
 # valid_sets.tsv); TensorBoard tags lm loss validation-all and lm loss validation-all_<group>.

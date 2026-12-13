@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-# PILOT_RAW_ROOT 可指定本地 m1 目录或 s3:// 前缀，默认从归档读取。
+# PILOT_RAW_ROOT 可指定本地 m1 目录或 s3:// 前缀，默认从公共 OSS 读取。
 
 # FAMILY 选择 tokenizer 和输出目录（llama3 | qwen3），与 ladder/launch/*.sh 按 config 前缀取的默认路径一致。
 # Qwen3 必须用 base 版 tokenizer：追加的 EOS 是 tokenizer.eos_token，base 为 <|endoftext|>，instruct 为 <|im_end|>。

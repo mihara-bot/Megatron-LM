@@ -32,7 +32,8 @@ SFT_TAG=${SFT_TAG:-omi2_500k_ep10}
 source ladder/configs/head.sh                 # pretraining head: flags + run-name tag
 PRETRAIN_HEAD_ARGS=(${HEAD_ARGS[@]+"${HEAD_ARGS[@]}"})
 PRETRAIN_RUN=${PRETRAIN_RUN:-${CONFIG}_${OPT}_lr${LR}${HEAD_TAG}}
-PRETRAIN_CKPT=$OUT_ROOT/runs/$PRETRAIN_RUN/ckpt/$PRETRAIN_TAG
+PRETRAIN_DIR=$(python3 -m ladder.polaris_archive --map "$OUT_ROOT/runs/$PRETRAIN_RUN")
+PRETRAIN_CKPT=$PRETRAIN_DIR/ckpt/$PRETRAIN_TAG
 
 PRETRAIN_HEAD_TAG=$HEAD_TAG
 _PRE_HEAD=$HEAD; _PRE_D=$MARGIN_D; _PRE_REV=$MARGIN_REVERSE
@@ -94,7 +95,7 @@ tracked_iter() {   # latest iteration in a Megatron checkpoint directory, empty 
 # checkpoint alone does not mean the run is done.
 pretrain_target() {
     local cmd
-    cmd=$(ls "$OUT_ROOT/runs/$PRETRAIN_RUN/cmd_${PRETRAIN_TAG}_"*.sh 2>/dev/null | tail -n 1 || true)
+    cmd=$(ls "$PRETRAIN_DIR/cmd_${PRETRAIN_TAG}_"*.sh 2>/dev/null | tail -n 1 || true)
     if [ -z "$cmd" ]; then return 0; fi
     python3 -c '
 import shlex, sys

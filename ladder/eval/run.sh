@@ -10,7 +10,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 mkdir -p logs
 
 export OUT_ROOT=${OUT_ROOT:-/fast/users/zhuangxinlin/ckpts}
-RUN_DIR=$OUT_ROOT/runs/llama3_r1_muon_lr2.8e-3
+RUN_DIR=$(python3 -m ladder.polaris_archive --map "$OUT_ROOT/runs/llama3_r1_muon_lr2.8e-3")
 SBATCH_1GPU=(sbatch --parsable -A polaris -p polaris -N 1 --ntasks-per-node=1 --gpus-per-node=1 --cpus-per-task=16
              --mem=128G -o logs/%x-%j.out)
 

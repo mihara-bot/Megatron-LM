@@ -23,8 +23,13 @@ source ladder/env/cuda_env.sh
 source ladder/configs/llama3_r1.sh
 source ladder/configs/opt/muon.sh
 
-DATA_ROOT=${DATA_ROOT:-/fast/users/zhuangxinlin/megatron_data/llama3/climbmix_v1_m1}
-TRAIN_DIR=${TRAIN_DIR:-$DATA_ROOT/train}
+DATA_ROOT=${DATA_ROOT:-/fast/public/datasets/megatron_data/llama3/climbmix_v1_m1}
+# The public release contains one merged training prefix. An explicit shard tree still wins.
+if [[ -z ${TRAIN_DIR:-} && $DATA_ROOT == /fast/public/datasets/megatron_data/llama3/climbmix_v1_m1 ]]; then
+    TRAIN_DIR=$DATA_ROOT/train_merged
+else
+    TRAIN_DIR=${TRAIN_DIR:-$DATA_ROOT/train}
+fi
 VALID_DATA=${VALID_DATA:-$DATA_ROOT/val_all/val}
 TOKENIZER=${TOKENIZER:-/fast/users/zhuangxinlin/tokenizers/llama-3}
 OUT_ROOT=${OUT_ROOT:-/fast/users/zhuangxinlin/ckpts}
@@ -40,7 +45,8 @@ import sys
 from pathlib import Path
 
 train_dir, valid, output = map(Path, sys.argv[1:])
-indices = sorted(train_dir.resolve().rglob("*.idx"))
+indices = ([train_dir.with_suffix(".idx")] if train_dir.name == "train_merged" and not train_dir.is_dir()
+           else sorted(train_dir.resolve().rglob("*.idx")))
 if not indices:
     sys.exit(f"No .idx shards under {train_dir}. Set TRAIN_DIR to the tokenized train directory.")
 if len(indices) >= 32767:

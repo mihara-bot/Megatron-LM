@@ -26,6 +26,8 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+if not __package__:
+    sys.path.insert(0, str(REPO))
 ROOT = Path("/fast/users/zhuangxinlin")
 CASE_ROOT = Path("logs/zero_rl_phase0")
 WORKER = "bash ladder/rl/zero_phase0_stage.sh"
@@ -58,7 +60,9 @@ def latest_export(sft_run, out_root):
 
 def models(rungs, out_root):
     """(label, HF model directory, tasks), pretrained models of the rungs first, then the SFT reference."""
-    out = [(label, out_root / "runs" / run / "hf" / f"tpp50_iter{it}", BASE_TASKS)
+    from ladder.polaris_archive import map_path
+
+    out = [(label, Path(map_path(out_root / "runs" / run)) / "hf" / f"tpp50_iter{it}", BASE_TASKS)
            for rung in rungs for label, run, it in PRETRAINED[rung]]
     out.append((REFERENCE[0], latest_export(REFERENCE[1], out_root), REFERENCE_TASKS))
     return out

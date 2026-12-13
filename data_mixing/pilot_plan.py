@@ -12,6 +12,7 @@ import numpy as np
 
 from data_mixing import storage
 from data_mixing.pool_tokenize import DTYPES, idx_parts
+from ladder.polaris_archive import map_path
 
 # These label documents. Every predicted token in a selected document, including EOS,
 # belongs to the target. Use exactly the same predicate on disjoint validation documents.
@@ -44,6 +45,7 @@ def document_labels(manifest, raw_root, split, cluster, pattern):
     """Recover merge_indexed.py's sorted piece order and tokenize_dataset.py's row filter."""
     import pyarrow.compute as pc
 
+    raw_root = map_path(raw_root)
     source = Path(manifest["input_root"])
     pieces = []
     for record in manifest["files"]:
@@ -83,7 +85,7 @@ def cached_indices(args):
     found = []
     for file in args.cache.glob("*-GPTDataset-train-description.txt"):
         d = json.loads(file.read_text())
-        if (Path(d["dataset_path"]).resolve() == (args.root / "train_merged").resolve()
+        if (Path(map_path(d["dataset_path"])).resolve() == Path(map_path(args.root / "train_merged")).resolve()
                 and d["num_samples"] == args.train_iters * args.gbs
                 and d["sequence_length"] == args.length and d["random_seed"] == args.seed):
             if args.cache_hash is None or file.name.split("-")[0] == args.cache_hash:
@@ -510,6 +512,7 @@ def main():
             or min(a.holdout_docs, a.holdout_tokens) < 1
             or not np.isfinite(a.factor) or a.factor <= 1):
         ap.error("invalid branch dimensions, window or factor")
+    a.root = Path(map_path(a.root))
     if not a.manifest:
         files = [p for p in a.root.glob("manifest_*.json") if "files" in json.loads(p.read_text())]
         if len(files) != 1:

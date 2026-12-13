@@ -63,12 +63,17 @@ if [ -n "${VALID_SETS:-}" ]; then
     if [ -n "${VALID_DATA:-}" ] || [ -n "${VALID_NAMES:-}" ]; then
         echo "set VALID_SETS or VALID_DATA/VALID_NAMES, not both" >&2; exit 1
     fi
+    VALID_SETS=$(python3 -m ladder.polaris_archive --map "$VALID_SETS")
     if [ ! -f "$VALID_SETS" ]; then echo "VALID_SETS=$VALID_SETS does not exist" >&2; exit 1; fi
     VALID_NAMES=$(awk 'NF { printf "%s ", $1 }' "$VALID_SETS")
     VALID_DATA=$(awk 'NF { printf "%s ", $2 }' "$VALID_SETS")
 fi
 : "${TRAIN_DATA:?}" "${VALID_DATA:?}" "${TOKENIZER:?}" "${OUT_ROOT:?}"
 read -r -a TRAIN_LIST <<< "$TRAIN_DATA"
+if [[ $TRAIN_DATA == *"/fast/users/zhuangxinlin/"* ]]; then
+    TRAIN_DATA=$(python3 -m ladder.polaris_archive --map "${TRAIN_LIST[@]}")
+    read -r -a TRAIN_LIST <<< "$TRAIN_DATA"
+fi
 TRAIN_PREFIXES=("${TRAIN_LIST[@]}")   # without the weights, for check_tokenizer.py
 if [ "${#TRAIN_LIST[@]}" -gt 1 ]; then
     num_re='^[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?$'
@@ -86,7 +91,9 @@ fi
 MODE=${MODE:-stable}
 SEED=${SEED:-1234}
 RUN=${RUN:-${CONFIG}_${OPT}_lr${LR}${HEAD_TAG}}
-RUN_DIR=$OUT_ROOT/runs/$RUN
+RUN_DIR=$(python3 -m ladder.polaris_archive --map "$OUT_ROOT/runs/$RUN")
+if [ -n "${FORK_CKPT:-}" ]; then FORK_CKPT=$(python3 -m ladder.polaris_archive --map "$FORK_CKPT"); fi
+if [ -n "${PILOT_PARENT:-}" ]; then PILOT_PARENT=$(python3 -m ladder.polaris_archive --map "$PILOT_PARENT"); fi
 PRETRAIN_DATA_CACHE=${PRETRAIN_DATA_CACHE:-$OUT_ROOT/data_cache}
 
 NNODES=${NNODES:-1}
@@ -250,6 +257,11 @@ fi
 
 # ---- data, logging ------------------------------------------------------------------------------
 read -r -a VALID_LIST <<< "$VALID_DATA"
+# Frozen cohort TSVs may contain the old M1 prefixes. Keep the TSVs unchanged.
+if [[ $VALID_DATA == *"/fast/users/zhuangxinlin/megatron_data/llama3/climbmix_v1_m1/"* ]]; then
+    VALID_DATA=$(python3 -m ladder.polaris_archive --map "${VALID_LIST[@]}")
+    read -r -a VALID_LIST <<< "$VALID_DATA"
+fi
 DATA_ARGS=(
     --train-data-path "${TRAIN_LIST[@]}"
     --valid-data-path "${VALID_LIST[@]}"

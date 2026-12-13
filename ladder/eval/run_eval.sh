@@ -75,12 +75,14 @@ eval_chain() (
     : "${CONFIG:?eval_chain $name: pass CONFIG=..}" "${LR:?eval_chain $name: pass LR=.., the peak LR of the run}"
     source ladder/configs/head.sh               # -> HEAD_TAG, as ladder/train.sh names the run
     run=${RUN:-${CONFIG}_${OPT}_lr${LR}${HEAD_TAG}}
+    local run_dir
+    run_dir=$(python3 -m ladder.polaris_archive --map "$OUT_ROOT/runs/$run")
     if [ -n "${TAGS:-}" ]; then
         models=""
-        for t in $TAGS; do models+="$OUT_ROOT/runs/$run/hf/${t}_iter* "; done
+        for t in $TAGS; do models+="$run_dir/hf/${t}_iter* "; done
         models=${models% }
     else
-        models="$OUT_ROOT/runs/$run/hf/*_iter*"
+        models="$run_dir/hf/*_iter*"
     fi
     local export_job="" eval_job=""
     case ",$steps," in *,export,*)
@@ -92,7 +94,7 @@ eval_chain() (
         eval_job=$(submit "${SBATCH_1GPU[@]}" $(qos eval) -J "lm-eval-$name" -t 06:00:00 \
             ${export_job:+--dependency=afterok:$export_job} --wrap 'srun --ntasks=1 ht-run bash ladder/eval/lm_eval.sh') ;;
     esac
-    echo "== $name: $OUT_ROOT/runs/$run$( [ "$idle" = 0 ] || echo " (idle QoS: $idle)" )"
+    echo "== $name: $run_dir$( [ "$idle" = 0 ] || echo " (idle QoS: $idle)" )"
     echo "   export ${export_job:--}  eval ${eval_job:--}"
 )
 

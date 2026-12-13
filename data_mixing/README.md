@@ -340,10 +340,12 @@ python data_mixing/pilot_report.py "$RUN_PREFIX"
 The planner reads the original train cache and pairs each tokenized piece with the
 same parquet row groups listed in its tokenizer manifest. On Polaris, the pilot,
 anneal and dataset preparation launchers now read M1 from
-`s3://bucket1/users/zhuangxinlin/archive/20261213-CDE/data/climbmix_v1/m1`.
+`s3://bucket1/public/datasets/climbmix_v1/m1`.
 `ladder/data/m1.sh` loads the personal Polaris S3 configuration for the reader.
 Override `PILOT_RAW_ROOT` with a local M1 directory or another S3 prefix.
-Tokenized `climbmix_v1_m1` and the train cache stay on the shared filesystem.
+Llama3 training and validation use `/fast/public/datasets/megatron_data/llama3/climbmix_v1_m1`.
+Qwen3 keeps its own tokenized corpus. Generated data, sampler caches and experiment
+outputs stay in the user's workspace. The R1 stratified pool is a different dataset.
 
 The default target selects c11 documents containing
 a recognized fenced code language or a Python function definition. Alternatives are
@@ -908,8 +910,9 @@ An earlier sweep trained RegMix mixtures at R1 (`configs/sweeps/r1_fullpool_v1_{
 finished; OUT_ROOT `/fast/users/zhuangxinlin/ckpts/regmix_r1_fullpool_v1`, pool `climbmix_pool_r1_strat4b_s20261206`,
 with the same validation sets and bench items as the other pools). With the R1 verification runs they give 41
 mixtures at both scales. The original pool's `clusters` directory is in the
-[Polaris CDE archive](../ladder/EVAL.md#polaris-archive). Training restores all
-252.4 GiB if missing. The validation data and pool metadata stay under the original pool.
+[Polaris CDE archive](../ladder/EVAL.md#polaris-archive). When requested, training stages the 252.4 GiB of shards
+under `/fast/users/zhuangxinlin/archive_cache/20261213-CDE/`. Legacy training lists and phase plans
+are translated when read. The validation data and pool metadata stay under the original pool.
 
 ```bash
 python data_mixing/objective.py --pool $POOL logs/mix_r1pool_v1_*.out logs/mix_r1_*_s*.out --json large.json

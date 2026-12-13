@@ -11,9 +11,9 @@ import sys
 from pathlib import Path
 from statistics import mean
 
-from data_mixing.pilot_submit import submit
+from data_mixing.pilot_submit import public_validation, submit
 from ladder.eval.lm_eval_util import flatten_metrics, task_score
-
+from ladder.polaris_archive import PUBLIC_M1, map_path
 
 REPO = Path(__file__).resolve().parents[1]
 BASE = Path("/fast/users/zhuangxinlin")
@@ -31,6 +31,7 @@ def prepare(plan, root, out):
             args.extend(["--" + key.replace("_", "-"), str(value)])
         subprocess.run(args, check=True)
     report = json.loads((plan / "plan.json").read_text())
+    report["root"] = map_path(report["root"])
     if any(report.get(k) != v for k, v in {**SPEC, "root": str(root), "suffix": "natural"}.items()):
         raise ValueError(f"incompatible duration plan: {plan}")
     if report["large_validation_docs"] < 1000 or report["large_validation_tokens"] < 1_000_000:
@@ -123,7 +124,7 @@ def main():
         return
     os.chdir(REPO)
     out = Path(os.environ.get("OUT_ROOT", BASE / "ckpts")).resolve()
-    root = Path(os.environ.get("DATA_ROOT", BASE / "megatron_data/llama3/climbmix_v1_m1")).resolve()
+    root = Path(map_path(os.environ.get("DATA_ROOT", PUBLIC_M1))).resolve()
     parent = out / "runs/llama3_r2_muon_lr2e-3/ckpt/main"
     plan = out / "pilot_plans/r2_c11_tpp50_duration_v1"
     ctl = plan.parent
@@ -167,7 +168,10 @@ def main():
             for filename, contents in (("valid_sets.tsv", valid), ("cohort.json", cohort)):
                 path = prefix / filename
                 if path.exists():
-                    if path.read_text() != contents:
+                    existing = path.read_text()
+                    if filename == "valid_sets.tsv":
+                        existing = public_validation(existing)
+                    if existing != contents:
                         raise ValueError(f"existing experiment has different metadata in {path}")
                 else:
                     tmp = path.with_suffix(".tmp")

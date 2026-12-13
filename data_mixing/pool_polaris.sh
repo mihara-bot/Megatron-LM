@@ -47,6 +47,7 @@ case "$STEP:${STORAGE:-}" in
 esac
 TEXT=${TEXT:-$DATA/climbmix_pool_${STORAGE:-}}
 V1_VAL=${V1_VAL:-$MDATA/climbmix_v1_m1/val_all/val}
+V1_VAL=$(python3 -m ladder.polaris_archive --map "$V1_VAL")
 SPEC=${SPEC:-$ROOT/data_mixing/configs/mixes/climbmix_pool.json}
 REPO_ID=gvlassis/ClimbMix
 REVISION=${REVISION:-15905979e830dc1a9dc91ce2587a9c2b8fa62424}

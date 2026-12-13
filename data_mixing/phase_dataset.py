@@ -21,9 +21,15 @@ one epoch the same way whatever the number of samples asked for.
 from __future__ import annotations
 
 import json
+import sys
+from pathlib import Path
 from typing import Any, Dict, List, Sequence, Tuple
 
 import numpy as np
+
+if not __package__:  # Also imported directly by tests/test_phase.py.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ladder.polaris_archive import map_path  # noqa: E402
 
 VERSION = 1
 
@@ -72,6 +78,7 @@ def phase_weights(plan: Dict[str, Any], prefixes: Sequence[str]) -> List[np.ndar
     known = set(prefixes)
     out = []
     for i, ph in enumerate(plan["phases"]):
+        ph = {map_path(path): weight for path, weight in ph.items()}
         extra = set(ph) - known
         if extra:
             raise ValueError(f"phase {i} reads {sorted(extra)[:3]}, which TRAIN_DATA does not have")

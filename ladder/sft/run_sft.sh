@@ -109,7 +109,7 @@ sft_chain() (
         eval_sft=$(MODEL="$SFT_DIR/hf/iter_*" "${SBATCH_1GPU[@]}" $(qos eval) -J "sft-eval-$name" -t 24:00:00 \
             ${export_sft:+--dependency=afterok:$export_sft} --wrap 'srun --ntasks=1 ht-run bash ladder/sft/eval.sh')
         if [ "${PRE:-1}" = 1 ]; then
-            eval_pre=$(MODEL="$OUT_ROOT/runs/$PRETRAIN_RUN/hf/${PRETRAIN_TAG}_iter*" "${SBATCH_1GPU[@]}" $(qos eval) \
+            eval_pre=$(MODEL="$PRETRAIN_DIR/hf/${PRETRAIN_TAG}_iter*" "${SBATCH_1GPU[@]}" $(qos eval) \
                 -J "pre-eval-$name" -t 04:00:00 ${export_pre:+--dependency=afterok:$export_pre} \
                 --wrap 'srun --ntasks=1 ht-run bash ladder/sft/eval.sh')
         fi ;;

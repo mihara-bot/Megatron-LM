@@ -38,6 +38,7 @@ import numpy as np
 
 from data_mixing.pilot_plan import (TARGETS, Replay, holdout_pool, load_train, pack_documents, plan_orders,
                                     read_index, step_stats, unique_unseen, write_plan, write_spans, write_target)
+from ladder.polaris_archive import map_path
 
 ARMS = {
     "A": dict(order="A"),
@@ -218,6 +219,7 @@ def main():
     if (min(a.steps, a.gbs, a.length, a.window, a.start, a.holdout_docs, a.holdout_tokens) < 1 or a.steps % a.window
             or a.start + a.steps > a.train_iters or not np.isfinite(a.factor) or a.factor <= 1 or a.order_seed < 0):
         ap.error("invalid anneal dimensions, window or factor")
+    a.root = Path(map_path(a.root))
     if not a.manifest:
         files = [p for p in a.root.glob("manifest_*.json") if "files" in json.loads(p.read_text())]
         if len(files) != 1:

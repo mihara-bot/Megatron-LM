@@ -34,8 +34,9 @@ from multiprocessing import get_context
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path[:0] = [HERE, os.path.join(os.path.dirname(HERE), "ladder", "data")]
+sys.path[:0] = [HERE, os.path.dirname(HERE), os.path.join(os.path.dirname(HERE), "ladder", "data")]
 import storage  # noqa: E402
+from ladder.polaris_archive import map_path  # noqa: E402
 
 CHUNK_ROWS = 10_000  # documents per worker task; ClimbMix row groups hold 1000
 DTYPES = {"int32": (4, 4), "uint16": (8, 2)}  # Megatron DType code, bytes per token
@@ -203,7 +204,8 @@ def train_data(domains: Dict[str, Any], root: str, weights: Dict[str, float]) ->
     for c, w in weights.items():
         if w > 0:
             d = domains["clusters"][c]
-            out += [f"{w * s['tokens'] / d['tokens']:.10g} {storage.join(root, s['prefix'])}" for s in d["shards"]]
+            out += [f"{w * s['tokens'] / d['tokens']:.10g} {map_path(storage.join(root, s['prefix']))}"
+                    for s in d["shards"]]
     return " ".join(out)
 
 

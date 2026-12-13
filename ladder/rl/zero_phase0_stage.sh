@@ -7,6 +7,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 : "${MODEL:?}" "${OUT_DIR:?}" "${TASKS:?}" "${DATA_ROOT:?}" "${VLLM_PYTHON:?}"
+MODEL=$(python3 -m ladder.polaris_archive --prepare "$MODEL")
 if [[ ${DRY_RUN:-0} != 1 && ! -f $MODEL/config.json ]]; then
     echo "$MODEL is not an exported HF model (no config.json)" >&2; exit 1
 fi

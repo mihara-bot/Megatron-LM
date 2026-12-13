@@ -48,6 +48,8 @@ if [ "${ALLOW_HF_MISMATCH:-0}" = 1 ]; then EVAL_ARGS+=(--allow-hf-version-mismat
 
 # Expand globs now (inside the job), drop the trailing slash, order iterations numerically.
 MODELS=()
+read -r -a model_paths <<< "$MODEL"
+MODEL=$(DRY_RUN="${DRY_RUN:-0}" python3 -m ladder.polaris_archive --prepare "${model_paths[@]}")
 for m in $MODEL; do
     if [ ! -d "$m" ]; then
         echo "MODEL entry $m is not a directory (not exported yet? see ladder/sft/export.sh)" >&2

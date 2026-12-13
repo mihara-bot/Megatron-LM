@@ -1,5 +1,6 @@
 """Restore C/D/E inputs that require POSIX paths. Run from the Megatron checkout."""
 
+import argparse
 import fcntl
 import hashlib
 import json
@@ -26,9 +27,15 @@ RUNS = {
     "qwen3_r2_muon_lr2e-3_sfn_rev_d0.02_seed2345",
     "qwen3_r2_muon_lr2e-3_sfn_rev_d0.02_seed3456",
 }
+CACHE = Path("archive_cache/20261213-CDE")
+RAW = Path("data/climbmix_v1/m1")
+PUBLIC_RAW = "s3://bucket1/public/datasets/climbmix_v1/m1"
+LLAMA_M1 = Path("megatron_data/llama3/climbmix_v1_m1")
+PUBLIC_M1 = Path("/fast/public/datasets") / LLAMA_M1
+LEGACY_M1 = HOME / LLAMA_M1
 ROOTS = {Path("ckpts/runs") / name for name in RUNS} | {
     Path("megatron_data/llama3/climbmix_pool_r1_strat4b_s20261206/clusters"),
-    Path("data/climbmix_v1/m1"),
+    RAW,
 }
 
 
@@ -73,10 +80,28 @@ def _restore(root, tmp):
     for directory in doc["directories"]:
         if directory["path"].startswith(prefix):
             (staged / directory["path"][len(prefix):]).mkdir(parents=True, exist_ok=True)
-    target = HOME / root
+    target = HOME / CACHE / root
     if os.path.lexists(target):
         raise FileExistsError(target)
     staged.rename(target)
+
+
+def map_path(path):
+    """Translate legacy inputs without consulting the deleted source directories."""
+    old_raw = f"s3://bucket1/{ARCHIVE}/{RAW}"
+    if str(path) == old_raw or str(path).startswith(old_raw + "/"):
+        return PUBLIC_RAW + str(path)[len(old_raw):]
+    p = Path(path)
+    if HOME not in p.parents or ".." in p.parts:
+        return str(path)
+    rel = p.relative_to(HOME)
+    if RAW == rel or RAW in rel.parents:
+        return PUBLIC_RAW + str(rel)[len(str(RAW)):]
+    if rel == LLAMA_M1 or LLAMA_M1 in rel.parents:
+        return str(PUBLIC_M1 / rel.relative_to(LLAMA_M1))
+    if ROOTS.intersection((rel, *rel.parents)):
+        return str(HOME / CACHE / rel)
+    return str(path)
 
 
 def ensure_local(*paths):
@@ -86,12 +111,13 @@ def ensure_local(*paths):
     for path in paths:
         if not path:
             continue
-        p = Path(path)
-        if HOME not in p.parents or ".." in p.parts:
+        p = Path(map_path(path))
+        cache = HOME / CACHE
+        if cache not in p.parents or ".." in p.parts:
             continue
-        rel = p.relative_to(HOME)
+        rel = p.relative_to(cache)
         for root in ROOTS.intersection((rel, *rel.parents)):
-            dest = HOME / root
+            dest = cache / root
             if dest.is_dir():
                 continue
             if dest.parent.resolve() != dest.parent:
@@ -109,4 +135,12 @@ def ensure_local(*paths):
 
 
 if __name__ == "__main__":
-    ensure_local(*sys.argv[1:])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--map", action="store_true", help="print paths without downloading")
+    parser.add_argument("--prepare", action="store_true", help="stage inputs and print paths")
+    parser.add_argument("paths", nargs="+")
+    args = parser.parse_args()
+    if not args.map:
+        ensure_local(*args.paths)
+    if args.map or args.prepare:
+        print(" ".join(map(map_path, args.paths)))

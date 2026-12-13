@@ -50,6 +50,7 @@ import numpy as np  # noqa: E402
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 from data_mixing import storage  # noqa: E402
+from ladder.polaris_archive import map_path  # noqa: E402
 from megatron.core.datasets.indexed_dataset import DType, IndexedDatasetBuilder  # noqa: E402
 
 SUFFIXES = (".parquet", ".jsonl", ".json", ".jsonl.gz", ".json.gz")
@@ -216,6 +217,7 @@ def main():
 
     from tqdm import tqdm
 
+    args.input_root = map_path(args.input_root)
     if storage.is_s3(args.input_root):
         if args.input_glob != "**/*.parquet":
             p.error("s3:// input requires --input-glob '**/*.parquet'")

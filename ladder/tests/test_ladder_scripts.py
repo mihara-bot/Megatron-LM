@@ -584,7 +584,11 @@ def test_job_env_defaults():
     assert q["VALID_DATA"].endswith("/val_all/val") and "VALID_SETS" not in q
     assert (q["MASTER_ADDR"], q["NNODES"], q["ENTRY"]) == ("localhost", "1", "ladder/train.sh")
     l = env_of(CONFIG="llama3_r3", VAL_GROUPS="1", TOKENIZER="/tok", NNODES="4", SLURM_JOB_ID="20005")
-    assert l["TOKENIZER"] == "/tok" and "/megatron_data/llama3/" in l["VALID_SETS"]
+    assert l["TOKENIZER"] == "/tok"
+    assert l["DATA_ROOT"] == "/fast/public/datasets/megatron_data/llama3/climbmix_v1_m1"
+    assert l["VALID_SETS"] == l["DATA_ROOT"] + "/val_groups/valid_sets.tsv"
+    assert l["TRAIN_DATA"] == l["DATA_ROOT"] + "/train_merged"
+    assert env_of(CONFIG="llama3_r1", DATA_ROOT="/custom")["TRAIN_DATA"] == "/custom/train_merged"
     assert (l["NNODES"], l["MASTER_PORT"]) == ("4", "20005")
 
 

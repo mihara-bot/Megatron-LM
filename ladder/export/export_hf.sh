@@ -32,7 +32,7 @@ if [ "${DRY_RUN:-0}" != 1 ]; then source ladder/env/cuda_env.sh; fi
 source "ladder/configs/${CONFIG}.sh"
 source ladder/configs/head.sh
 
-CKPT=${CKPT%/}
+CKPT=$(python3 -m ladder.polaris_archive --map "${CKPT%/}")
 if [ "${DRY_RUN:-0}" != 1 ]; then python3 -m ladder.polaris_archive "$CKPT"; fi
 ITER_TAG=latest
 CKPT_ARGS=(--load "$CKPT")
@@ -43,6 +43,7 @@ elif [ -f "$CKPT/latest_checkpointed_iteration.txt" ]; then
     ITER_TAG=$(cat "$CKPT/latest_checkpointed_iteration.txt")
 fi
 # <run dir>/ckpt/<tag> -> <run dir>/hf/<tag>_iter<N>
+if [ -n "${OUT:-}" ]; then OUT=$(python3 -m ladder.polaris_archive --map "$OUT"); fi
 OUT=${OUT:-$(dirname "$(dirname "$CKPT")")/hf/$(basename "$CKPT")_iter${ITER_TAG}}
 
 ARGS=(

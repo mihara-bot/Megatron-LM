@@ -10,6 +10,13 @@ import shlex
 import subprocess
 from pathlib import Path
 
+from ladder.polaris_archive import LEGACY_M1, PUBLIC_M1, map_path
+
+
+def public_validation(text):
+    """Compare frozen validation lists using today's path for the identical M1 files."""
+    return text.replace(f"{LEGACY_M1}/", f"{PUBLIC_M1}/")
+
 
 # Peak LR, full parent schedule and number of eight-GPU nodes for each stable fork.
 PARENTS = {"llama3_r1": ("2.8e-3", 35000, 1), "llama3_r2": ("2e-3", 55000, 2)}
@@ -81,7 +88,7 @@ def main():
     r = json.loads((plan / "plan.json").read_text())
     if r.get("short_steps"):
         p.error("submit duration plans with python -m data_mixing.r2_tpp50")
-    root = Path(r["root"])
+    root = Path(map_path(r["root"]))
     out = (a.out_root or Path(os.environ.get("OUT_ROOT", "/fast/users/zhuangxinlin/ckpts"))).resolve()
     parent = (a.parent or out / "runs" / f"{a.config}_muon_lr{a.lr}" / "ckpt/main").resolve()
     if (r["gbs"], r["length"], r["train_iters"]) != (256, 4096, train_iters):
@@ -102,7 +109,7 @@ def main():
         if (cohort["plan_id"], cohort["target"], cohort["end"], cohort["treatment_end"], cohort.get("nodes", 1)) != (
                 r["id"], r["target"], end, r["start"] + r["steps"], nodes):
             p.error(f"cohort metadata does not match the frozen short plan at {plan}")
-        archived = (work / "valid_sets.tsv").read_text()
+        archived = public_validation((work / "valid_sets.tsv").read_text())
         if ([s.split() for s in archived.splitlines() if s.strip()] !=
                 [s.split() for s in valid.splitlines() if s.strip()]):
             p.error(f"validation sets differ from the original cohort at {work}")

@@ -68,7 +68,7 @@ def matrix_environment():
                SFT_DATA_DIR=str(ROOT / "data/sft_megatron" / (SFT_TAG + "_llama3")), SFT_GBS="312",
                SFT_EVAL="1", SFT_TOKENS_PER_RANK="16384", EVAL_ROOT=str(REPO / CASE_ROOT / "evals"))
     # Always pick the historical R2 pretraining corpus, even if the caller was running SFT or a mix sweep.
-    base = str(ROOT / "megatron_data/llama3/climbmix_v1_m1")
+    base = "/fast/public/datasets/megatron_data/llama3/climbmix_v1_m1"
     env.update(TRAIN_DATA=base + "/train_merged", VALID_DATA=base + "/val_all/val")
     for k in ("VALID_SETS", "VALID_NAMES", "RUN", "PRETRAIN_RUN", "EXTRA_ARGS", "DRY_RUN", "MODEL",
               "SFT_MARGIN_D", "SFT_MARGIN_REVERSE", "MAX_PROBLEMS", "EVAL_DIR", "FORCE", "EVAL_ONLY"):

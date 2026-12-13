@@ -1,9 +1,12 @@
 """Apply a frozen pilot plan to absolute Megatron sampler positions."""
+import hashlib
 import json
 from pathlib import Path
 
 import numpy as np
 import torch
+
+from ladder.polaris_archive import LEGACY_M1, PUBLIC_M1
 
 
 WEIGHTED_ARMS = ("B", "D")
@@ -29,13 +32,28 @@ def weighted_arm(directory, arm):
     return bool((arm_spec(plan, arm) or {}).get("weighted"))
 
 
+def matches_cache(base, expected):
+    """A frozen M1 plan may name the same sampler by its pre-publication path."""
+    if expected == base.unique_description_hash:
+        return True
+    if getattr(base, "dataset_path", None) != str(PUBLIC_M1 / "train_merged"):
+        return False
+    # Keep the original JSON formatting and every other sampler parameter in the digest.
+    description = base.unique_description
+    key = f'"dataset_path": "{PUBLIC_M1}/train_merged"'
+    if description.count(key) != 1:
+        return False
+    legacy = description.replace(key, f'"dataset_path": "{LEGACY_M1}/train_merged"')
+    return hashlib.md5(legacy.encode(), usedforsecurity=False).hexdigest() == expected
+
+
 class PilotDataset:
     def __init__(self, base, directory, arm):
         self.base = base
         self.index_split = base.index_split
         directory = Path(directory)
         self.plan = json.loads((directory / "plan.json").read_text())
-        if self.plan["version"] not in (1, 2) or self.plan["cache_hash"] != base.unique_description_hash:
+        if self.plan["version"] not in (1, 2) or not matches_cache(base, self.plan["cache_hash"]):
             raise ValueError("pilot plan and training dataset cache differ")
         self.arm = arm
         self.start = self.plan["start"] * self.plan["gbs"]

@@ -68,7 +68,7 @@ def fresh_grid_body(temperatures):
 
 
 def evaluation_body(stage, fresh_temperatures=("0.6",)):
-    model = ('$OUT_ROOT/runs/$PRETRAIN_RUN/hf/tpp50_iter$(tracked_iter "$PRETRAIN_CKPT")'
+    model = ('$PRETRAIN_DIR/hf/tpp50_iter$(tracked_iter "$PRETRAIN_CKPT")'
              if stage == "pretrained" else '$SFT_DIR/hf/iter_$(tracked_iter "$SFT_DIR/ckpt")')
     return (f'bash ladder/margin/r2_matrix_stage.sh {stage}\nsource ladder/sft/common.sh\n'
             f'export MODEL="{model}"\n'

@@ -40,7 +40,8 @@ TOK=${TOK:-$DEFAULT_TOK}
 TEXT=${TEXT:-/fast/users/zhuangxinlin/data/climbmix_mix/m1_200b}
 OUT=${OUT:-/fast/users/zhuangxinlin/megatron_data/$FAMILY/climbmix_m1_200b}
 V1_ROOT=${V1_ROOT:-/fast/users/zhuangxinlin/megatron_data/$FAMILY/climbmix_v1_m1}
-V1_VAL=${V1_VAL:-$V1_ROOT/val_all/val}
+# Keep generated val_groups in the user's tree. Only the reference is read from public.
+V1_VAL=$(python3 -m ladder.polaris_archive --map "${V1_VAL:-$V1_ROOT/val_all/val}")
 WORKERS=${WORKERS:-${SLURM_CPUS_PER_TASK:-$(nproc)}}
 PYTHON_BIN=${PYTHON_BIN:-python}
 
