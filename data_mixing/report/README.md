@@ -1,5 +1,9 @@
 # Data mixing 实验汇总与论文规划
 
+> [2026-12-14 实验报告](2026-12-14/README.md) · [图表版](2026-12-14/report.html) · [12 月 13 日版](2026-12-13/README.md)
+>
+> 12 月 14 日版已补齐 R1、R2 的全程和分阶段主实验，新增 R2 的三项迁移评测。下文保留 12 月 11 日的记录。
+
 2026-12-11 · 在线版本：[Claude Doc](https://claude.ai/artifact/XtWNGkrPtBxPngpqtQRs6E)
 
 ## 摘要

@@ -1,5 +1,7 @@
 # data_mixing: mixed pretraining text, then Megatron data
 
+[Polaris 数据配比实验报告（2026-12-14）](report/2026-12-14/README.md) · [图表版](report/2026-12-14/report.html) · [12 月 13 日版](report/2026-12-13/README.md)
+
 Builds a pretraining mixture as **text** (parquet) on the data cluster, copies it to the training cluster,
 and tokenizes it there with the unchanged `ladder/data` scripts, once per tokenizer family. The text step is
 tokenizer-free, so llama3, qwen3 and later DeepSeek all train on exactly the same documents.

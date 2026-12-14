@@ -17,6 +17,12 @@ export PYTHONPATH="$PWD${RL_EXTRA:+:$RL_EXTRA}${PYTHONPATH:+:$PYTHONPATH}"
 export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1
 export NNODES=1 NODE_RANK=0 MASTER_ADDR=localhost MASTER_PORT=$((20000 + ${SLURM_JOB_ID:-0} % 20000))
 
+case "$stage" in
+    entropy-scan|entropy-collect|entropy-report)
+        run python -m ladder.rl.zero_entropy "${stage#entropy-}"
+        exit 0 ;;
+esac
+
 if [[ $stage == data ]]; then
     if [[ ! -s $RL_DATA ]]; then
         run python -m ladder.rl.prepare_gsm8k --data-root "$DATA_ROOT" --output "$RL_DATA"
@@ -41,21 +47,32 @@ evaluate() {  # evaluate MODEL_DIR OUTPUT_DIR
 }
 
 case "$stage" in
-    train)
+    train|entropy-train)
         iter_file="$INIT_CKPT/latest_checkpointed_iteration.txt"
         if [[ ${DRY_RUN:-0} != 1 || -f $iter_file ]]; then
             # $(<file): Megatron writes the iteration without a final newline, on which `read` fails under set -e
             start=$(<"$iter_file")
             [[ $start == "$INIT_ITER" ]] || { echo "$INIT_CKPT is at $start, expected $INIT_ITER" >&2; exit 1; }
         fi
-        bash ladder/rl/train_countdown.sh   # prints its command under DRY_RUN=1
+        if [[ $stage == entropy-train ]]; then
+            bash ladder/rl/train_countdown.sh --policy-temperature "${ZT_TRAIN_T:?}"
+        else
+            bash ladder/rl/train_countdown.sh
+        fi
         run python -m ladder.rl.check_countdown_run "$RL_RUN_DIR" "$RL_STEPS" "$RL_EVAL_INTERVAL" \
             --env-id ladder_gsm8k --rollouts-per-step "$((RL_PROMPTS * 8))"
         ;;
-    final)
+    final|entropy-final)
         export CKPT="$RL_RUN_DIR/ckpt" ITER=$RL_STEPS OUT="$RL_RUN_DIR/hf/iter_$RL_STEPS"
         bash ladder/export/export_hf.sh
-        evaluate "$OUT" "$RL_RUN_DIR/gsm8k_eval/final"
+        if [[ $stage == entropy-final ]]; then
+            run python -m ladder.rl.zero_entropy final "$OUT"
+        else
+            evaluate "$OUT" "$RL_RUN_DIR/gsm8k_eval/final"
+        fi
+        ;;
+    entropy-base)
+        run python -m ladder.rl.zero_entropy base "$BASE_MODEL"
         ;;
     base)
         evaluate "$BASE_MODEL" "$pool_dir/base_eval"

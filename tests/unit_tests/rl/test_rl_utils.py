@@ -79,6 +79,19 @@ def test_positive_only_margin_needs_a_margin():
         RLConfig(grpo_logit_margin_positive_only=True)
 
 
+@pytest.mark.parametrize(
+    "temperature,top_p,top_k", [(0, 1, 0), (float("nan"), 1, 0), (1, 0.9, 0), (1, 1, 5)]
+)
+def test_invalid_grpo_rollout_distribution(temperature, top_p, top_k):
+    with pytest.raises(ValueError, match="GRPO rollout temperature"):
+        RLConfig(
+            grpo_match_rollout_temperature=True,
+            rl_default_temperature=temperature,
+            rl_default_top_p=top_p,
+            rl_default_top_k=top_k,
+        )
+
+
 def test_disagg_refit_reads_migrated_rl_config(monkeypatch):
     """Refit uses RLConfig while shard layout remains a launch argument."""
     rl_config = RLConfig(refit_method="nccl", refit_execution_batch_bytes=4096)
@@ -1071,6 +1084,39 @@ class TestRLUtils:
         assert model.config_values_during_forward == (False, False)
         assert config.flash_decode is True
         assert layer_config.flash_decode is True
+
+    @pytest.mark.parametrize("match", [False, True])
+    def test_grpo_logprobs_temperature(self, monkeypatch, match):
+        cfg = RLConfig(
+            grpo_match_rollout_temperature=match,
+            rl_default_temperature=0.5,
+            rl_default_top_p=1.0,
+            rl_default_top_k=0,
+        )
+        config = SimpleNamespace(flash_decode=False)
+        model = DummyLogprobsModel(config, config)
+        model.pg_collection.tp = None
+        logits = torch.tensor([[[0.0, 1.0], [0.0, 0.0]]], requires_grad=True)
+        monkeypatch.setattr(model, "forward", lambda *args, **kwargs: logits)
+        monkeypatch.setattr(rl_utils, "get_args", lambda: SimpleNamespace(fp16=False, bf16=False))
+        monkeypatch.setattr(rl_utils, "get_run_config", lambda: SimpleNamespace(rl=cfg))
+        monkeypatch.setattr(rl_utils, "get_nvtx_range", lambda: lambda *a, **kw: nullcontext())
+        monkeypatch.setattr(rl_utils, "get_attr_wrapped_model", getattr)
+        monkeypatch.setattr(rl_utils, "is_pp_last_stage", lambda group: True)
+        monkeypatch.setattr(
+            rl_utils,
+            "vocab_parallel_selective_log_softmax",
+            lambda x, y, group: x.log_softmax(-1).gather(-1, y.unsqueeze(-1)).squeeze(-1),
+        )
+        tokens = torch.tensor([[0, 1]])
+        scale = 2.0 if match else 1.0
+        for no_grad in (True, False):
+            lp = rl_utils.get_logprobs(
+                model, tokens, None, no_grad=no_grad, packed_seq_params=object()
+            )
+            assert lp.item() == pytest.approx(-math.log1p(math.exp(-scale)), abs=1e-6)
+        lp.sum().backward()
+        assert logits.grad[0, 0, 1].item() == pytest.approx(scale / (1 + math.exp(scale)))
 
     @pytest.mark.parametrize(
         "initialize_model_parallel",

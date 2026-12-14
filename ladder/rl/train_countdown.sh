@@ -33,6 +33,10 @@ case "${RL_MARGIN_POSITIVE_ONLY:-0}" in
 esac
 RL_LR=${RL_LR:-1e-6}
 RL_SEQ_LEN=${RL_SEQ_LEN:-512}
+temperature_args=(--rl-default-temperature 1)
+if [[ ${1:-} == --policy-temperature ]]; then
+    temperature_args=(--rl-default-temperature "${2:?missing rollout temperature}" --grpo-match-rollout-temperature)
+fi
 SEED=${SEED:-1234}
 RUN=${RL_RUN_DIR:-"$OUT_ROOT/rlvr/$INIT_NAME/$(basename "$RL_DATA" .json)/${RL_PRESET}_${margin_tag}_lr${RL_LR}_s${RL_SEQ_LEN}_seed${SEED}"}
 INTERVAL=20
@@ -72,7 +76,7 @@ args=(
     --grpo-clamp-eps-lower 0.2 --grpo-clamp-eps-upper 0.2
     --grpo-kl-beta 0 --grpo-entropy-term-weight 0 --grpo-logit-margin "$RL_MARGIN" ${margin_args[@]+"${margin_args[@]}"}
     ${filter_args[@]+"${filter_args[@]}"}
-    --rl-default-temperature 1 --rl-default-top-p 1 --rl-default-top-k 0
+    "${temperature_args[@]}" --rl-default-top-p 1 --rl-default-top-k 0
     --no-rl-partial-rollouts --rl-generation-lag 0
     --inference-coordinator-port "$coordinator_port"
     --inference-dynamic-batching-buffer-size-gb 4 --inference-dynamic-batching-num-cuda-graphs 1

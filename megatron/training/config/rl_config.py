@@ -105,6 +105,10 @@ class RLConfig:
     rl_default_temperature: float = 1.0
     """Default temperature for model inference."""
 
+    grpo_match_rollout_temperature: bool = False
+    """Apply rl_default_temperature to actor, old and reference logits for fixed-temperature
+    GRPO. Requires full-distribution sampling and no per-agent temperature overrides."""
+
     rl_default_top_p: float = 0.0
     """Default top-p for model inference."""
 
@@ -198,6 +202,11 @@ class RLConfig:
 
     def __post_init__(self):
         self.grpo_samples_per_iteration = self.grpo_prompts_per_step * self.grpo_group_size
+        if self.grpo_match_rollout_temperature:
+            if not math.isfinite(self.rl_default_temperature) or self.rl_default_temperature <= 0:
+                raise ValueError("GRPO rollout temperature must be positive and finite")
+            if self.rl_default_top_k > 0 or self.rl_default_top_p != 1.0:
+                raise ValueError("GRPO rollout temperature matching requires top-p 1 and no top-k")
         max_margin = math.log(torch.finfo(torch.float32).max)
         if not math.isfinite(self.grpo_logit_margin) or self.grpo_logit_margin > max_margin:
             raise ValueError("grpo_logit_margin must be finite with exp(m) representable in fp32")

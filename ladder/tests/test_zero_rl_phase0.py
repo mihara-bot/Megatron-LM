@@ -152,10 +152,17 @@ class FakeSamplingParams:
         self.kwargs = kwargs
 
 
-def test_main_token_stats_in_chunks(tmp_path, monkeypatch):
+@pytest.mark.parametrize("processed", [False, True])
+def test_main_token_stats_in_chunks(tmp_path, monkeypatch, processed):
     pytest.importorskip("yaml")
     vllm = types.ModuleType("vllm")
-    vllm.LLM, vllm.SamplingParams, vllm.__version__ = FakeLLM, FakeSamplingParams, "fake"
+    engines = []
+
+    def build_llm(**kwargs):
+        engines.append(kwargs)
+        return FakeLLM(**kwargs)
+
+    vllm.LLM, vllm.SamplingParams, vllm.__version__ = build_llm, FakeSamplingParams, "fake"
     transformers = types.ModuleType("transformers")
     tok = lambda text, add_special_tokens=False: {"input_ids": [5, 6, 7]}  # noqa: E731
     transformers.AutoTokenizer = SimpleNamespace(from_pretrained=lambda path: tok)
@@ -171,7 +178,8 @@ def test_main_token_stats_in_chunks(tmp_path, monkeypatch):
     out = tmp_path / "out"
     eval_vllm.main(["--model", str(tmp_path), "--config", str(config), "--data-root", str(tmp_path),
                     "--output-dir", str(out), "--tasks", "toy", "--num-samples", "2", "--temperature", "1",
-                    "--top-p", "1", "--no-greedy", "--token-stats", "--chunk-problems", "2"])
+                    "--top-p", "1", "--no-greedy", "--token-stats", "--chunk-problems", "2",
+                    *(["--sampling-logprobs"] if processed else [])])
     assert [n for n, _ in FakeLLM.calls] == [2, 1]
     params = FakeLLM.calls[0][1]
     assert params.kwargs["logprobs"] == 0 and params.kwargs["temperature"] == 1 and params.kwargs["top_p"] == 1
@@ -180,6 +188,9 @@ def test_main_token_stats_in_chunks(tmp_path, monkeypatch):
     assert len(rows) == 6 and all(r["token_stats"]["n"] == 3 and r["token_stats"]["fork"] == 1 for r in rows)
     assert [r["stop_reason"] for r in rows[:2]] == [None, "\nProblem:"]
     summary = json.loads((out / "summary.json").read_text())
+    assert engines[0].get("logprobs_mode") == summary.get("logprobs_mode") == (
+        "processed_logprobs" if processed else None
+    )
     assert summary["token_stats"] and summary["token_stats_margins"] == list(eval_vllm.TOKEN_STAT_MARGINS)
     met = summary["metrics"]
     assert met["toy/fork_token_fraction"] == pytest.approx(1 / 3)

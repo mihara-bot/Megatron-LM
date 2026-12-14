@@ -25,7 +25,8 @@ token and stores per-completion sums in the record's ``token_stats``: token coun
 tokens (probability below GRPO_FORK_PROB, as rl/fork_token_fraction in megatron/rl/rl_utils.py) and, for each
 signed logit margin in TOKEN_STAT_MARGINS, the sum, sum of squares and fork-token sum of the GRPO margin weight
 1 / (1 - p + p e^-m). The probabilities are the model's own (vLLM returns them before temperature / top-p), i.e.
-what GRPO's old-policy log-probabilities are at sampling temperature 1. Generation then runs in chunks of
+what GRPO's old-policy log-probabilities are at sampling temperature 1. With --sampling-logprobs the
+probabilities instead include temperature and sampling filters. Generation then runs in chunks of
 --chunk-problems problems to bound the memory the per-token log-probabilities take.
 
 --resume (for preemptible jobs) also generates in chunks and appends each finished chunk's records to
@@ -428,6 +429,8 @@ def main(argv=None) -> None:
     parser.add_argument("--countdown-diagnostics", action="store_true")
     parser.add_argument("--token-stats", action="store_true",
                         help="per-token log-probability statistics of the sampled completions (module docstring)")
+    parser.add_argument("--sampling-logprobs", action="store_true",
+                        help="use the sampling distribution for --token-stats (vLLM processed_logprobs)")
     parser.add_argument("--chunk-problems", type=int, default=64,
                         help="with --token-stats or --resume: problems per vLLM generate call")
     parser.add_argument("--resume", action="store_true",
@@ -440,6 +443,8 @@ def main(argv=None) -> None:
     parser.add_argument("--allow-hf-version-mismatch", action="store_true",
                         help="warn instead of failing when transformers / tokenizers differ from the export's")
     args = parser.parse_args(argv)
+    if args.sampling_logprobs and not args.token_stats:
+        parser.error("--sampling-logprobs requires --token-stats")
     if args.chunk_problems < 1:
         parser.error("--chunk-problems must be positive")
 
@@ -475,7 +480,8 @@ def main(argv=None) -> None:
     from vllm import LLM, SamplingParams
 
     tokenizer = AutoTokenizer.from_pretrained(args.model)
-    llm = LLM(model=args.model, tokenizer=args.model, dtype=args.dtype, seed=seed,
+    engine_options = {"logprobs_mode": "processed_logprobs"} if args.sampling_logprobs else {}
+    llm = LLM(model=args.model, tokenizer=args.model, dtype=args.dtype, seed=seed, **engine_options,
               tensor_parallel_size=args.tensor_parallel_size,
               gpu_memory_utilization=args.gpu_memory_utilization, enable_prefix_caching=True)
     start = time.time()
@@ -512,6 +518,7 @@ def main(argv=None) -> None:
                             "sampling": sampling, "max_new_tokens": task.max_new_tokens, "stop": stop,
                             "max_total_tokens": args.max_total_tokens, "seed": seed, "chunk": chunk,
                             "token_stats": with_stats, "prompts": prompt_digest(prompts)}
+                settings.update(engine_options)
                 journal = ChunkJournal(os.path.join(args.output_dir, "partial", f"{task.name}.{run}.jsonl"), settings)
                 if journal.done:
                     print(f"[eval] {task.name} {run}: reusing {len(journal.done)} finished chunks", flush=True)
@@ -552,6 +559,7 @@ def main(argv=None) -> None:
                "max_problems": max_problems, "temperature": cfg["temperature"], "top_p": cfg["top_p"],
                "seed": seed, "tasks": [t.name for t in tasks], "max_total_tokens": args.max_total_tokens,
                "token_stats": args.token_stats}
+    summary.update(engine_options)
     if args.token_stats:
         summary.update(token_stats_margins=list(TOKEN_STAT_MARGINS), fork_prob=GRPO_FORK_PROB)
     with open(os.path.join(args.output_dir, "summary.json"), "w") as f:

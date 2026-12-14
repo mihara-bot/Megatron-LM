@@ -1416,6 +1416,9 @@ def get_logprobs(model, tokens, position_ids, no_grad=False, sequence_packing=Fa
             return logits_or_hidden_states
 
         logits = logits_or_hidden_states
+        # Shared by current, old and reference policy forwards. Only scale vocabulary logits.
+        if cfg.rl.grpo_match_rollout_temperature and cfg.rl.rl_default_temperature != 1.0:
+            logits = logits / cfg.rl.rl_default_temperature
         tp_group = pg_collection.tp
         with nvtx_range("rl/log-softmax", time=True):
             if cp_size > 1:

@@ -121,6 +121,9 @@ same checkpoint and pool throughout a comparison, including on resume.
 
 ## Zero-RL phase 0: training signal of the pretrained models
 
+See the [Polaris Zero-RL experiment report (updated 2026-12-14, Chinese)](report/2026-12-13/report.md)
+for the setup, training costs, GSM8K results and paired arithmetic evaluation.
+
 Before any GRPO straight from a pretrained model (no SFT), `ladder/rl/zero_phase0.py` measures with vLLM, without
 training, whether such a run would get a gradient. Each model samples 64 answers at the rollout settings
 (temperature 1, top-p 1) for the first 1024 GSM8K training problems, once with the SFT prompt (`gsm8k_train`) and
@@ -151,6 +154,46 @@ file. The report gives, per model and prompt:
   regenerated). "Pool" filters problems by solvability on half of the samples and measures the other half;
 - fork-token share and margin weight ratios, for correct and wrong answers separately. In GRPO the margin weight
   multiplies the surrogate for both advantage signs, and early in zero-RL most answers are wrong.
+
+## Zero-RL temperature scan and reverse-margin comparison
+
+Run each phase from the Megatron-LM root in the Polaris Megatron environment. Omit `--submit` to preview a
+phase, or repeat it with `--submit --retry-failed` after a preemption. The default study directory is
+`logs/zero_rl_entropy/v1/`. Use the same `--name` throughout a study and a new name when changing its grid,
+input paths or training plan.
+
+~~~bash
+python -m ladder.rl.run_zero_entropy scan --submit
+# Wait for collect to write scan.csv before planning either training phase.
+python -m ladder.rl.run_zero_entropy pilot --submit
+# Inspect pilot/comparison.csv and sampling cost before committing to three longer runs.
+python -m ladder.rl.run_zero_entropy matched --submit
+~~~
+
+1. **Scan** runs 15 single-GPU jobs across R2 SFN d0, f0.05 and r0.05 at T = 0.3, 0.5, 0.7, 0.9 and 1.0
+   (override with `--temperatures`). Each samples 64 answers on the same first 1,024 GSM8K train problems
+   with two worked examples. `scan.csv` reports strict mix@8, the probability of drawing both correct and
+   incorrect answers in eight draws without replacement, and the mean sampled −log p over generated tokens
+   in nats. vLLM returns the log probabilities after temperature scaling. Only boxed correct answers earn a reward.
+2. **Pilot** selects the r0.05 temperature with highest mix@8, breaking ties by estimated tokens per useful
+   group. It trains for 100 updates. Both training phases require positive mix@8 of at least 1% by default
+   (`--min-mix 0.01`). If no temperature qualifies, inspect the scan before changing the threshold.
+3. **Matched** selects one temperature per arm to minimize the initial entropy range. Ties favor a higher
+   minimum mix@8, then lower total sampling cost. The launcher stops if the range exceeds `--max-gap 0.25`
+   nats/token. All three runs start independently at pretraining step 27,500 and train for 500 updates.
+   Temperature stays fixed during training, so the entropies can diverge later.
+
+Training uses four GPUs per arm, RL margin 0 and the GSM8K GRPO settings below. Override either duration with
+`--steps` in multiples of 25. The new launcher enables `--grpo-match-rollout-temperature` to scale current,
+old and reference policy logits by the rollout temperature with top-p 1 and top-k 0. Other launchers keep
+their previous defaults. Pilot and matched checkpoints are separate.
+
+Each phase with training writes `plan.json` and `comparison.csv` in its own directory. Compare step 0 with the
+final step at the **same evaluation temperature**. Each model gets T = 0.7, 1.0 and its training temperature
+(duplicates removed), with 16 samples and greedy decoding on GSM8K test and 200 changed-number arithmetic
+pairs from job 9469. Rates are fractions. `rare1` and `rare16` use gold answers occurring at most ten times in
+GSM8K train. `both16` requires a strict hit on each member of a pair within 16 samples each. `net1` subtracts
+the hit rate against the partner's answer (`swapped1`) from the actual strict pass@1.
 
 ## GSM8K GRPO: zero-RL pilot and the margin after SFT
 
