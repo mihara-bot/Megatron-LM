@@ -2,9 +2,10 @@
 
 ## Countdown Zero-RL from R2 SFN pretraining
 
-`python -m ladder.rl.run_zero_countdown --name v1` previews the five-arm Polaris graph.
-The [experiment guide](zero_countdown/README.md) covers submission, reproducing the
-December 15 run, and scoring repeated versus newly discovered correct expressions.
+`python -m ladder.rl.run_zero_countdown --design contrastive --steps 500` previews
+the five-arm paired-target pilot. Use `--design paired` for the binary-reward control.
+The [experiment guide](zero_countdown/README.md) covers both designs, the December 15
+reproduction (`--design v1`), and scoring repeated versus newly discovered solutions.
 All five runs use the two-example Countdown prompt, no SFT, and zero RL margin.
 
 ## Qwen3 R2 replication on Polaris

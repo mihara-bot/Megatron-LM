@@ -15,6 +15,7 @@ import yaml
 
 from ladder.rl import run_zero_countdown as launch
 from ladder.rl.zero_countdown import ARMS, STEPS, TEMPERATURES, calibration, data, metrics, report
+from ladder.rl.zero_countdown.pairs import family, paired_training
 from ladder.sft.countdown.countdown_solver import solve
 from ladder.sft.eval.math_grader import countdown_gold
 from ladder.sft.prepare_sft_data import render_template
@@ -49,6 +50,30 @@ def test_matched_targets_and_exclusions():
         assert nums not in excluded and (nums, d["target"]) not in held
         assert d["nums"] == docs[j]["nums"] and d["target"] != docs[j]["target"]
         assert len(d["classes"]) == d["num_solutions"] == len(solve(nums, d["target"]))
+
+
+def test_pairs_stay_in_update_and_repeat_across_epochs():
+    def generate():
+        pool = data.candidates(set(), data.RESERVED, 10, 36)
+        return paired_training(pool, random.Random(2), steps=2)
+
+    rows = generate()
+    assert rows == generate() and len(rows) == 128
+    original = {r["id"]: r for r in rows[:32]}
+    assert len(original) == 32
+    for i in range(0, len(rows), 32):
+        epoch = rows[i : i + 32]
+        assert {r["id"]: r for r in epoch} == original
+        assert len({tuple(sorted(r["nums"])) for r in epoch}) == 16
+        for batch in (epoch[:16], epoch[16:]):
+            assert sum(len(r["classes"]) == 2 for r in batch) == 2
+            for a, b in zip(batch[::2], batch[1::2]):
+                assert a["nums"] == b["nums"] and a["target"] != b["target"]
+                assert set(map(family, a["classes"])).isdisjoint(map(family, b["classes"]))
+                for d in (a, b):
+                    assert d["classes"] == sorted(solve(d["nums"], d["target"], integer=False))
+    with pytest.raises(ValueError, match="training pairs"):
+        paired_training([], random.Random(2), steps=1)
 
 
 def test_select_sparse_arms_and_reject_missing_signal():
@@ -107,6 +132,10 @@ def test_strict_regrading_and_swapped_target(tmp_path):
     assert b.metrics["hits"] == a.metrics["swap_hits"] == 32
     assert a.metrics["net1"] == -0.25 and b.metrics["net1"] == 0.25
     assert a.metrics["greedy"] == 0 and b.metrics["both64"] == 1
+    assert metrics.signed_mix(0, 64) == 0
+    assert metrics.signed_mix(0, 1) == pytest.approx(8 / 64)
+    assert metrics.signed_mix(1, 63) == pytest.approx(8 / 64)
+    assert a.metrics["signed_mix8"] > a.metrics["mix8"]
     assert b.metrics["different_if_two_correct"] == pytest.approx(16 / 31)
     assert len(a.prefix(4096)) == 40
     path.write_text("\n".join(lines[:-1]))
@@ -120,7 +149,17 @@ def test_baseline_resampling_and_paired_support(tmp_path):
     def draws(code):
         sols = (code,) * 64
         stats = metrics.statistics(sols)
-        stats.update(greedy=0, swap1=0, net1=0, both_targets64=0, box=1, cut=0, tokens=64, nll=8)
+        stats.update(
+            greedy=0,
+            greedy_swap=0,
+            swap1=0,
+            net1=0,
+            both_targets64=0,
+            box=1,
+            cut=0,
+            tokens=64,
+            nll=8,
+        )
         return metrics.Draws(sols, (1,) * 64, stats)
 
     old, new = docs[1]["classes"]
@@ -142,6 +181,8 @@ def test_baseline_resampling_and_paired_support(tmp_path):
     assert float(rows["second32_gain"]["diff"]) == 1
     assert float(rows["first32_gain"]["diff"]) == 1
     assert rows["first32_gain"]["n"] == "1" and rows["first32_gain"]["lo"] == ""
+    assert rows["other_first32_gain"]["n"] == "0"
+    assert rows["other_common_replay1_gain"]["n"] == "0"
 
 
 def test_repeated_training_visits(tmp_path):
@@ -163,15 +204,20 @@ def test_repeated_training_visits(tmp_path):
         list(report.visits([doc] * 3, tmp_path))
 
 
-def test_preview_and_native_training(tmp_path, monkeypatch):
+@pytest.mark.parametrize("design,steps,t", [("v1", 2000, 0.5), ("contrastive", 500, 0.7)])
+def test_preview_and_native_training(tmp_path, monkeypatch, design, steps, t):
     study = tmp_path / "logs"
     monkeypatch.setattr(launch, "LOGS", study)
-    launch.main([])
+    launch.main(["--design", design, "--steps", str(steps)])
     assert not study.exists()
     study.mkdir()
-    plan = {"arms": {"r005": {"T": 0.5}}}
+    plan = {"arms": {"r005": {"T": t}}}
+    if design != "v1":
+        plan.update(design=design, steps=[0, 250, 500])
     (study / "plan.json").write_text(json.dumps(plan))
-    jobs = {name: (deps, env) for name, deps, env, _ in launch.jobs(tmp_path, "test")}
+    jobs = {
+        name: (deps, env) for name, deps, env, _ in launch.jobs(tmp_path, "test", design, steps)
+    }
     deps, arm_env = jobs["train-r005"]
     assert set(deps) == {"smoke-d0", "base-r005"}
     runs = tmp_path / "runs"
@@ -186,7 +232,8 @@ def test_preview_and_native_training(tmp_path, monkeypatch):
         text=True,
     )
     cmd = shlex.split(next(line for line in text.splitlines() if "torch.distributed.run" in line))
-    assert cmd[cmd.index("--rl-default-temperature") + 1] == "0.5"
+    assert cmd[cmd.index("--rl-default-temperature") + 1] == str(t)
+    assert cmd[cmd.index("--train-iters") + 1] == str(steps)
     assert cmd[cmd.index("--save") + 1] == str(runs / "r005/ckpt")
     assert "--grpo-match-rollout-temperature" in cmd
     assert "--grpo-filter-groups-with-same-reward" not in cmd
@@ -217,3 +264,59 @@ def test_registered_agent_trace_and_validation(tmp_path, monkeypatch):
     )
     trace = json.loads(next(tmp_path.glob("trace-*.jsonl")).read_text())
     assert trace[:2] == [1, "1"] and trace[2] in docs[1]["classes"]
+
+
+@pytest.mark.parametrize("design, wrong_reward", [("paired", 0), ("contrastive", -1)])
+def test_target_blind_policy_and_validation(tmp_path, monkeypatch, design, wrong_reward):
+    pytest.importorskip("pydantic")
+    from ladder.rl import gsm8k_agent
+    from ladder.rl.zero_countdown.agent import CDZeroAgent
+    from megatron.rl.agent.api import EvaluationResponse
+    from megatron.rl.inference import LLMChatMessage
+
+    docs = problems()
+    path = tmp_path / "pool.json"
+    path.write_text(json.dumps(dict(train=docs, validation=docs, design=design)))
+    monkeypatch.setenv("RL_RUN_DIR", str(tmp_path))
+    monkeypatch.setattr(gsm8k_agent, "_training_context", lambda: (None, 0, 8))
+    agent = CDZeroAgent(dataset_file=path, max_k=1)
+    answer = r"\boxed{2+3+5}"
+    rewards = []
+    for d in docs:
+        prompt, gold = asyncio.run(agent.get_prompt())
+        assert gold["row"] == d and "classes" not in prompt
+        rewards.append(asyncio.run(agent.get_reward(answer, gold, "stop")))
+        for _ in range(7):
+            # A bare value with a supporting equation is never a hit or a swap.
+            assert asyncio.run(agent.get_reward(r"2+3+5 = 10 so \boxed{10}", gold, "stop")) == 0
+    assert rewards == [1, wrong_reward]
+    a, b = report.visits(docs, tmp_path, design)
+    assert a["hits"] == b["swap_hits"] == 1 and b["hits"] == 0
+    assert b["mixed"] == (design == "contrastive")
+    assert a["reward"] + b["reward"] == (1 + wrong_reward) / 8
+
+    prompt, gold = asyncio.run(agent.evaluation_prompts(2, True))[1]
+    assert asyncio.run(agent.get_reward(answer, gold, "stop")) == 0
+    msg = LLMChatMessage(role="assistant", content=answer)
+    result = gsm8k_agent.GSM8KResult(
+        prompt=prompt,
+        problem_id="1",
+        response=[msg],
+        reward=[0],
+        pass_at={1: 0},
+        greedy_response=msg,
+        greedy_reward=0,
+        generated_tokens=5,
+        finish="stop_word",
+        missing_box=False,
+        lenient_correct=False,
+    )
+
+    async def rollout(*args):
+        return gsm8k_agent.GSM8KEvaluationResponse(results=[result], env_id="cd_zero")
+
+    monkeypatch.setattr(gsm8k_agent.LadderGSM8KAgent, "evaluation", rollout)
+    response = asyncio.run(agent.evaluation(prompt, gold, None))
+    scores = EvaluationResponse.validate_registered(response.model_dump()).metrics()
+    assert scores["greedy_reward"] == scores["pass_at_1"] == [0]
+    assert scores["greedy_net1"] == scores["net1"] == [-1]

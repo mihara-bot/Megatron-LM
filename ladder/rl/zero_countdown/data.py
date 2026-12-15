@@ -9,7 +9,8 @@ from pathlib import Path
 
 import yaml
 
-from ladder.rl.zero_countdown import EPOCH_SIZE, MAX_NEW_TOKENS, SAMPLES
+from ladder.rl.zero_countdown import DESIGNS, EPOCH_SIZE, MAX_NEW_TOKENS, SAMPLES
+from ladder.rl.zero_countdown.pairs import paired_training
 from ladder.sft.countdown.countdown_solver import solve
 from ladder.sft.countdown.make_countdown_sft import CONFIG, key
 
@@ -129,7 +130,9 @@ def training(pool, rng):
     return train
 
 
-def prepare(output, exclusions):
+def prepare(output, exclusions, design="v1"):
+    if design not in DESIGNS:
+        raise ValueError(f"Unknown Countdown design {design}")
     held = set()
     total = 0
     for path in exclusions:
@@ -145,7 +148,10 @@ def prepare(output, exclusions):
     reserved.update(tuple(sorted(d["nums"])) for d in probe)
     test = matched(candidates(held, reserved, 32, 64), rng, 128)
     reserved.update(tuple(sorted(d["nums"])) for d in test)
-    train = training(candidates(held, reserved, 32, 64), rng)
+    if design == "v1":
+        train = training(candidates(held, reserved, 32, 64), rng)
+    else:
+        train = paired_training(candidates(held, reserved, 64, 96), rng)
 
     output.mkdir(parents=True, exist_ok=True)
     for name, rows in (("probe", probe), ("test", test)):
@@ -163,12 +169,16 @@ def prepare(output, exclusions):
             num_samples=SAMPLES,
         )
         (output / f"{name}.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
-    (output / "data.json").write_text(json.dumps(dict(train=train, validation=probe)))
+    dataset = dict(train=train, validation=probe)
+    if design != "v1":
+        dataset["design"] = design
+    (output / "data.json").write_text(json.dumps(dataset))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--exclude", type=Path, nargs="+", required=True)
+    parser.add_argument("--design", choices=DESIGNS, default="v1")
     args = parser.parse_args()
-    prepare(args.output, args.exclude)
+    prepare(args.output, args.exclude, args.design)

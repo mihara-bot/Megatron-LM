@@ -4,12 +4,32 @@ import json
 import os
 from pathlib import Path
 
-from ladder.rl.gsm8k_agent import LadderGSM8KAgent
-from ladder.rl.zero_countdown import MAX_NEW_TOKENS
+from ladder.rl.gsm8k_agent import GSM8KEvaluationResponse, GSM8KResult, LadderGSM8KAgent
+from ladder.rl.zero_countdown import DESIGNS, MAX_NEW_TOKENS
 from ladder.rl.zero_countdown.data import task_template
-from ladder.rl.zero_countdown.metrics import solution
+from ladder.rl.zero_countdown.metrics import partners, solution, solves_other
 from ladder.sft.eval.math_grader import countdown_gold, grade_countdown
 from ladder.sft.prepare_sft_data import render_template
+from megatron.rl.agent.api import EvaluationResponse
+
+
+class PairedResult(GSM8KResult):
+    swapped: bool
+    greedy_swapped: bool
+
+
+@EvaluationResponse.register_subclass
+class PairedEvaluationResponse(GSM8KEvaluationResponse):
+    """Keep the strict validation scores and add target sensitivity for the same completions."""
+
+    type_name: str = "PairedEvaluationResponse"
+    results: list[PairedResult]
+
+    def metrics(self):
+        metrics = super().metrics()
+        metrics["net1"] = [r.reward[0] - r.swapped for r in self.results]
+        metrics["greedy_net1"] = [r.greedy_reward - r.greedy_swapped for r in self.results]
+        return metrics
 
 
 class CDZeroAgent(LadderGSM8KAgent):
@@ -23,6 +43,12 @@ class CDZeroAgent(LadderGSM8KAgent):
         self._template = task["prompt_template"]
         self._problem = task["problem_template"]
         self._trace = None
+        self._design = self._splits.get("design", "v1")
+        if self._design not in DESIGNS or os.getenv("CD_DESIGN", self._design) != self._design:
+            raise ValueError("Countdown design does not match the dataset")
+        if self._design != "v1":
+            docs = self._splits["validation"]
+            self._twins = {docs[i]["id"]: docs[j] for i, j in partners(docs).items()}
 
     def _example(self, row):
         problem = render_template(self._problem, row)
@@ -37,7 +63,28 @@ class CDZeroAgent(LadderGSM8KAgent):
         prompt, golden = await super().get_prompt(validation)
         if not validation:
             golden["pos"] = pos
+            if self._design != "v1":
+                # Consecutive rows are a pair. Only the requested target enters the prompt.
+                row = golden["row"]
+                pool = self._splits["train"]
+                other = pool[(pos % len(pool)) ^ 1]
+                if row["nums"] != other["nums"] or row["target"] == other["target"]:
+                    raise ValueError(f"Missing paired training target at position {pos}")
+                golden["other"] = other
         return prompt, golden
+
+    async def evaluation(self, prompt, golden, request):
+        response = await super().evaluation(prompt, golden, request)
+        if self._design == "v1":
+            return response
+        other = self._twins[golden["row"]["id"]]
+        result = response.results[0]
+        paired = PairedResult(
+            **result.model_dump(),
+            swapped=solves_other(result.response[0].content, other),
+            greedy_swapped=solves_other(result.greedy_response.content, other),
+        )
+        return PairedEvaluationResponse(results=[paired], env_id=self.env_id)
 
     def _grade(self, response, golden):
         grade = grade_countdown(response, golden["answer"])
@@ -58,5 +105,10 @@ class CDZeroAgent(LadderGSM8KAgent):
                 grade["boxed"],
                 finish_reason,
             ]
+            if self._design != "v1":
+                swapped = not reward and solves_other(response, golden["other"])
+                if swapped and self._design == "contrastive":
+                    reward = -1.0
+                record.extend([swapped, reward])
             self._trace.write(json.dumps(record) + "\n")
         return reward

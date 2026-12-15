@@ -104,35 +104,40 @@ def train(run, temperature):
 
 def main(stage):
     env = os.environ
+    design = env.get("CD_DESIGN", "v1")
     root, runs = Path(env["CD_STUDY"]), Path(env["CD_RUNS"])
     data, plan = root / "data", root / "plan.json"
     if stage == "prepare":
-        return prepare(data, [Path(env["DATA_ROOT"]) / "countdown" / n for n in EXCLUSIONS])
+        return prepare(data, [Path(env["DATA_ROOT"]) / "countdown" / n for n in EXCLUSIONS], design)
     if stage == "collect":
-        return collect(root)
+        return collect(root, design, int(env["RL_STEPS"]))
     if stage == "report":
         return report(data, runs, root / "results", plan)
     if stage == "smoke":
         env["RL_DATA"] = str(data / "smoke.json")
-        return train(runs / ("smoke-" + env["SLURM_JOB_ID"]), 0.5)
+        return train(runs / ("smoke-" + env["SLURM_JOB_ID"]), 0.5 if design == "v1" else FIXED_T)
 
     arm = env["CD_ARM"]
     run, base = runs / arm, Path(env["BASE_MODEL"])
     if stage == "scan":
-        for t in TEMPERATURES:
+        for t in TEMPERATURES if design == "v1" else (FIXED_T,):
             evaluate(data, base, root / "scan" / arm / f"T{t}", t)
         return
     if stage == "base":
         return evaluate(data, base, run / "test/s0" / f"T{FIXED_T}", FIXED_T, 0)
 
-    temperature = json.loads(plan.read_text())["arms"][arm]["T"]
+    settings = json.loads(plan.read_text())
+    if settings.get("design", "v1") != design:
+        raise ValueError("Countdown design does not match the plan")
+    temperature = settings["arms"][arm]["T"]
     if stage == "train":
         return train(run, temperature)
     if stage != "post":
         raise ValueError(f"Unknown stage {stage}")
 
     # Score the endpoint first, then retained checkpoints. Reuse the existing base evaluation.
-    for step in (0, STEPS[-1], *STEPS[1:-1]):
+    steps = settings.get("steps", STEPS)
+    for step in (0, steps[-1], *steps[1:-1]):
         model = base
         if step:
             model = run / "hf" / f"iter_{step}"

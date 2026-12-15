@@ -5,17 +5,17 @@ import math
 from itertools import product
 from statistics import mean
 
-from ladder.rl.zero_countdown import ARMS, FIXED_T, TEMPERATURES
-from ladder.rl.zero_countdown.metrics import read_samples, target_control
+from ladder.rl.zero_countdown import ARMS, FIXED_T, STEPS, TEMPERATURES, checkpoints
+from ladder.rl.zero_countdown.metrics import partners, read_samples, target_control
 from ladder.rl.zero_entropy import write_table
 
 
-def choose(rows):
+def choose(rows, temperatures=TEMPERATURES, signal="mix8"):
     """Match initial token entropy while keeping a fraction of each arm's peak mix@8."""
     candidates = {}
     for arm in ARMS:
         options = []
-        for t in TEMPERATURES:
+        for t in temperatures:
             pair = [r for r in rows if r["arm"] == arm and float(r["T"]) == t]
             if len(pair) != 2 or {int(r["classes"]) for r in pair} != {1, 2}:
                 raise ValueError(f"Expected both strata for {arm} at T={t}")
@@ -24,7 +24,7 @@ def choose(rows):
                 raise ValueError(f"No sampled tokens for {arm} at T={t}")
             # The two strata have equal numbers of questions but different token counts.
             entropy = sum(float(r["entropy"]) * int(r["tokens"]) for r in pair) / tokens
-            mix = mean(float(r["mix8"]) for r in pair)
+            mix = mean(float(r[signal]) for r in pair)
             if not (0 <= mix <= 1 and 0 <= entropy < math.inf):
                 raise ValueError(f"Invalid probe statistics for {arm} at T={t}")
             options.append(
@@ -72,6 +72,7 @@ def summarize(rows):
         "pass64",
         "greedy",
         "mix8",
+        "signed_mix8",
         "distinct64",
         "both64",
         "different_if_two_correct",
@@ -83,11 +84,22 @@ def summarize(rows):
     return sub
 
 
-def collect(root):
+def paired_smoke(docs, rows, design, signal):
+    """Use the two highest-signal complete d0 pairs, isolated from actual training."""
+    twins = partners(docs)
+    pairs = [(i, j) for i, j in twins.items() if i < j]
+    pairs.sort(key=lambda pair: -sum(rows[i][signal] for i in pair))
+    ordered = [docs[i] for pair in pairs for i in pair]
+    return dict(design=design, train=ordered[:4] * 4, validation=ordered[:16])
+
+
+def collect(root, design="v1", steps=STEPS[-1]):
     """Only the calibration split enters the plan and the separate four-step smoke test."""
     docs = list(map(json.loads, (root / "data/probe.jsonl").read_text().splitlines()))
     summary, detail, swapped = [], [], []
-    for arm, t in product(ARMS, TEMPERATURES):
+    temperatures = TEMPERATURES if design == "v1" else (FIXED_T,)
+    signal = "signed_mix8" if design == "contrastive" else "mix8"
+    for arm, t in product(ARMS, temperatures):
         path = root / "scan" / arm / f"T{t}" / "countdown_probe.jsonl"
         draws = read_samples(path, docs, "countdown_probe", t == FIXED_T)
         rows = [
@@ -106,13 +118,19 @@ def collect(root):
             summary.append(summarize([r for r in rows if r["classes"] == count]))
         if t == FIXED_T:
             swapped.append(target_control(arm, docs, draws, t))
-        if arm == "d0" and t == 0.5:
-            top = sorted(rows, key=lambda r: -r["mix8"])[:4]
-            smoke = dict(train=[docs[r["index"]] for r in top] * 4, validation=docs[:16])
+        if arm == "d0" and t == (0.5 if design == "v1" else FIXED_T):
+            if design == "v1":
+                top = sorted(rows, key=lambda r: -r["mix8"])[:4]
+                smoke = dict(train=[docs[r["index"]] for r in top] * 4, validation=docs[:16])
+            else:
+                smoke = paired_smoke(docs, rows, design, signal)
             (root / "data/smoke.json").write_text(json.dumps(smoke))
     write_table(root / "summary.csv", summary)
     write_table(root / "by_question.csv", detail)
     write_table(root / "swap.csv", swapped)
-    plan = json.dumps(choose(summary), indent=2)
+    settings = choose(summary, temperatures, signal)
+    if design != "v1":
+        settings.update(design=design, steps=checkpoints(design, steps), signal=signal)
+    plan = json.dumps(settings, indent=2)
     (root / "plan.json").write_text(plan)
     print(plan)

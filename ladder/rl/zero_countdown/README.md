@@ -4,7 +4,94 @@ Measure whether the pretraining margin affects how often GRPO reproduces a known
 expression or discovers a new one. Compare Llama3 R2 SFN d0, Forward 0.02/0.05 and Reverse
 0.02/0.05 at TPP50 step 27,500. All arms train directly from pretraining with RL margin 0.
 
-## New study on Polaris
+## Paired-target experiment
+
+The December 15 models reached 26/256 greedy on the probe. Exactly 26 questions allow
+adding all three inputs. From updates 401 through 550 the five models used this rule
+for 11,358 of 11,370 strict training hits. The next experiment measures whether a policy
+uses the requested target and whether its gains extend beyond common formulas.
+
+Preview each study separately from the Megatron checkout. Append `--submit` on Polaris
+to launch a study. Each graph can use up to 20 training GPUs. Run the graphs sequentially
+on a 20-GPU allocation.
+
+```bash
+python -m ladder.rl.run_zero_countdown --design contrastive --steps 500
+python -m ladder.rl.run_zero_countdown --design paired --steps 500
+```
+
+These default to separate study names `contrastive-500` and `paired-500`. A 500-step
+pilot runs one epoch, exports steps 250 and 500 and scores both against step zero.
+Use `--steps 2000` for a fresh four-epoch experiment with two more evaluations at
+1,000 and 2,000. Only a multi-epoch run measures replay on repeated training visits.
+Use the same name and arguments with `--submit --retry-failed` to retry a failed study.
+Changing design or budget requires a separate name.
+
+### Controls
+
+- Both new designs use identical ordered prompts, seed 1234, T=0.7 for every arm,
+  the same strict evaluator and the same 256 probe and 512 test questions as v1.
+  The scan measures signal at that temperature only. This controls sampling temperature
+  across arms while leaving differences in starting entropy and reward density.
+- Each update contains eight pairs. Each pair shares the exact same three numbers in
+  the same order. The two targets have disjoint operation families. Only the requested
+  target appears in each prompt. GRPO normalizes the eight answers to each prompt
+  separately. Both members of a pair are processed before the next optimizer update.
+- The [sampler](pairs.py) allocates six single/single and two single/double pairs
+  per update. An epoch has 4,000 distinct triples, 7,000 single-solution questions and
+  1,000 double-solution questions. Operands are distinct integers 2–64, targets 2–96.
+  Triples exclude the probe and test. The official exclusions match sorted inputs and
+  target. All solutions are checked under both integer and rational arithmetic.
+- One single-solution sum and one single-solution multiply-add are scheduled per
+  update. Including double-solution questions, 596 of 8,000 training problems allow
+  direct addition and 550 allow a multiply-add in some order. V1 had 994 and 296.
+  Compare the two new designs to isolate the reward change. V1 also differs in operand
+  range, number of solutions, operation frequencies and temperature policy.
+
+| Strict expression in the final box | paired | contrastive |
+| --- | ---: | ---: |
+| Solves the requested target | +1 | +1 |
+| Solves the other target with the same operands | 0 | −1 |
+| Anything else, including a bare boxed target | 0 | 0 |
+
+A target-independent policy earns zero expected raw contrastive reward averaged
+over a pair. This does not guarantee zero gradient after group normalization.
+Abstaining also scores zero. Monitor strict accuracy, missing boxes and length limits
+alongside the signed metric. Validation always uses binary correctness for pass@1 and
+greedy. The additional online `net1` and `greedy_net1` subtract the fraction of those
+same answers that solve the alternate target. Use complete pairs for this comparison.
+
+### Pilot readout
+
+Regrading the existing untrained probe draws at T=0.7 gives the following estimates
+of the probability that eight answers have more than one reward value. Each estimate
+uses 256 questions with 64 samples each. These are probe estimates before training.
+
+| Arm | Binary mix@8 | Contrastive mix@8 |
+| --- | ---: | ---: |
+| d0 | 3.35% | 6.16% |
+| f005 | 2.43% | 4.42% |
+| r005 | 0.29% | 0.39% |
+| f002 | 0.46% | 0.55% |
+| r002 | 2.03% | 3.73% |
+
+1. Check `train_epochs.csv` for mixed groups, strict hits, signed reward, swap-adjusted
+   `net1` and formula counts. Paired traces append a swapped-target flag and the actual
+   training reward to the five v1 fields. A mix of −1 and 0 can yield gradients with
+   no strict successes. Treat sparse arms with care.
+2. On the held-out test, a sum-only rule gets 59/512 and zero net score. Check
+   `net1`, `greedy_net1`, `sum1`, `mul_add1` and `other_pass64` at steps 0, 250 and
+   500. Use `classes=0` in `summary.csv` and `paired.csv` to pool both target strata
+   for net scores. The `other_` subset is defined by the
+   solver before sampling. Its 419 questions admit neither a direct sum nor a
+   multiply-add. It is used for solution metrics only.
+3. Compare Forward with d0 and matched Reverse on `common_replay1_gain`, then
+   Reverse with d0 and matched Forward on `first32_gain` and `second32_gain`.
+   Check their `other_` counterparts and support counts. In `paired.csv`, the
+   Forward-minus-Reverse contrast should be positive for replay and negative for
+   discovery under the proposed hypothesis. With one seed these remain pilot comparisons.
+
+## Original v1 study on Polaris
 
 Run from the Megatron checkout in the same environment as [the GSM8K pilot](../README.md).
 The default account paths, tokenizer, Megatron venv and vLLM venv come from
@@ -59,7 +146,7 @@ enumerates rational solutions and merges equivalent orderings and groupings.
 - `baseline.csv` compares answers scored against their own target and the paired target.
   `net1_pp` is the difference in percentage points. Other rates are fractions.
 - `anchors.csv` freezes the union of classes found in the first 32 draws of the five
-  untrained models, separately for fixed and per-arm temperatures. The remaining 32
+  untrained models, separately for fixed and per-arm temperatures when they differ. The remaining 32
   untrained draws provide the resampling control. Use the last 32 draws at each checkpoint
   to estimate gains. A class absent from the anchor may still be reachable before training.
 - `questions.csv` and `summary.csv` report known-class replay probability gain,
@@ -106,7 +193,7 @@ on a test question at T=0.7 before training. Report sparse subsets with their sa
 
 ```bash
 python -m pytest -q ladder/tests/test_zero_countdown.py -p no:cacheprovider -o addopts=""
-python -m ladder.rl.zero_countdown.data --output logs/zero_countdown/recheck/data \
+python -m ladder.rl.zero_countdown.data --design contrastive --output logs/zero_countdown/recheck/data \
     --exclude "$HOME/data/countdown/test_tinyzero_1024.jsonl" "$HOME/data/countdown/test_multi_1024.jsonl"
 ```
 

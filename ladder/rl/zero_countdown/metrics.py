@@ -38,6 +38,19 @@ def partners(docs):
     return twins
 
 
+def solves_other(text, other):
+    """Apply the identical boxed-expression rule to an answer under the alternate target."""
+    gold = countdown_gold(other["nums"], other["target"])
+    return solution(grade_countdown(text, gold), other) is not None
+
+
+def signed_mix(hits, swapped):
+    """Probability that eight draws without replacement contain at least two reward values."""
+    counts = (hits, swapped, SAMPLES - hits - swapped)
+    uniform = sum(math.comb(n, GROUP_SIZE) for n in counts)
+    return 1 - uniform / math.comb(SAMPLES, GROUP_SIZE)
+
+
 @dataclass
 class Draws:
     """One problem's sampled solutions in draw order. Greedy is scored separately."""
@@ -96,10 +109,8 @@ def read_samples(path, docs, task, greedy):
             grade = grade_countdown(row["text"], golds[i])
             code = solution(grade, docs[i])
             swapped = False
-            if j >= 0 and code is None and grade["boxed"] and not grade["fallback"]:
-                other = twins[i]
-                switched = grade_countdown(row["text"], golds[other])
-                swapped = solution(switched, docs[other]) is not None
+            if code is None and grade["boxed"] and not grade["fallback"]:
+                swapped = solves_other(row["text"], docs[twins[i]])
             stats = row.get("token_stats", {})
             groups[i][j] = (
                 code,
@@ -120,6 +131,7 @@ def read_samples(path, docs, task, greedy):
         metrics = statistics(sols)
         metrics.update(
             greedy=int(group[-1][0] is not None) if greedy else None,
+            greedy_swap=int(group[-1][1]) if greedy else None,
             box=mean(boxes),
             cut=mean(cuts),
             tokens=sum(lengths),
@@ -127,6 +139,7 @@ def read_samples(path, docs, task, greedy):
             swap_hits=sum(swapped),
             swap1=mean(swapped),
             net1=metrics["pass1"] - mean(swapped),
+            signed_mix8=signed_mix(metrics["hits"], sum(swapped)),
         )
         draws.append(Draws(sols, lengths, metrics))
     for i, draw in enumerate(draws):
