@@ -121,8 +121,8 @@ same checkpoint and pool throughout a comparison, including on resume.
 
 ## Zero-RL phase 0: training signal of the pretrained models
 
-See the [Polaris Zero-RL experiment report (updated 2026-12-14, Chinese)](report/2026-12-13/report.md)
-for the setup, training costs, GSM8K results and paired arithmetic evaluation.
+See the [Polaris Zero-RL experiment report (updated 2026-12-15, Chinese)](report/2026-12-13/report.md)
+for the setup, training costs, GSM8K results, paired arithmetic evaluation, temperature scan and reverse pilot.
 
 Before any GRPO straight from a pretrained model (no SFT), `ladder/rl/zero_phase0.py` measures with vLLM, without
 training, whether such a run would get a gradient. Each model samples 64 answers at the rollout settings
