@@ -60,12 +60,68 @@ def test_shifted_datasets_preserve_positions_context_and_resume(tmp_path):
         repeat_spacing.audit(tmp_path, plan)
 
 
-def test_spacing_pairs_old_controls_without_retraining_or_rewriting(tmp_path, monkeypatch):
+def test_sweep_keeps_full_windows_at_both_ends_and_counts_first_exposures(tmp_path):
+    # One copy per step. The buffer's one-token shift skips A's first label,
+    # so the two labels of each extra block come from exactly one original step.
+    steps = 5500
+    plan = dict(version=2, kind="anneal", factor=2, start=22000, steps=steps, gbs=3, window=20, length=2,
+                extra_target_blocks=steps, repeat_tokens=2 * steps + 1, cache_hash="example",
+                arms={"C-rep": {"order": "C", "extra": "extra_rep"}})
+    (tmp_path / "plan.json").write_text(json.dumps(plan))
+    order = np.arange(66000, 66000 + steps * 3)
+    np.save(tmp_path / "A.npy", order)
+    order[::3] = -1 - np.arange(steps)
+    np.save(tmp_path / "C.npy", order)
+    np.save(tmp_path / "extra_rep.npy", np.arange(steps * 2 + 1))
+    (tmp_path / "exposure.tsv").write_text("A_tokens\tC-rep_tokens\n3\t5\n" + "2\t4\n" * (steps - 1))
+    base = SimpleNamespace(unique_description_hash="example", index_split="train")
+    stats = repeat_spacing.audit(tmp_path, plan, sweep=True)
+    for gap, middle, width, seen in [(100, 2600, 100, 1201), (500, 2000, 500, 2001), (1000, 2000, 1500, 2001)]:
+        arm = f"C-rep-gap{gap}"
+        dataset = PilotDataset(base, tmp_path, arm)
+        blocks = dataset.order[::3]
+        assert blocks[0] == -1 - gap and blocks[-1] == -steps + gap
+        assert blocks[middle] == -1 - middle - width // 2
+        assert blocks[middle + width] == -1 - middle - width - gap
+        assert np.array_equal(np.sort(blocks), np.arange(-steps, 0))
+        assert np.array_equal(dataset.order[order >= 0], order[order >= 0])
+        reopened = PilotDataset(base, tmp_path, arm)
+        assert reopened[66000 + 3 * middle]["labels"].tolist() == [2 * middle + width + 1, 2 * middle + width + 2]
+        profile = stats[arm]
+        assert profile["same_step"] == 0 and profile["median_steps"] == gap
+        assert profile["seen_labels"]["22500"] == seen
+        assert profile["seen_labels"]["27500"] == plan["repeat_tokens"]
+        assert profile["mean_steps"] == pytest.approx((gap * (steps - width) + width**2 / 2) / steps)
+    assert stats["C-rep-gap500"]["p05_steps"] == 250
+    assert stats["C-rep-gap500"]["p95_steps"] == 500
+    assert stats["C-rep-half"]["seen_labels"]["24750"] == plan["repeat_tokens"]
+    assert np.array_equal(np.load(tmp_path / "C.npy"), order)
+    with pytest.raises(ValueError, match="at most one copy"):
+        repeat_spacing.gap_stats(order, plan, [1] * steps, detailed=True)
+
+
+@pytest.mark.parametrize("experiment,selected", [("c06gap", "C-rep-half"), ("c06sweep2", "C-rep-gap1000")])
+def test_spacing_pairs_old_controls_without_retraining_or_rewriting(tmp_path, monkeypatch, experiment, selected):
     old, new, parent = [tmp_path / k for k in ("old", "new", "duration")]
     for path in (old, new, parent):
         path.mkdir()
         (path / "valid_sets.tsv").write_text("".join(f"all_g{i} /g{i}\n" for i in range(8)))
-    (new / "cohort.json").write_text(json.dumps(dict(control_prefix=str(old), duration_prefix=str(parent))))
+    cohort = dict(control_prefix=str(old), duration_prefix=str(parent))
+    controls = {"A2": 50, "C-rep": 47, "B": 46}
+    sources = {old: controls}
+    if experiment == "c06gap":
+        controls["C-fresh"] = 40
+        treatments = {"C-rep-window": 45, "C-rep-half": 43}
+    else:
+        cohort["spacing_prefixes"] = {}
+        for arm, score in [("C-rep-window", 45), ("C-rep-half", 42)]:
+            path = tmp_path / arm
+            path.mkdir()
+            cohort["spacing_prefixes"][arm] = str(path)
+            sources[path] = {arm: score}
+        treatments = {"C-rep-gap100": 46, "C-rep-gap500": 44, "C-rep-gap1000": 43}
+    sources[new] = treatments
+    (new / "cohort.json").write_text(json.dumps(cohort))
     (tmp_path / "duration_A").mkdir()
     (tmp_path / "duration_A/pilot.log").touch()
     jobs = []
@@ -73,12 +129,12 @@ def test_spacing_pairs_old_controls_without_retraining_or_rewriting(tmp_path, mo
         jobs.append((name, command, env, after))
         return str(len(jobs))
     monkeypatch.setattr(r2_anneal, "submit", submit)
-    r2_anneal.launch(tmp_path, new, parent, {}, {}, "c06gap")
-    assert [j[2]["PILOT_ARM"] for j in jobs if "PILOT_ARM" in j[2]] == list(repeat_spacing.ARMS)
-    assert jobs[-1][1][-2:] == list(repeat_spacing.ARMS)
-    assert jobs[-1][3] == jobs[-2][3] == "1:2"
-    for prefix, values in [(old, {"A2": 50, "C-fresh": 40, "C-rep": 47, "B": 46}),
-                           (new, {"C-rep-window": 45, "C-rep-half": 43})]:
+    r2_anneal.launch(tmp_path, new, parent, {}, {}, experiment)
+    assert [j[2]["PILOT_ARM"] for j in jobs[:-2]] == list(treatments)
+    assert all(j[3] is None for j in jobs[:-2])
+    assert jobs[-1][1][-len(treatments):] == list(treatments)
+    assert jobs[-1][3] == jobs[-2][3] == ("1:2" if experiment == "c06gap" else "1:2:3")
+    for prefix, values in sources.items():
         (prefix / "bench").mkdir()
         for arm, value in values.items():
             run = prefix.name + "_" + arm
@@ -95,18 +151,22 @@ def test_spacing_pairs_old_controls_without_retraining_or_rewriting(tmp_path, mo
             (prefix / "bench" / f"{arm}.json").write_text(json.dumps({
                 "version": r2_anneal.BENCH_VERSION, "items_sha256": "shared",
                 "tasks": {"piqa": {"bpb": value/100, "choice_nll": 0.5, "acc": 0.3, "label": False}}}))
-    r2_anneal.report(new, "c06gap")
-    r2_anneal.collect(new, "c06gap", ["piqa"])
+    r2_anneal.report(new, experiment)
+    r2_anneal.collect(new, experiment, ["piqa"])
     for filename, column in [("anneal.tsv", "minus_A2"), ("bench.tsv", "minus_A2"),
                              ("benchmark_small/scores.tsv", "delta_vs_A2")]:
-        assert not (old / filename).exists()
+        assert all(not (path / filename).exists() for path in sources if path != new)
         with (new / filename).open() as f:
             rows = list(csv.DictReader(f, delimiter="\t"))
-        row = next(r for r in rows if r["arm"] == "C-rep-half")
+        assert {r["arm"] for r in rows} == {arm for values in sources.values() for arm in values}
+        row = next(r for r in rows if r["arm"] == selected)
         assert float(row[column]) == pytest.approx(-0.07)
         if filename == "anneal.tsv":
             assert float(row["minus_C-rep"]) == pytest.approx(-0.04)
             assert float(row["minus_B"]) == pytest.approx(-0.03)
+            if experiment == "c06sweep2":
+                assert float(row["minus_C-rep-window"]) == pytest.approx(-0.02)
+                assert float(row["minus_C-rep-half"]) == pytest.approx(0.01)
 
 
 def test_phase_archive_only_restores_requested_exports(tmp_path, monkeypatch):

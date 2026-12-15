@@ -17,6 +17,8 @@ duration A and, when the experiment has one, with its own rerun A2. --experiment
   c06gap  rotate C-rep within each 20-step window and across the full decay. Read the existing c06 plan and
           controls. Only the two shifted arms train and run benchmarks.
   c06gap2w / c06gap2h  repeat just the window / half-phase treatment on c06s2, respectively.
+  c06sweep / c06sweep2  train the 100, 500 and 1000 step gap arms on c06 / c06s2. Include the
+          original controls and the existing window and half-phase runs in the paired reports.
 
 ANNEAL_QOS selects the training arms' QoS (default standard, e.g. polaris_idle); the CPU and evaluation jobs always
 use standard QoS. ANNEAL_AFTER=JOB makes the arms wait for that job to succeed. ANNEAL_SERIAL=1 starts each arm after
@@ -64,6 +66,9 @@ for _name, _controls, _arms in (
 ):
     EXPERIMENTS[_name] = dict(EXPERIMENTS[_controls], controls=_controls,
                               runs={arm: arm for arm in _arms})
+for _name, _anchors in (("c06sweep", ("c06gap",)), ("c06sweep2", ("c06gap2w", "c06gap2h"))):
+    EXPERIMENTS[_name] = dict(EXPERIMENTS[_anchors[0]], anchors=_anchors,
+                              runs={arm: arm for arm in repeat_spacing.GAPS})
 COMMON = dict(start=DECAY, steps=END - DECAY, window=20, gbs=256, length=4096, train_iters=55000, seed=1234,
               cache_hash="007512f27f1018a6b238f0b65cedc363")
 BENCH_ITEMS = BASE / "data/bench_items/small_train_n1000.jsonl"
@@ -108,8 +113,9 @@ def cohort_metadata(name, plan, frozen, root, previous, fork, env):
 
 
 def spacing_metadata(name, runs, cohort, plan, valid, items):
-    """Bind both treatments to the exact old plan, fork, validation sets and benchmark items."""
-    control = EXPERIMENTS[name]["controls"]
+    """Bind the treatments to the exact old plan, fork, validation sets and benchmark items."""
+    experiment = EXPERIMENTS[name]
+    control = experiment["controls"]
     source = runs / f"r2_{control}_anneal_{plan['id'][:12]}"
     if json.loads((source / "cohort.json").read_text()) != cohort:
         raise ValueError(f"control cohort differs at {source}")
@@ -127,13 +133,34 @@ def spacing_metadata(name, runs, cohort, plan, valid, items):
         bench = json.loads((source / "bench" / f"{arm}.json").read_text())
         if bench["version"] != BENCH_VERSION or bench["items_sha256"] != item_hash:
             raise ValueError(f"control benchmark items differ for {run}")
-    stats = repeat_spacing.audit(Path(cohort["plan"]), plan)
-    if (any(stats[arm]["same_step"] for arm in repeat_spacing.ARMS)
+    anchors = experiment.get("anchors", ())
+    stats = repeat_spacing.audit(Path(cohort["plan"]), plan, sweep=bool(anchors))
+    if (any(v["same_step"] for arm, v in stats.items() if arm != "C-rep")
             or not 9 <= stats[repeat_spacing.WINDOW]["median_steps"] <= 11
             or not 2700 <= stats[repeat_spacing.HALF]["median_steps"] <= 2800):
         raise ValueError(f"unexpected c06 spacing: {stats}")
+    metadata = dict(control_prefix=str(source), spacing=stats)
+    if anchors:
+        for arm, gap in repeat_spacing.GAPS.items():
+            if abs(stats[arm]["median_steps"] - gap) > 0.02 * gap:
+                raise ValueError(f"unexpected median gap for {arm}: {stats[arm]}")
+        # The earlier jobs may still be evaluating. Bind their frozen assignments
+        # now and read the completed logs and scores only at report/collect time.
+        prefixes = {}
+        for anchor in anchors:
+            path = runs / f"r2_{anchor}_anneal_{plan['id'][:12]}"
+            previous = json.loads((path / "cohort.json").read_text())
+            recorded = previous.pop("spacing")
+            if (previous != dict(cohort, control_prefix=str(source))
+                    or public_validation((path / "valid_sets.tsv").read_text()).split() != valid.split()):
+                raise ValueError(f"spacing cohort differs at {path}")
+            for arm in EXPERIMENTS[anchor]["runs"]:
+                if recorded[arm]["order_sha256"] != stats[arm]["order_sha256"]:
+                    raise ValueError(f"spacing order differs for {arm} at {path}")
+                prefixes[arm] = str(path)
+        metadata["spacing_prefixes"] = prefixes
     print(json.dumps(stats, indent=2), flush=True)
-    return dict(control_prefix=str(source), spacing=stats)
+    return metadata
 
 
 def comparison_sources(prefix, name):
@@ -141,8 +168,12 @@ def comparison_sources(prefix, name):
     experiment = EXPERIMENTS[name]
     sources = {}
     if "controls" in experiment:
-        source = Path(json.loads((prefix / "cohort.json").read_text())["control_prefix"])
+        cohort = json.loads((prefix / "cohort.json").read_text())
+        source = Path(cohort["control_prefix"])
         sources.update(dict.fromkeys(EXPERIMENTS[experiment["controls"]]["runs"], source))
+        if "anchors" in experiment:
+            for arm in repeat_spacing.ARMS:
+                sources[arm] = Path(cohort["spacing_prefixes"][arm])
     sources.update(dict.fromkeys(experiment["runs"], prefix))
     return sources
 
@@ -225,6 +256,8 @@ def report(prefix, name="c11"):
         shared.add("group_mean")
     rerun = "A2" if "A2" in runs else None
     contrasts = ["C-rep", "B"] if "controls" in EXPERIMENTS[name] else []
+    if "anchors" in EXPERIMENTS[name]:
+        contrasts.extend(repeat_spacing.ARMS)
 
     def value(label, it, set_name):
         loss = logs[label].get(it, {}) if label else {}

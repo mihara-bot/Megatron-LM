@@ -19,7 +19,7 @@ def arm_spec(plan, arm):
     duration A/C-short/C-long).
     """
     if "arms" in plan:
-        if arm in repeat_spacing.ARMS and plan.get("kind") == "anneal" and plan.get("factor") == 2:
+        if arm in repeat_spacing.SHIFTED_ARMS and plan.get("kind") == "anneal" and plan.get("factor") == 2:
             return plan["arms"].get("C-rep")
         return plan["arms"].get(arm)
     allowed = ("A", "C-short", "C-long") if plan.get("short_steps", 0) else ("A", "B", "C", "D", "E")
@@ -71,7 +71,7 @@ class PilotDataset:
         short_steps = self.plan.get("short_steps", 0)
         self.short_offset = self.active - short_steps * self.plan["gbs"] if arm == "C-short" else 0
         self.order = load(spec["order"])
-        if arm in repeat_spacing.ARMS:
+        if arm in repeat_spacing.SHIFTED_ARMS:
             self.order = repeat_spacing.rotate(self.order, self.plan, arm)
         self.weighted = bool(spec.get("weighted"))
         if self.weighted:

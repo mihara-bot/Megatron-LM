@@ -1032,6 +1032,44 @@ cohort. Compare `target_large` at 27,500 in `anneal.tsv` using `minus_C-rep`, `m
 `minus_A2`. Check `all`, `group_mean` and the other 19 clusters for side effects.
 `bench.tsv` and `benchmark_small/scores.tsv` use A2 as the reference.
 
-For a later one-arm replication on order 2, select **one** of `c06gap2w` (window) or `c06gap2h`
-(half-phase) in the same commands. Each uses c06s2's A2, B and C-rep. The first-order submission
-does not launch either replication.
+The order 2 window and half-phase replications use separate experiments, `c06gap2w` and `c06gap2h`.
+Each uses c06s2's A2, B and C-rep.
+
+### Intermediate repeat gaps on both c06 orders
+
+`c06sweep` uses the original order and `c06sweep2` uses order seed 2. Each launches three new
+8-GPU arms from step 22,000 through 27,500. Each arm rotates the extra blocks by half a window
+as above. For a nominal gap of G steps, use as many full 2G-step windows as fit and insert the
+remainder after half of the full windows (rounded down). This keeps full windows at the start
+and end of decay. It also creates a shorter gap in the middle, especially for the 1,000-step arm.
+
+Measured gaps below use the label positions in the two frozen plans, weighted by label count.
+The intervals are the 5th and 95th percentiles. No new arm repeats a label in its original step.
+
+| Arm | Full windows | Middle window | Order 1 median [p05, p95] | Order 2 median [p05, p95] |
+|---|---:|---:|---:|---:|
+| C-rep-gap100 | 27 × 200 | 100 | 100 [99, 101] | 100 [99, 101] |
+| C-rep-gap500 | 5 × 1,000 | 500 | 500 [251, 503] | 499 [251, 503] |
+| C-rep-gap1000 | 2 × 2,000 | 1,500 | 996 [749, 1,003] | 997 [748, 1,003] |
+
+Preview locally with `--dry-run`. On Polaris, check the plan, prior cohorts and label gaps
+without submitting jobs. The check rejects a same-step repeat or a new median more than 2%
+from its nominal value.
+
+```bash
+python -m data_mixing.r2_anneal --experiment c06sweep --check-spacing
+python -m data_mixing.r2_anneal --experiment c06sweep2 --check-spacing
+```
+
+Omit `--check-spacing` to submit the selected order. By default its three arms can run in
+parallel. The report and evaluation jobs wait for all three. Only the new models are evaluated.
+Each report reads the same-order controls and both earlier spacing runs in place. Those runs
+must have completed training and evaluation by the time the respective tables are collected.
+In `anneal.tsv`, compare `target_large` at step 27,500 against `minus_B`, `minus_C-rep`,
+`minus_C-rep-window` and `minus_C-rep-half`. Check `all` and the other 19 clusters as well.
+
+For each repeat arm, `cohort.json` stores gap statistics and `spacing[arm].seen_labels`.
+The latter counts distinct original target label positions seen by each validation and the
+midpoint (24,750), including positions seen first in an extra block. Divide by the final count
+for coverage. A single document can contribute many positions. Earlier coverage and repeat
+gaps can change together, so this sweep alone cannot isolate their causal effects.
