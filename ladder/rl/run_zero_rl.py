@@ -60,9 +60,9 @@ def environment(steps, out_root=ROOT / "ckpts", data_root=ROOT / "data"):
     return env
 
 
-def stage(name, parents, action, gpus, hours, qos, **overrides):
+def stage(name, parents, action, gpus, hours, qos, *, worker=WORKER, **overrides):
     resources = ["-N1", "--ntasks-per-node=1", f"--qos={qos}", "--kill-on-invalid-dep=yes", "-t", f"{hours}:00:00"]
-    command = WORKER + " " + action
+    command = worker + " " + action
     if gpus:
         resources += [f"--gpus-per-node={gpus}", f"-c{16 * gpus}", f"--mem={64 * gpus}G"]
         command = "srun --ntasks=1 --kill-on-bad-exit=1 ht-run " + command

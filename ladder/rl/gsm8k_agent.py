@@ -112,8 +112,13 @@ class LadderGSM8KAgent(RewardOnlyAgent):
         pool = self._splits["validation" if validation else "train"]
         return [self._example(row) for row in pool[:num_prompts]]
 
+    def _grade(self, response, golden):
+        """Use the same task-specific reward in rollouts and online validation."""
+        grade = grade_gsm8k(response, golden["answer"])
+        return grade, strict_reward(grade)
+
     async def get_reward(self, response, golden, finish_reason):
-        return strict_reward(grade_gsm8k(response, golden["answer"]))
+        return self._grade(response, golden)[1]
 
     def _finish(self, reply):
         if reply.finish_reason == "length":
@@ -135,8 +140,7 @@ class LadderGSM8KAgent(RewardOnlyAgent):
         # completion to its text. One sampled answer and one greedy answer per validation prompt.
         inference_request = request.inference_interface.prepare_request(prompt, request.generation_args)
         sampled = await self.get_rollout_response(request, inference_request)
-        grade = grade_gsm8k(sampled.response.content, golden["answer"])
-        reward = strict_reward(grade)
+        grade, reward = self._grade(sampled.response.content, golden)
         greedy_args = request.generation_args.add(GenericGenerationArgs(top_k=1, top_p=0.0, temperature=0.0))
         greedy_request = request.model_copy(update={"generation_args": greedy_args})
         greedy = (await self._evaluation(prompt, golden, greedy_request)).results[0]

@@ -11,6 +11,7 @@ AGENT_REGISTRY: dict[str, str] = {
     "RemoteAgent": "megatron.rl.agent.remote_agent:RemoteAgent",
     "CountdownAgent": "examples.rl.environments.countdown.countdown_agent:CountdownAgent",
     "LadderCountdownAgent": "ladder.rl.countdown_agent:LadderCountdownAgent",
+    "CDZeroAgent": "ladder.rl.zero_countdown.agent:CDZeroAgent",
     "LadderGSM8KAgent": "ladder.rl.gsm8k_agent:LadderGSM8KAgent",
     "OpenMathInstructAgent": "examples.rl.environments.math.openmath_agent:OpenMathInstructAgent",
     "BigMathAgent": "examples.rl.environments.math.bigmath_agent:BigMathAgent",

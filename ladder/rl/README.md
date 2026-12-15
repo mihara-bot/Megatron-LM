@@ -1,5 +1,12 @@
 # Countdown GRPO on the ladder
 
+## Countdown Zero-RL from R2 SFN pretraining
+
+`python -m ladder.rl.run_zero_countdown --name v1` previews the five-arm Polaris graph.
+The [experiment guide](zero_countdown/README.md) covers submission, reproducing the
+December 15 run, and scoring repeated versus newly discovered correct expressions.
+All five runs use the two-example Countdown prompt, no SFT, and zero RL margin.
+
 ## Qwen3 R2 replication on Polaris
 
 From the repository root, `python -m ladder.rl.run_qwen3_r2` prints the dependency graph.
