@@ -6,8 +6,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from data_mixing import repeat_spacing
 from ladder.polaris_archive import LEGACY_M1, PUBLIC_M1
-
 
 WEIGHTED_ARMS = ("B", "D")
 
@@ -19,6 +19,8 @@ def arm_spec(plan, arm):
     duration A/C-short/C-long).
     """
     if "arms" in plan:
+        if arm in repeat_spacing.ARMS and plan.get("kind") == "anneal" and plan.get("factor") == 2:
+            return plan["arms"].get("C-rep")
         return plan["arms"].get(arm)
     allowed = ("A", "C-short", "C-long") if plan.get("short_steps", 0) else ("A", "B", "C", "D", "E")
     if arm not in allowed:
@@ -69,6 +71,8 @@ class PilotDataset:
         short_steps = self.plan.get("short_steps", 0)
         self.short_offset = self.active - short_steps * self.plan["gbs"] if arm == "C-short" else 0
         self.order = load(spec["order"])
+        if arm in repeat_spacing.ARMS:
+            self.order = repeat_spacing.rotate(self.order, self.plan, arm)
         self.weighted = bool(spec.get("weighted"))
         if self.weighted:
             self.pointers = load("pointers")

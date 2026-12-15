@@ -1,4 +1,4 @@
-"""Restore C/D/E inputs that require POSIX paths. Run from the Megatron checkout."""
+"""Restore indexed Polaris trees. The CLI remaps the C/D/E inputs that need POSIX paths."""
 
 import argparse
 import fcntl
@@ -39,8 +39,8 @@ ROOTS = {Path("ckpts/runs") / name for name in RUNS} | {
 }
 
 
-def _get(key, dest, *flags):
-    subprocess.run(["polaris-data", "get", f"{ARCHIVE}/{key}", str(dest), *flags],
+def _get(key, dest, *flags, archive):
+    subprocess.run(["polaris-data", "get", f"{archive}/{key}", str(dest), *flags],
                    check=True, stdout=subprocess.DEVNULL)
 
 
@@ -53,10 +53,15 @@ def _digest(path):
 
 
 def _restore(root, tmp):
+    restore_tree(root, tmp, HOME / CACHE / root, ARCHIVE, INDEX_SHA256)
+
+
+def restore_tree(root, tmp, target, archive, index_sha256):
+    """Verify a single indexed tree before publishing it in its archive-specific cache."""
     index = tmp / "index.json"
-    _get("index.json", index)
-    if _digest(index) != INDEX_SHA256:
-        raise ValueError("Polaris CDE archive index checksum mismatch")
+    _get("index.json", index, archive=archive)
+    if _digest(index) != index_sha256:
+        raise ValueError(f"Polaris archive index checksum mismatch: {archive}")
     doc = json.loads(index.read_bytes())
     prefix = root.as_posix() + "/"
     rows = {r["path"][len(prefix):]: r for r in doc["files"] if r["path"].startswith(prefix)}
@@ -65,10 +70,10 @@ def _restore(root, tmp):
         raise ValueError(f"Missing archive entry for {root}")
     if shutil.disk_usage(tmp).free < size:
         raise OSError(f"Insufficient free space for {root} ({size} bytes)")
-    print(f"Restoring s3://bucket1/{ARCHIVE}/{prefix} ({size / 2**30:.1f} GiB)", file=sys.stderr)
+    print(f"Restoring s3://bucket1/{archive}/{prefix} ({size / 2**30:.1f} GiB)", file=sys.stderr)
     staged = tmp / "data"
     staged.mkdir()
-    _get(prefix, staged, "--recursive")
+    _get(prefix, staged, "--recursive", archive=archive)
     if {str(p.relative_to(staged)) for p in staged.rglob("*") if p.is_file()} != set(rows):
         raise ValueError(f"Incomplete or unexpected file set for {root}")
     for name, row in rows.items():
@@ -80,7 +85,6 @@ def _restore(root, tmp):
     for directory in doc["directories"]:
         if directory["path"].startswith(prefix):
             (staged / directory["path"][len(prefix):]).mkdir(parents=True, exist_ok=True)
-    target = HOME / CACHE / root
     if os.path.lexists(target):
         raise FileExistsError(target)
     staged.rename(target)

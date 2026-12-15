@@ -24,7 +24,8 @@ def test_restore_is_verified_before_publication(tmp_path, monkeypatch, bad):
     monkeypatch.setattr(archive, "INDEX_SHA256", hashlib.sha256(payload).hexdigest())
     calls = []
 
-    def get(key, dest, *flags):
+    def get(key, dest, *flags, archive):
+        assert archive == "users/zhuangxinlin/archive/20261213-CDE"
         calls.append(key)
         if key == "index.json":
             dest.write_bytes(b"{}" if bad == "index" else payload)

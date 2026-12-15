@@ -1,0 +1,184 @@
+"""CPU checks for spacing on a frozen replay and transfer across paired seeds."""
+
+import csv
+import hashlib
+import json
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from data_mixing import phase_transfer as transfer
+from data_mixing import r2_anneal, repeat_spacing
+from data_mixing.pilot_dataset import PilotDataset
+from ladder import polaris_archive
+
+
+def test_shifted_datasets_preserve_positions_context_and_resume(tmp_path):
+    # Two 2-step windows with 3 and 2 replacement blocks. The first block is input-shifted.
+    plan = dict(version=2, kind="anneal", factor=2, start=7, steps=4, gbs=2, window=2, length=2,
+                extra_target_blocks=5, repeat_tokens=10, cache_hash="example",
+                arms={"C-rep": {"order": "C", "extra": "extra_rep"}})
+    (tmp_path / "plan.json").write_text(json.dumps(plan))
+    order = [-1, 15, -2, -3, 18, -4, 20, -5]
+    np.save(tmp_path / "A.npy", np.arange(14, 22))
+    np.save(tmp_path / "C.npy", order)
+    np.save(tmp_path / "extra_rep.npy", np.arange(11) % 10)
+    (tmp_path / "exposure.tsv").write_text(
+        "A_tokens\tC-rep_tokens\n2\t4\n0\t4\n2\t4\n6\t8\n"
+    )
+    base = SimpleNamespace(unique_description_hash="example", index_split="train")
+    expected = {
+        "C-rep": order,
+        "C-rep-window": [-2, 15, -3, -1, 18, -5, 20, -4],
+        "C-rep-half": [-3, 15, -4, -5, 18, -1, 20, -2],
+    }
+    stats = repeat_spacing.audit(tmp_path, plan)
+    for name, blocks in expected.items():
+        dataset = PilotDataset(base, tmp_path, name)
+        assert dataset.order.tolist() == blocks
+        reopened = PilotDataset(base, tmp_path, name)
+        labels = []
+        gaps = []
+        original = [0, 0, 2, 2, 3, 3, 3, 3, 3, 3]
+        for i, block in enumerate(blocks):
+            if block >= 0:
+                continue
+            sample = reopened[14 + i]
+            start = (-1 - block) * 2
+            assert sample["tokens"].tolist() == [start, start + 1]
+            assert sample["labels"].tolist() == [start + 1, (start + 2) % 10]
+            labels.extend(sample["labels"].tolist())
+            gaps.extend(abs(i // 2 - original[j]) for j in sample["labels"].tolist())
+        assert sorted(labels) == list(range(10))
+        assert stats[name]["same_step"] == gaps.count(0)
+        assert stats[name]["median_steps"] == sorted(gaps)[4]
+        assert stats[name]["max_steps"] == max(gaps)
+    assert np.load(tmp_path / "C.npy").tolist() == order
+    np.save(tmp_path / "C.npy", [-1, 15, -1, -3, 18, -4, 20, -5])
+    with pytest.raises(ValueError, match="exposures disagree"):
+        repeat_spacing.audit(tmp_path, plan)
+
+
+def test_spacing_pairs_old_controls_without_retraining_or_rewriting(tmp_path, monkeypatch):
+    old, new, parent = [tmp_path / k for k in ("old", "new", "duration")]
+    for path in (old, new, parent):
+        path.mkdir()
+        (path / "valid_sets.tsv").write_text("".join(f"all_g{i} /g{i}\n" for i in range(8)))
+    (new / "cohort.json").write_text(json.dumps(dict(control_prefix=str(old), duration_prefix=str(parent))))
+    (tmp_path / "duration_A").mkdir()
+    (tmp_path / "duration_A/pilot.log").touch()
+    jobs = []
+    def submit(name, command, resources, env, queue, ledger, after=None, dry=False, **kwargs):
+        jobs.append((name, command, env, after))
+        return str(len(jobs))
+    monkeypatch.setattr(r2_anneal, "submit", submit)
+    r2_anneal.launch(tmp_path, new, parent, {}, {}, "c06gap")
+    assert [j[2]["PILOT_ARM"] for j in jobs if "PILOT_ARM" in j[2]] == list(repeat_spacing.ARMS)
+    assert jobs[-1][1][-2:] == list(repeat_spacing.ARMS)
+    assert jobs[-1][3] == jobs[-2][3] == "1:2"
+    for prefix, values in [(old, {"A2": 50, "C-fresh": 40, "C-rep": 47, "B": 46}),
+                           (new, {"C-rep-window": 45, "C-rep-half": 43})]:
+        (prefix / "bench").mkdir()
+        for arm, value in values.items():
+            run = prefix.name + "_" + arm
+            (tmp_path / run).mkdir()
+            (tmp_path / run / "pilot.log").write_text("".join(
+                f"validation-all_g{i} loss at iteration 27500 | lm loss value: {value/100}\n"
+                for i in range(8)))
+            directory = prefix / "benchmark_small" / run / "pilot_iter27500"
+            directory.mkdir(parents=True)
+            (directory / "results.json").write_text(json.dumps({
+                "n-shot": {"piqa": 0}, "config": {"limit": None},
+                "n-samples": {"piqa": {"effective": 100, "original": 100}},
+                "results": {"piqa": {"acc_norm,none": value/100}}}))
+            (prefix / "bench" / f"{arm}.json").write_text(json.dumps({
+                "version": r2_anneal.BENCH_VERSION, "items_sha256": "shared",
+                "tasks": {"piqa": {"bpb": value/100, "choice_nll": 0.5, "acc": 0.3, "label": False}}}))
+    r2_anneal.report(new, "c06gap")
+    r2_anneal.collect(new, "c06gap", ["piqa"])
+    for filename, column in [("anneal.tsv", "minus_A2"), ("bench.tsv", "minus_A2"),
+                             ("benchmark_small/scores.tsv", "delta_vs_A2")]:
+        assert not (old / filename).exists()
+        with (new / filename).open() as f:
+            rows = list(csv.DictReader(f, delimiter="\t"))
+        row = next(r for r in rows if r["arm"] == "C-rep-half")
+        assert float(row[column]) == pytest.approx(-0.07)
+        if filename == "anneal.tsv":
+            assert float(row["minus_C-rep"]) == pytest.approx(-0.04)
+            assert float(row["minus_B"]) == pytest.approx(-0.03)
+
+
+def test_phase_archive_only_restores_requested_exports(tmp_path, monkeypatch):
+    monkeypatch.setattr(transfer, "CACHE", tmp_path)
+    monkeypatch.setattr(transfer, "RUNS", ["mix_r2_ph_m1_s1234"])
+    model = transfer.model(transfer.RUNS[0])
+    root = str(model.parent.relative_to(tmp_path))
+    files = ["config.json", "model.safetensors", "tokenizer.json", "export_meta.json"]
+    rows = [dict(path=str(model.relative_to(tmp_path) / name), bytes=2, mode=0o600, mtime_ns=10**9,
+                 sha256=hashlib.sha256(b"{}").hexdigest()) for name in files]
+    index = json.dumps(dict(roots=[root], files=rows, directories=[])).encode()
+    monkeypatch.setattr(transfer, "INDEX_SHA256", hashlib.sha256(index).hexdigest())
+    def download(key, dest, *flags, archive):
+        assert archive == transfer.ARCHIVE
+        if key == "index.json":
+            dest.write_bytes(index)
+        else:
+            assert key == root + "/" and flags == ("--recursive",)
+            (dest / model.name).mkdir()
+            for name in files:
+                (dest / model.name / name).write_bytes(b"{}")
+    monkeypatch.setattr(polaris_archive, "_get", download)
+    transfer.restore()
+    assert (model / "model.safetensors").read_bytes() == b"{}"
+
+
+def test_phase_transfer_pairs_and_rejects_incomplete_results(monkeypatch, tmp_path):
+    monkeypatch.setattr(transfer, "OUTPUT", tmp_path)
+    counts = {f"mmlu_{i}": 246 for i in range(57)}
+    counts.update(mmlu_0=266, race=1045, truthfulqa_mc2=817)
+    for i, run in enumerate(transfer.RUNS):
+        result = transfer.results(run)
+        result.parent.mkdir(parents=True)
+        data = {
+            "config": {"limit": None, "model_args": {"pretrained": str(transfer.model(run))}},
+            "n-shot": dict.fromkeys(counts, 0),
+            "n-samples": {t: {"original": n, "effective": n} for t, n in counts.items()},
+            "results": {t: {"acc,none": 0.2 + (i / 100 if t == "race" else 0), "sample_len": n}
+                        for t, n in zip(transfer.TASKS, (14042, 1045, 817))},
+        }
+        result.write_text(json.dumps(data))
+    transfer.collect()
+    original = (tmp_path / "paired.tsv").read_bytes()
+    with (tmp_path / "paired.tsv").open() as f:
+        rows = {(r["task"], r["seed"]): r for r in csv.DictReader(f, delimiter="\t")}
+    assert len(rows) == 16
+    assert float(rows["race", "1235"]["ph_m1"]) == pytest.approx(0.23)
+    assert float(rows["mean3", "mean"]["bench_minus_m1_pp"]) == pytest.approx(1 / 3)
+    assert float(rows["mean3", "1236"]["bench_minus_choice9_pp"]) == pytest.approx(-1 / 3)
+    data["n-samples"]["mmlu_0"]["effective"] -= 1
+    result.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="incomplete"):
+        transfer.collect()
+    assert (tmp_path / "paired.tsv").read_bytes() == original
+
+
+def test_phase_transfer_skips_scheduled_and_finished_models(monkeypatch, tmp_path):
+    monkeypatch.setattr(transfer, "OUTPUT", tmp_path)
+    monkeypatch.setattr(transfer.subprocess, "check_output",
+                        lambda *a, **kw: "mix-r2-phase-transfer|77|PENDING|afterok:76\n")
+    transfer.launch(False)
+    first = transfer.results(transfer.RUNS[0])
+    first.parent.mkdir(parents=True)
+    first.touch()
+    read, launched = [], []
+    monkeypatch.setattr(transfer, "scores", read.append)
+    monkeypatch.setattr(transfer, "collect", lambda: None)
+    monkeypatch.setattr(transfer.subprocess, "run", lambda cmd, env, check: launched.append(env))
+    monkeypatch.setenv("LIMIT", "5")
+    monkeypatch.setenv("NUM_FEWSHOT", "4")
+    monkeypatch.setenv("EVAL_DIR", "/wrong")
+    transfer.evaluate()
+    assert read == transfer.RUNS[:1]
+    assert launched[0]["MODEL"].split() == [str(transfer.model(r)) for r in transfer.RUNS[1:]]
+    assert not {"LIMIT", "NUM_FEWSHOT", "EVAL_DIR"}.intersection(launched[0])

@@ -979,3 +979,59 @@ python data_mixing/mix_compare.py <objective.py --json of the r1_ph_* runs> --ba
 - **Cost and pairing.** At most 0.35 passes on the 3e9 pool; ~62 GPU hours in all. The m1 parent is the paired
   control of its forks (`--paired`), and the from-scratch `r1_bench` / `r1_group` runs show how much of their effect
   the decay alone gets.
+
+## R2 follow-ups for the December 15 results
+
+See the [four-domain analysis](report/2026-12-15/cross_domain.md). Use the Megatron environment on
+Polaris, from the repository root. These previews run locally without Slurm, GPUs or archive access.
+
+```bash
+python -m data_mixing.phase_transfer --dry-run
+python -m data_mixing.r2_anneal --experiment c06gap --dry-run
+```
+
+### Transfer of the R2 phase mixtures
+
+`python -m data_mixing.phase_transfer --submit` schedules a CPU restore followed by one GPU job.
+The CPU job stages only the nine `main_iter11000` exports of `ph_m1`, `ph_bench` and `ph_choice9`
+(seeds 1234–1236) in `~/archive_cache/20261214-ABCD`. It checks the archive index hash and verifies
+downloaded files before publishing each export. The GPU job uses the existing ladder evaluation
+with the same zero-shot tasks, automatic token convention and inference seed 1234 as the full-run study.
+
+Results and job receipts go to `~/ckpts/mix/benchmark_r2_phase_transfer`. The collector checks the
+model path and sample counts for 57 MMLU subjects, RACE and TruthfulQA MC2. In `paired.tsv`,
+model scores are fractions and contrasts are percentage points. Each seed's `mean3` gives the
+three tasks equal weight. The mean row then averages over seeds. Re-run with `--collect` to
+rebuild the table without GPU work. Resubmission reuses complete results.
+
+### Repeat spacing at fixed c06 exposure
+
+The read-only preflight on Polaris checks the old plan, fork, validation paths, benchmark item hash,
+replacement slots and block IDs. It computes the gaps from the actual label positions, including
+the one-token shift in `PilotDataset`. Use the commands below for the first order.
+
+```bash
+python -m data_mixing.r2_anneal --experiment c06gap --check-spacing
+ANNEAL_SERIAL=1 python -m data_mixing.r2_anneal --experiment c06gap
+```
+
+Each new arm reuses `C.npy` and `extra_rep.npy` from the original c06 plan. It rotates the negative
+block IDs left by half their count (rounded down), preserving every token block, its lookahead,
+the replacement slots and target token counts per step. The order is deterministic on resume.
+
+| Arm | Scope of one rotation | Median gap, order 1 | Same step |
+|---|---|---:|---:|
+| Existing C-rep | Original order | 0 | 70.18% |
+| C-rep-window | Each 20-step window | 10 | 0% |
+| C-rep-half | All 5,500 steps | 2,752 | 0% |
+
+The new cohort writes to `~/ckpts/runs/r2_c06gap_anneal_4515ec847c77`. Its `cohort.json`
+records the control prefix, label gaps and order digests. Only the shifted arms train and run the
+12 small tasks and bench scoring. The report reads A2, B, C-rep and C-fresh from the existing c06
+cohort. Compare `target_large` at 27,500 in `anneal.tsv` using `minus_C-rep`, `minus_B` and
+`minus_A2`. Check `all`, `group_mean` and the other 19 clusters for side effects.
+`bench.tsv` and `benchmark_small/scores.tsv` use A2 as the reference.
+
+For a later one-arm replication on order 2, select **one** of `c06gap2w` (window) or `c06gap2h`
+(half-phase) in the same commands. Each uses c06s2's A2, B and C-rep. The first-order submission
+does not launch either replication.

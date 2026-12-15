@@ -14,6 +14,9 @@ duration A and, when the experiment has one, with its own rerun A2. --experiment
   c06s2  c06 again on a second data order of the phase (anneal_plan.py --order-seed 2): A2 (A on that order), B,
          C-rep, with the benchmarks. Same validation sets as c06 (the plan rebuilds them with the same seed)
   c11s2  c11 on the second data order: A2 (A on that order), B, C-rep, on the duration experiment's validation sets
+  c06gap  rotate C-rep within each 20-step window and across the full decay. Read the existing c06 plan and
+          controls. Only the two shifted arms train and run benchmarks.
+  c06gap2w / c06gap2h  repeat just the window / half-phase treatment on c06s2, respectively.
 
 ANNEAL_QOS selects the training arms' QoS (default standard, e.g. polaris_idle); the CPU and evaluation jobs always
 use standard QoS. ANNEAL_AFTER=JOB makes the arms wait for that job to succeed. ANNEAL_SERIAL=1 starts each arm after
@@ -31,10 +34,12 @@ import sys
 from pathlib import Path
 from statistics import mean
 
+from data_mixing import repeat_spacing
 from data_mixing.bench_bpb import VERSION as BENCH_VERSION
 from data_mixing.pilot_plan import TARGETS
 from data_mixing.pilot_submit import public_validation, submit
-from data_mixing.r2_tpp50 import BASE, DECAY, END, collect as collect_scores
+from data_mixing.r2_tpp50 import BASE, DECAY, END
+from data_mixing.r2_tpp50 import collect as collect_scores
 from ladder.polaris_archive import PUBLIC_M1, map_path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -52,6 +57,13 @@ EXPERIMENTS = {
     "c11s2": dict(target="c11-code", factor=2, order_seed=2, plan="r2_c11_anneal_s2_v1",
                   runs={"A2": "A", "B": "B", "C-rep": "C-rep"}),
 }
+for _name, _controls, _arms in (
+    ("c06gap", "c06", repeat_spacing.ARMS),
+    ("c06gap2w", "c06s2", [repeat_spacing.WINDOW]),
+    ("c06gap2h", "c06s2", [repeat_spacing.HALF]),
+):
+    EXPERIMENTS[_name] = dict(EXPERIMENTS[_controls], controls=_controls,
+                              runs={arm: arm for arm in _arms})
 COMMON = dict(start=DECAY, steps=END - DECAY, window=20, gbs=256, length=4096, train_iters=55000, seed=1234,
               cache_hash="007512f27f1018a6b238f0b65cedc363")
 BENCH_ITEMS = BASE / "data/bench_items/small_train_n1000.jsonl"
@@ -70,6 +82,8 @@ def duration_prefix(out, duration):
 
 def prepare(plan, duration, root, out, name):
     if not (plan / "plan.json").is_file():
+        if "controls" in EXPERIMENTS[name]:
+            raise FileNotFoundError(f"spacing requires the original plan at {plan}")
         args = ["bash", "ladder/data/m1.sh", sys.executable, "data_mixing.anneal_plan", "--root", str(root),
                 "--cache", str(out / "data_cache"), "--out", str(plan), "--duration-plan", str(duration)]
         for key, value in spec(name).items():
@@ -78,9 +92,59 @@ def prepare(plan, duration, root, out, name):
     report = json.loads((plan / "plan.json").read_text())
     expected = {**spec(name), "root": str(root), "kind": "anneal", "duration_plan": str(duration)}
     report["root"] = map_path(report["root"])
-    if any(report.get(k) != v for k, v in expected.items()):
+    if (any(report.get(k) != v for k, v in expected.items())
+            or report.get("order_seed", 0) != expected.get("order_seed", 0)):
         raise ValueError(f"incompatible anneal plan: {plan}")
     return report
+
+
+def cohort_metadata(name, plan, frozen, root, previous, fork, env):
+    valid = valid_sets(frozen, plan, root, previous)
+    metadata = dict(plan=str(plan), plan_id=frozen["id"], duration_prefix=str(previous),
+                    fork=str(fork), start=DECAY, end=END, nodes=2, gpus_per_node=4)
+    if "controls" in EXPERIMENTS[name]:
+        metadata.update(spacing_metadata(name, previous.parent, metadata, frozen, valid, Path(env["BENCH_ITEMS"])))
+    return valid, metadata
+
+
+def spacing_metadata(name, runs, cohort, plan, valid, items):
+    """Bind both treatments to the exact old plan, fork, validation sets and benchmark items."""
+    control = EXPERIMENTS[name]["controls"]
+    source = runs / f"r2_{control}_anneal_{plan['id'][:12]}"
+    if json.loads((source / "cohort.json").read_text()) != cohort:
+        raise ValueError(f"control cohort differs at {source}")
+    if public_validation((source / "valid_sets.tsv").read_text()).split() != valid.split():
+        raise ValueError(f"control validation sets differ at {source}")
+    if plan["duration_plan_id"] != json.loads((Path(plan["duration_plan"]) / "plan.json").read_text())["id"]:
+        raise ValueError("control duration plan changed")
+    item_hash = hashlib.sha256(items.read_bytes()).hexdigest()
+    for arm in EXPERIMENTS[control]["runs"]:
+        run = source.name + "_" + arm
+        for path in (source.parent / run / "DONE", source.parent / run / "pilot.log",
+                     source / "benchmark_small" / run / f"pilot_iter{END}" / "results.json"):
+            if not path.is_file():
+                raise FileNotFoundError(path)
+        bench = json.loads((source / "bench" / f"{arm}.json").read_text())
+        if bench["version"] != BENCH_VERSION or bench["items_sha256"] != item_hash:
+            raise ValueError(f"control benchmark items differ for {run}")
+    stats = repeat_spacing.audit(Path(cohort["plan"]), plan)
+    if (any(stats[arm]["same_step"] for arm in repeat_spacing.ARMS)
+            or not 9 <= stats[repeat_spacing.WINDOW]["median_steps"] <= 11
+            or not 2700 <= stats[repeat_spacing.HALF]["median_steps"] <= 2800):
+        raise ValueError(f"unexpected c06 spacing: {stats}")
+    print(json.dumps(stats, indent=2), flush=True)
+    return dict(control_prefix=str(source), spacing=stats)
+
+
+def comparison_sources(prefix, name):
+    """Ordered mapping from labels to source cohorts. Controls are read in place, A2 first."""
+    experiment = EXPERIMENTS[name]
+    sources = {}
+    if "controls" in experiment:
+        source = Path(json.loads((prefix / "cohort.json").read_text())["control_prefix"])
+        sources.update(dict.fromkeys(EXPERIMENTS[experiment["controls"]]["runs"], source))
+    sources.update(dict.fromkeys(experiment["runs"], prefix))
+    return sources
 
 
 def valid_sets(report, plan, root, previous):
@@ -144,14 +208,14 @@ def report(prefix, name="c11"):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from objective import parse_log
 
-    runs = EXPERIMENTS[name]["runs"]
+    runs = comparison_sources(prefix, name)
     cohort = json.loads((prefix / "cohort.json").read_text())
     base = Path(cohort["duration_prefix"])
     logs = {"A": parse_log(str(base.with_name(base.name + "_A") / "pilot.log"))[1]}
-    for label in runs:
-        logs[label] = parse_log(str(prefix.with_name(prefix.name + "_" + label) / "pilot.log"))[1]
+    for label, source in runs.items():
+        logs[label] = parse_log(str(source.with_name(source.name + "_" + label) / "pilot.log"))[1]
     def table(path):
-        return dict(line.split()[:2] for line in path.read_text().splitlines() if line.strip())
+        return dict(line.split()[:2] for line in public_validation(path.read_text()).splitlines() if line.strip())
 
     mine, theirs = table(prefix / "valid_sets.tsv"), table(base / "valid_sets.tsv")
     sets = [*mine, "group_mean"]
@@ -160,6 +224,7 @@ def report(prefix, name="c11"):
     if groups and groups <= shared:
         shared.add("group_mean")
     rerun = "A2" if "A2" in runs else None
+    contrasts = ["C-rep", "B"] if "controls" in EXPERIMENTS[name] else []
 
     def value(label, it, set_name):
         loss = logs[label].get(it, {}) if label else {}
@@ -185,11 +250,13 @@ def report(prefix, name="c11"):
                     if it == END and label != "A":
                         raise ValueError(f"{label} lacks {set_name} at the final iteration {END}")
                     continue
-                rows.append((it, label, set_name, f"{loss:.6f}", minus(loss, a), minus(loss, a2)))
+                rows.append((it, label, set_name, f"{loss:.6f}", minus(loss, a), minus(loss, a2),
+                             *(minus(loss, value(ref, it, set_name)) for ref in contrasts)))
     tmp = prefix / "anneal.tsv.tmp"
     with tmp.open("w") as f:
         writer = csv.writer(f, delimiter="\t", lineterminator="\n")
-        writer.writerow(("iteration", "arm", "validation_set", "loss", "minus_A", "minus_A2"))
+        writer.writerow(("iteration", "arm", "validation_set", "loss", "minus_A", "minus_A2",
+                         *("minus_" + ref for ref in contrasts)))
         writer.writerows(rows)
     tmp.replace(prefix / "anneal.tsv")
     for row in rows:
@@ -202,11 +269,12 @@ def collect(prefix, name, tasks):
     """Pair the 27500 benchmark scores of every run with the experiment's first run: lm-eval accuracies in
     benchmark_small/scores.tsv, data_mixing/bench_bpb.py scores in bench.tsv. bench<k>/choice<k>/acc<k> are the
     means over the k tasks that are not label tasks (bench_bpb.py), the regmix bench9/choice9 objectives."""
-    runs = list(EXPERIMENTS[name]["runs"])
-    collect_scores(prefix, "small", tasks, arms=runs, iterations=(END,))
+    sources = comparison_sources(prefix, name)
+    runs = list(sources)
+    collect_scores(prefix, "small", tasks, arms=runs, iterations=(END,), sources=sources)
     rows, first, items = [], None, None
     for label in runs:
-        bench = json.loads((prefix / "bench" / f"{label}.json").read_text())
+        bench = json.loads((sources[label] / "bench" / f"{label}.json").read_text())
         if bench["version"] != BENCH_VERSION or (items and bench["items_sha256"] != items):
             raise ValueError(f"{label}'s bench.json has another version or other items")
         items = bench["items_sha256"]
@@ -234,11 +302,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--experiment", choices=EXPERIMENTS, default="c11")
     parser.add_argument("--dry-run", action="store_true", help="preview the full graph locally")
+    parser.add_argument("--check-spacing", action="store_true",
+                        help="verify the frozen plan, controls and exact label gaps without submitting")
     parser.add_argument("--prepare-and-submit", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--report", type=Path, metavar="PREFIX", help="pair the finished arms' validation losses")
     parser.add_argument("--collect", nargs=2, metavar=("PREFIX", "TASKS"), help=argparse.SUPPRESS)
     args = parser.parse_args()
     name = args.experiment
+    if args.check_spacing and ("controls" not in EXPERIMENTS[name] or args.dry_run or args.prepare_and_submit
+                               or args.report or args.collect):
+        parser.error("--check-spacing requires a spacing experiment and no other action")
     if args.report:
         report(args.report.resolve(), name)
         return
@@ -266,9 +339,14 @@ def main():
             parser.error(f"missing the duration A checkpoint at {fork}, step {DECAY}")
         if experiment.get("benchmarks") and not Path(env["BENCH_ITEMS"]).is_file():
             parser.error(f"missing BENCH_ITEMS={env['BENCH_ITEMS']}: build it with data_mixing/bench_items.sh")
+        if args.check_spacing:
+            frozen = prepare(plan, duration, root, out, name)
+            cohort_metadata(name, plan, frozen, root, previous, fork, env)
+            return
         ctl.mkdir(parents=True, exist_ok=True)
         Path("logs").mkdir(exist_ok=True)
-    lock_name = plan.name + (".prepare.lock" if args.prepare_and_submit else ".submit.lock")
+    ledger_name = name if "controls" in experiment else plan.name
+    lock_name = ledger_name + (".prepare.lock" if args.prepare_and_submit else ".submit.lock")
     lock = contextlib.nullcontext() if args.dry_run else (ctl / lock_name).open("a")
     with lock as f:
         queue = {}
@@ -282,17 +360,16 @@ def main():
             cmd = [str(Path(env["VENV"]) / "bin/python"), "-m", "data_mixing.r2_anneal", "--experiment", name,
                    "--prepare-and-submit"]
             submit(prep_name, cmd, ["-N1", "-n1", "-c8", "--mem=96G", "--time=12:00:00"],
-                   env, queue, ctl / (plan.name + ".jobs.tsv"), dry=args.dry_run)
+                   env, queue, ctl / (ledger_name + ".jobs.tsv"), dry=args.dry_run)
             if not args.dry_run:
                 return
         report_ = None if args.dry_run else prepare(plan, duration, root, out, name)
         key = report_["id"][:12] if report_ else "PLAN_ID"
         prefix = out / "runs" / f"r2_{name}_anneal_{key}"
         if report_:
+            valid, metadata = cohort_metadata(name, plan, report_, root, previous, fork, env)
             prefix.mkdir(parents=True, exist_ok=True)
-            valid = valid_sets(report_, plan, root, previous)
-            cohort = json.dumps(dict(plan=str(plan), plan_id=report_["id"], duration_prefix=str(previous),
-                                     fork=str(fork), start=DECAY, end=END, nodes=2, gpus_per_node=4), indent=2) + "\n"
+            cohort = json.dumps(metadata, indent=2) + "\n"
             for filename, contents in (("valid_sets.tsv", valid), ("cohort.json", cohort)):
                 path = prefix / filename
                 if path.exists():

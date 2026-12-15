@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="574" viewBox="0 0 1080 574" role="img" aria-labelledby="title description">
+<title id="title">重复和加权的目标损失差随训练步数的变化</title>
+<desc id="description">在两倍方案中，问答、代码、商业的重复组分别从第 23500、24000、25000 步起低于加权组。研究组的差距逐渐缩小，终点仍由加权领先。</desc>
+<rect width="1080" height="574" rx="16" fill="#f7f9fc"/>
+<g font-family="Arial, PingFang SC, Microsoft YaHei, sans-serif" font-size="17" fill="#485d72">
+<text x="40" y="47" font-size="27" font-weight="700" fill="#152d46">衰减期后半段，重复片段在三个领域领先</text>
+<text x="40" y="81" font-size="18">目标损失差（重复 − 加权），单位为 0.001 nats/token</text>
+<text x="1038" y="47" text-anchor="end" font-size="16">R2   /   TPP50   /   2 倍</text>
+<line x1="106" y1="484" x2="836" y2="484" stroke="#dfe5ec" stroke-width="1"/>
+<text x="85" y="490" text-anchor="end">−10</text>
+<line x1="106" y1="438" x2="836" y2="438" stroke="#dfe5ec" stroke-width="1"/>
+<text x="85" y="444" text-anchor="end">−8</text>
+<line x1="106" y1="392" x2="836" y2="392" stroke="#dfe5ec" stroke-width="1"/>
+<text x="85" y="398" text-anchor="end">−6</text>
+<line x1="106" y1="346" x2="836" y2="346" stroke="#dfe5ec" stroke-width="1"/>
+<text x="85" y="352" text-anchor="end">−4</text>
+<line x1="106" y1="300" x2="836" y2="300" stroke="#dfe5ec" stroke-width="1"/>
+<text x="85" y="306" text-anchor="end">−2</text>
+<line x1="106" y1="254" x2="836" y2="254" stroke="#a1abba" stroke-width="1.8"/>
+<text x="85" y="260" text-anchor="end">0</text>
+<line x1="106" y1="208" x2="836" y2="208" stroke="#dfe5ec" stroke-width="1"/>
+<text x="85" y="214" text-anchor="end">+2</text>
+<line x1="106" y1="162" x2="836" y2="162" stroke="#dfe5ec" stroke-width="1"/>
+<text x="85" y="168" text-anchor="end">+4</text>
+<line x1="106" y1="116" x2="836" y2="116" stroke="#dfe5ec" stroke-width="1"/>
+<text x="85" y="122" text-anchor="end">+6</text>
+<text x="106" y="104" font-size="15" fill="#536579">加权损失更低</text>
+<text x="106" y="475" font-size="15" fill="#536579">重复损失更低</text>
+<text x="106" y="516" text-anchor="middle">22,500</text>
+<line x1="106" y1="484" x2="106" y2="491" stroke="#acb8c6" stroke-width="1"/>
+<line x1="179" y1="484" x2="179" y2="491" stroke="#acb8c6" stroke-width="1"/>
+<text x="252" y="516" text-anchor="middle">23,500</text>
+<line x1="252" y1="484" x2="252" y2="491" stroke="#acb8c6" stroke-width="1"/>
+<line x1="325" y1="484" x2="325" y2="491" stroke="#acb8c6" stroke-width="1"/>
+<text x="398" y="516" text-anchor="middle">24,500</text>
+<line x1="398" y1="484" x2="398" y2="491" stroke="#acb8c6" stroke-width="1"/>
+<line x1="471" y1="484" x2="471" y2="491" stroke="#acb8c6" stroke-width="1"/>
+<text x="544" y="516" text-anchor="middle">25,500</text>
+<line x1="544" y1="484" x2="544" y2="491" stroke="#acb8c6" stroke-width="1"/>
+<line x1="617" y1="484" x2="617" y2="491" stroke="#acb8c6" stroke-width="1"/>
+<text x="690" y="516" text-anchor="middle">26,500</text>
+<line x1="690" y1="484" x2="690" y2="491" stroke="#acb8c6" stroke-width="1"/>
+<line x1="763" y1="484" x2="763" y2="491" stroke="#acb8c6" stroke-width="1"/>
+<text x="836" y="516" text-anchor="middle">27,500</text>
+<line x1="836" y1="484" x2="836" y2="491" stroke="#acb8c6" stroke-width="1"/>
+<text x="471" y="552" text-anchor="middle" font-size="17">训练步数</text>
+<polyline points="106,129.20 179,135.64 252,144.59 325,157.70 398,157.33 471,176.95 544,176.44 617,180.86 690,186.26 763,195.10 836,200.00" fill="none" stroke="#b45309" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="106" cy="129.20" r="4.3" fill="#b45309" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="179" cy="135.64" r="4.3" fill="#b45309" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="252" cy="144.59" r="4.3" fill="#b45309" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="325" cy="157.70" r="4.3" fill="#b45309" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="398" cy="157.33" r="4.3" fill="#b45309" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="471" cy="176.95" r="4.3" fill="#b45309" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="544" cy="176.44" r="4.3" fill="#b45309" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="617" cy="180.86" r="4.3" fill="#b45309" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="690" cy="186.26" r="4.3" fill="#b45309" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="763" cy="195.10" r="4.3" fill="#b45309" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="836" cy="200.00" r="4.3" fill="#b45309" stroke="#f7f9fc" stroke-width="1.2"/>
+<line x1="845" y1="199.996" x2="876" y2="199.996" stroke="#b45309" stroke-width="1.4"/>
+<text x="887" y="205.996" fill="#b45309" font-weight="bold" font-size="19">研究</text>
+<text x="1030" y="205.996" fill="#b45309" font-weight="bold" font-size="19" text-anchor="end">+2.348</text>
+<polyline points="106,176.08 179,202.82 252,222.38 325,242.02 398,243.58 471,259.13 544,268.65 617,270.21 690,271.76 763,276.88 836,280.77" fill="none" stroke="#2563b7" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="106" cy="176.08" r="4.3" fill="#2563b7" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="179" cy="202.82" r="4.3" fill="#2563b7" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="252" cy="222.38" r="4.3" fill="#2563b7" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="325" cy="242.02" r="4.3" fill="#2563b7" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="398" cy="243.58" r="4.3" fill="#2563b7" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="471" cy="259.13" r="4.3" fill="#2563b7" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="544" cy="268.65" r="4.3" fill="#2563b7" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="617" cy="270.21" r="4.3" fill="#2563b7" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="690" cy="271.76" r="4.3" fill="#2563b7" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="763" cy="276.88" r="4.3" fill="#2563b7" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="836" cy="280.77" r="4.3" fill="#2563b7" stroke="#f7f9fc" stroke-width="1.2"/>
+<line x1="845" y1="280.772" x2="876" y2="273.772" stroke="#2563b7" stroke-width="1.4"/>
+<text x="887" y="279.772" fill="#2563b7" font-weight="bold" font-size="19">商业</text>
+<text x="1030" y="279.772" fill="#2563b7" font-weight="bold" font-size="19" text-anchor="end">−1.164</text>
+<polyline points="106,249.26 179,252.74 252,258.67 325,258.39 398,273.80 471,276.49 544,279.53 617,287.53 690,294.62 763,302.28 836,302.51" fill="none" stroke="#058272" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="106" cy="249.26" r="4.3" fill="#058272" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="179" cy="252.74" r="4.3" fill="#058272" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="252" cy="258.67" r="4.3" fill="#058272" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="325" cy="258.39" r="4.3" fill="#058272" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="398" cy="273.80" r="4.3" fill="#058272" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="471" cy="276.49" r="4.3" fill="#058272" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="544" cy="279.53" r="4.3" fill="#058272" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="617" cy="287.53" r="4.3" fill="#058272" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="690" cy="294.62" r="4.3" fill="#058272" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="763" cy="302.28" r="4.3" fill="#058272" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="836" cy="302.51" r="4.3" fill="#058272" stroke="#f7f9fc" stroke-width="1.2"/>
+<line x1="845" y1="302.507" x2="876" y2="312.507" stroke="#058272" stroke-width="1.4"/>
+<text x="887" y="318.507" fill="#058272" font-weight="bold" font-size="19">问答</text>
+<text x="1030" y="318.507" fill="#058272" font-weight="bold" font-size="19" text-anchor="end">−2.109</text>
+<polyline points="106,139.30 179,214.03 252,253.10 325,263.18 398,339.86 471,338.87 544,407.06 617,414.79 690,436.55 763,450.90 836,463.58" fill="none" stroke="#7041aa" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="106" cy="139.30" r="4.3" fill="#7041aa" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="179" cy="214.03" r="4.3" fill="#7041aa" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="252" cy="253.10" r="4.3" fill="#7041aa" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="325" cy="263.18" r="4.3" fill="#7041aa" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="398" cy="339.86" r="4.3" fill="#7041aa" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="471" cy="338.87" r="4.3" fill="#7041aa" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="544" cy="407.06" r="4.3" fill="#7041aa" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="617" cy="414.79" r="4.3" fill="#7041aa" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="690" cy="436.55" r="4.3" fill="#7041aa" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="763" cy="450.90" r="4.3" fill="#7041aa" stroke="#f7f9fc" stroke-width="1.2"/>
+<circle cx="836" cy="463.58" r="4.3" fill="#7041aa" stroke="#f7f9fc" stroke-width="1.2"/>
+<line x1="845" y1="463.576" x2="876" y2="463.576" stroke="#7041aa" stroke-width="1.4"/>
+<text x="887" y="469.576" fill="#7041aa" font-weight="bold" font-size="19">代码</text>
+<text x="1030" y="469.576" fill="#7041aa" font-weight="bold" font-size="19" text-anchor="end">−9.112</text>
+</g></svg>
