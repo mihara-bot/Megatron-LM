@@ -2,6 +2,11 @@
 
 ## Countdown Zero-RL from R2 SFN pretraining
 
+`python -m ladder.rl.run_zero_countdown --long` previews a fresh 2,000-step comparison of
+d0, Forward 0.05 and Reverse 0.05. Add `--submit` to launch on Polaris. The
+[long-run guide](zero_countdown/README.md#three-arm-long-run) covers the 4,000-step
+option and the original and balanced tests at every epoch boundary.
+
 `python -m ladder.rl.run_zero_countdown --design contrastive --steps 500` previews
 the five-arm paired-target pilot. Use `--design paired` for the binary-reward control.
 The [experiment guide](zero_countdown/README.md) covers both designs, the December 15

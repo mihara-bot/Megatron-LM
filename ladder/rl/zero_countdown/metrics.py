@@ -84,6 +84,7 @@ def statistics(solutions):
         hits=hits,
         pass1=hits / SAMPLES,
         pass8=pass8,
+        pass16=1 - math.comb(SAMPLES - hits, 16) / math.comb(SAMPLES, 16),
         pass64=int(hits > 0),
         mix8=pass8 - math.comb(hits, GROUP_SIZE) / groups,
         distinct64=len(counts),

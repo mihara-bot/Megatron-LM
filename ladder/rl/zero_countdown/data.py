@@ -143,7 +143,7 @@ def official_keys(exclusions):
     return held
 
 
-def build_splits(held, design):
+def build_splits(held, design, *, epochs=4):
     """Reproduce a study's deterministic splits without writing any run files."""
     if design not in DESIGNS:
         raise ValueError(f"Unknown Countdown design {design}")
@@ -156,7 +156,7 @@ def build_splits(held, design):
     if design == "v1":
         train = training(candidates(held, reserved, 32, 64), rng)
     else:
-        train = paired_training(candidates(held, reserved, 64, 96), rng)
+        train = paired_training(candidates(held, reserved, 64, 96), rng, epochs=epochs)
     return train, probe, test
 
 
@@ -179,14 +179,15 @@ def write_eval_split(output, name, rows):
     (output / f"{name}.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
 
 
-def prepare(output, exclusions, design="v1"):
-    train, probe, test = build_splits(official_keys(exclusions), design)
+def prepare(output, exclusions, design="v1", *, epochs=4):
+    train, probe, test = build_splits(official_keys(exclusions), design, epochs=epochs)
     write_eval_split(output, "probe", probe)
     write_eval_split(output, "test", test)
     dataset = dict(train=train, validation=probe)
     if design != "v1":
         dataset["design"] = design
     (output / "data.json").write_text(json.dumps(dataset))
+    return train, probe, test
 
 
 if __name__ == "__main__":

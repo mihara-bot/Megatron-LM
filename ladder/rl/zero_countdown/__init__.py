@@ -2,6 +2,7 @@
 
 # Keep the short run names used on Polaris. Values index run_zero_rl.ARMS.
 ARMS = {"d0": "d0", "f005": "f0.05", "r005": "r0.05", "f002": "f0.02", "r002": "r0.02"}
+LONG_ARMS = ("d0", "f005", "r005")
 TEMPERATURES = (0.5, 0.7, 0.3, 0.9, 1.0)
 FIXED_T = 0.7
 STEPS = (0, 500, 1000, 2000)
@@ -11,11 +12,16 @@ SAMPLES = 64
 PROMPTS = 16
 GROUP_SIZE = 8
 EPOCH_SIZE = 8000
+EPOCH_STEPS = EPOCH_SIZE // PROMPTS
 MAX_NEW_TOKENS = 256
 
 
-def checkpoints(design, steps):
+def checkpoints(design, steps, *, long_run=False):
     """Select the post-training evaluations for a full run or a one-epoch pilot."""
+    if long_run:
+        if design not in ("contrastive", "paired") or steps not in (2000, 4000):
+            raise ValueError("--long requires paired or contrastive and 2000 or 4000 steps")
+        return tuple(range(0, steps + 1, EPOCH_STEPS))
     if design == "v1":
         if steps != STEPS[-1]:
             raise ValueError("The v1 reproduction requires 2000 steps")

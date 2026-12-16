@@ -8,7 +8,16 @@ from itertools import product
 from pathlib import Path
 from statistics import mean
 
-from ladder.rl.zero_countdown import ARMS, EPOCH_SIZE, FIXED_T, GROUP_SIZE, PROMPTS, SAMPLES, STEPS
+from ladder.rl.zero_countdown import (
+    ARMS,
+    EPOCH_SIZE,
+    FIXED_T,
+    GROUP_SIZE,
+    LONG_ARMS,
+    PROMPTS,
+    SAMPLES,
+    STEPS,
+)
 from ladder.rl.zero_countdown.metrics import read_samples, target_control
 from ladder.rl.zero_countdown.pairs import family
 from ladder.rl.zero_entropy import write_table
@@ -80,6 +89,7 @@ def question(draw, base, anchor, doc):
             "both_targets64",
             "pass1",
             "pass8",
+            "pass16",
             "pass64",
             "distinct64",
             "box",
@@ -97,6 +107,9 @@ def question(draw, base, anchor, doc):
         pass4096=int(bool(found)),
         both4096=int(len(found) > 1) if count == 2 else None,
     )
+    # Use the same question at the arm's own untrained checkpoint for all gains.
+    for key in ("pass1", "pass8", "pass16", "pass64", "net1"):
+        stats[key + "_gain"] = stats[key] - base.metrics[key]
     delta = gains(anchor, base, draw, count)
     stats.update(delta)
     other = outside_shortcuts(doc)
@@ -107,6 +120,8 @@ def question(draw, base, anchor, doc):
 
 def contrasts(docs, vectors, base, current, step):
     for a, b in PAIRS:
+        if a not in vectors or b not in vectors:
+            continue
         for key in vectors[a][0]:
             if key in ("tokens", "nll"):
                 continue
@@ -162,11 +177,11 @@ def comparison(docs, data, temps, output, steps=STEPS):
     by_question, summary, diffs, pools = [], [], [], []
     modes = ("fixed",) if set(temps.values()) == {FIXED_T} else ("fixed", "train")
     for mode in modes:
-        temperature = {a: FIXED_T if mode == "fixed" else temps[a] for a in ARMS}
-        base = {a: data[a, temperature[a], 0] for a in ARMS}
+        temperature = {a: FIXED_T if mode == "fixed" else temps[a] for a in temps}
+        base = {a: data[a, temperature[a], 0] for a in temps}
         anchors = []
         for i, doc in enumerate(docs):
-            seen = set().union(*(classes(base[a][i].solutions[:HALF]) for a in ARMS))
+            seen = set().union(*(classes(base[a][i].solutions[:HALF]) for a in temps))
             anchors.append(seen)
             pools.append(
                 dict(
@@ -180,7 +195,7 @@ def comparison(docs, data, temps, output, steps=STEPS):
                 )
             )
         for step in steps:
-            current = {a: data[a, temperature[a], step] for a in ARMS}
+            current = {a: data[a, temperature[a], step] for a in temps}
             vectors = {}
             for arm, draws in current.items():
                 label = dict(mode=mode, arm=arm, T=temperature[arm], step=step)
@@ -275,9 +290,9 @@ def visits(train, run, design="v1"):
         known.update(good)
 
 
-def traces(train, runs, output, design="v1"):
+def traces(train, runs, output, design="v1", arms=ARMS):
     groups = defaultdict(list)
-    for arm in ARMS:
+    for arm in arms:
         for row in visits(train, runs / arm, design):
             groups[arm, row["epoch"]].append(row)
     epochs = []
@@ -299,6 +314,9 @@ def traces(train, runs, output, design="v1"):
                 sum_hits=sum(r["sum_hits"] for r in rows),
                 mul_add_hits=sum(r["mul_add_hits"] for r in rows),
                 mixed=mean(r["mixed"] for r in rows),
+                mixed_steps=len({r["step"] for r in rows if r["mixed"]}),
+                positive=sum(r["hits"] for r in rows),
+                negative=sum(r["swap_hits"] for r in rows) if design == "contrastive" else 0,
                 new_questions=sum(r["first"] for r in rows),
                 new_classes=sum(r["new"] for r in rows),
                 replay1=mean(old) if old else None,
@@ -312,10 +330,12 @@ def traces(train, runs, output, design="v1"):
 
 
 def report(data_dir, runs, output, plan=None):
-    """Without a temperature plan, score the five fixed-temperature baselines only."""
+    """Without a plan, score only the fixed-temperature baselines in the study."""
     docs = list(map(json.loads, (data_dir / "test.jsonl").read_text().splitlines()))
     output.mkdir(parents=True, exist_ok=True)
-    temps = {a: FIXED_T for a in ARMS}
+    manifest = data_dir.parent / "study.json"
+    arms = json.loads(manifest.read_text())["arms"] if manifest.is_file() else ARMS
+    temps = {a: FIXED_T for a in arms}
     steps = (0,)
     if plan is not None:
         settings = json.loads(plan.read_text())
@@ -325,9 +345,13 @@ def report(data_dir, runs, output, plan=None):
         design = settings.get("design", "v1")
         if dataset.get("design", "v1") != design:
             raise ValueError("Countdown design does not match the plan")
-        temps = {a: selected[a]["T"] for a in ARMS}
+        if set(selected) not in (set(ARMS), set(LONG_ARMS)) or (
+            manifest.is_file() and set(selected) != set(arms)
+        ):
+            raise ValueError("Incomplete or unknown arm set in Countdown plan")
+        temps = {a: entry["T"] for a, entry in selected.items()}
     data = {}
-    for arm in ARMS:
+    for arm in temps:
         for t, step in product(sorted({FIXED_T, temps[arm]}), steps):
             folder = runs / arm / "test" / f"s{step}" / f"T{t}"
             meta = json.loads((folder / "summary.json").read_text())
@@ -340,14 +364,14 @@ def report(data_dir, runs, output, plan=None):
             data[arm, t, step] = read_samples(
                 folder / "countdown_test.jsonl", docs, "countdown_test", True
             )
-    controls = [target_control(a, docs, data[a, FIXED_T, 0], FIXED_T) for a in ARMS]
+    controls = [target_control(a, docs, data[a, FIXED_T, 0], FIXED_T) for a in temps]
     write_table(output / "baseline.csv", controls)
     if plan is not None:
         comparison(docs, data, temps, output, steps)
         length = steps[-1] * PROMPTS
         if len(dataset["train"]) < length:
             raise ValueError("Too few training prompts for the requested checkpoints")
-        traces(dataset["train"][:length], runs, output, design)
+        traces(dataset["train"][:length], runs, output, design, temps)
 
 
 if __name__ == "__main__":

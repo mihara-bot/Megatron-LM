@@ -14,7 +14,18 @@ import pytest
 import yaml
 
 from ladder.rl import run_zero_countdown as launch
-from ladder.rl.zero_countdown import ARMS, STEPS, TEMPERATURES, calibration, data, metrics, report
+from ladder.rl.zero_countdown import (
+    ARMS,
+    LONG_ARMS,
+    STEPS,
+    TEMPERATURES,
+    calibration,
+    checkpoints,
+    data,
+    metrics,
+    report,
+    worker,
+)
 from ladder.rl.zero_countdown.pairs import family, paired_training
 from ladder.sft.countdown.countdown_solver import solve
 from ladder.sft.eval.math_grader import countdown_gold
@@ -53,12 +64,13 @@ def test_matched_targets_and_exclusions():
 
 
 def test_pairs_stay_in_update_and_repeat_across_epochs():
-    def generate():
+    def generate(epochs=4):
         pool = data.candidates(set(), data.RESERVED, 10, 36)
-        return paired_training(pool, random.Random(2), steps=2)
+        return paired_training(pool, random.Random(2), steps=2, epochs=epochs)
 
-    rows = generate()
-    assert rows == generate() and len(rows) == 128
+    rows = generate(8)
+    assert rows[:128] == generate() and len(rows) == 256
+    assert rows[:128] != rows[128:]
     original = {r["id"]: r for r in rows[:32]}
     assert len(original) == 32
     for i in range(0, len(rows), 32):
@@ -183,6 +195,60 @@ def test_baseline_resampling_and_paired_support(tmp_path):
     assert rows["first32_gain"]["n"] == "1" and rows["first32_gain"]["lo"] == ""
     assert rows["other_first32_gain"]["n"] == "0"
     assert rows["other_common_replay1_gain"]["n"] == "0"
+
+    # Only the three trained arms may contribute to the zero-step anchor and contrasts.
+    subset = {(a, 0.7, s): post if a == "f005" and s else base for a in LONG_ARMS for s in (0, 500)}
+    report.comparison(docs, subset, dict.fromkeys(LONG_ARMS, 0.7), tmp_path, (0, 500))
+    with (tmp_path / "paired.csv").open() as f:
+        gains = {
+            (r["left"], r["right"]): float(r["diff"])
+            for r in csv.DictReader(f)
+            if r["metric"] == "pass16_gain" and r["step"] == "500" and r["classes"] == "0"
+        }
+    assert gains == {("f005", "d0"): 0.5, ("r005", "d0"): 0, ("f005", "r005"): 0.5}
+
+
+def test_long_run_keeps_and_scores_every_epoch(tmp_path, monkeypatch):
+    steps = checkpoints("contrastive", 4000, long_run=True)
+    assert steps == tuple(range(0, 4001, 500))
+    with pytest.raises(ValueError):
+        checkpoints("v1", 2000, long_run=True)
+    with pytest.raises(ValueError):
+        checkpoints("contrastive", 500, long_run=True)
+
+    jobs = {
+        name: (parents, env)
+        for name, parents, env, _ in launch.jobs(
+            tmp_path, "test", "contrastive", 4000, long_run=True, seed=72
+        )
+    }
+    assert set(jobs["report"][0]) == {"post-d0", "post-f005", "post-r005"}
+    assert all(int(jobs["train-" + a][1]["RL_RETAIN_INTERVAL"]) == 500 for a in LONG_ARMS)
+    runs = tmp_path / "runs"
+    plan = dict(design="contrastive", arms={a: {"T": 0.7} for a in LONG_ARMS}, steps=steps)
+    (tmp_path / "plan.json").write_text(json.dumps(plan))
+    balanced = launch.study_settings(LONG_ARMS, tmp_path, runs, tmp_path, steps)
+    study = dict(plan, seed=72, balanced=balanced)
+    (tmp_path / "study.json").write_text(json.dumps(study))
+    for k, v in dict(
+        jobs["post-r005"][1], CD_STUDY=str(tmp_path), CD_RUNS=str(runs), SLURM_JOB_ID="123"
+    ).items():
+        monkeypatch.setenv(k, v)
+    calls = []
+    monkeypatch.setattr(worker.diagnostic, "load_test", lambda path: None)
+    monkeypatch.setattr(worker.subprocess, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(worker, "evaluate", lambda *args: calls.append(args))
+    worker.main("post")
+    assert len(calls) == len({c[2] for c in calls}) == 2 * len(steps)
+    for s in steps:
+        paths = {
+            d for d, m, p, t, i in calls if i == s and str(m) == balanced["models"]["r005"][str(s)]
+        }
+        assert paths == {tmp_path / "data", tmp_path / "balanced/data"}
+    plan["steps"] = [0, 500]
+    (tmp_path / "plan.json").write_text(json.dumps(plan))
+    with pytest.raises(ValueError, match="plan"):
+        worker.main("post")
 
 
 def test_repeated_training_visits(tmp_path):

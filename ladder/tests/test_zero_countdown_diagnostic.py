@@ -71,7 +71,7 @@ def test_high_target_shortcut_and_exact_selection(tmp_path):
                     )
                     f.write(json.dumps(obj) + "\n")
         samples = read_samples(path, docs, "countdown_test", True)
-        return diagnostic.block_scores(docs, [r.metrics for r in samples])
+        return diagnostic.block_scores(docs, [r.metrics for r in samples], decompose=True)
 
     shortcut = score(lambda _, t: t == 81)
     exact = score(lambda result, t: result == t)
@@ -81,6 +81,11 @@ def test_high_target_shortcut_and_exact_selection(tmp_path):
     assert shortcut[0]["balanced"] == 0
     assert exact[0]["balanced"] == exact[0]["greedy_balanced"] == 1
     assert exact[0]["pass1"] == 0.5
+    blind = score(lambda result, t: True)[0]
+    assert blind["pass1"] == blind["formula_frequency_part"] == 0.5
+    assert blind["formula_selection_part"] == blind["other_pass1_part"] == 0
+    assert exact[0]["formula_frequency_part"] == exact[0]["formula_selection_part"] == 0.25
+    assert exact[0]["other_pass1_part"] == 0
     table = diagnostic.summarize({"d0": (shortcut, shortcut), "f005": (shortcut, exact)})
     (diff,) = [x for x in table if x["metric"] == "balanced" and x["comparison"] == "change_vs"]
     assert diff["control"] == "d0" and diff["estimate_pp"] == 100
@@ -125,7 +130,7 @@ def test_reject_changed_sampling_configuration(tmp_path, capsys):
 
 
 def test_reject_changed_generator_before_writing(tmp_path, monkeypatch):
-    monkeypatch.setattr(diagnostic, "exclude_triples", lambda paths: set())
+    monkeypatch.setattr(diagnostic, "exclude_triples", lambda paths, paired_splits: set())
     monkeypatch.setattr(diagnostic, "balanced_problems", lambda exclusions: [{}] * 512)
     with pytest.raises(ValueError, match="frozen"):
         diagnostic.prepare(tmp_path, [])

@@ -14,7 +14,6 @@ from ladder.rl.zero_countdown import FIXED_T, SAMPLES
 from ladder.rl.zero_countdown.data import RESERVED, build_splits, official_keys, write_eval_split
 from ladder.rl.zero_countdown.metrics import partners, read_samples
 from ladder.rl.zero_countdown.report import PAIRS, paired
-from ladder.rl.zero_countdown.worker import check_evaluation, evaluate
 from ladder.rl.zero_entropy import write_table
 from ladder.sft.countdown.countdown_solver import solve
 
@@ -23,12 +22,14 @@ BLOCKS = 128
 TEST_SHA256 = "21098c04cfce2b0fe7cd0ef3389ca7ab9b98d64ea39e22f11b28a35ebb01cff2"
 
 
-def exclude_triples(paths):
+def exclude_triples(paths, paired_splits=None):
     """Exclude the full operand triple, including other targets and permutations."""
     held = official_keys(paths)
     excluded = RESERVED | {nums for nums, _ in held if len(nums) == 3}
-    for design in ("v1", "contrastive"):
-        for split in build_splits(held, design):
+    if paired_splits is None:
+        paired_splits = build_splits(held, "contrastive")
+    for splits in (build_splits(held, "v1"), paired_splits):
+        for split in splits:
             excluded.update(tuple(sorted(d["nums"])) for d in split)
     return excluded
 
@@ -113,10 +114,11 @@ def balanced_problems(excluded, blocks=BLOCKS, max_number=64, max_target=96):
     return rows
 
 
-def prepare(output, exclusions):
+def prepare(output, exclusions, *, paired_splits=None):
     if (output / "test.jsonl").exists():
         load_test(output)
-    rows = balanced_problems(exclude_triples(exclusions))
+    excluded = exclude_triples(exclusions, paired_splits)
+    rows = balanced_problems(excluded)
     # Validate regenerated questions before replacing any existing study inputs.
     output.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output) as tmp:
@@ -134,7 +136,7 @@ def load_test(data):
     return list(map(json.loads, raw.splitlines()))
 
 
-def block_scores(docs, rows):
+def block_scores(docs, rows, *, decompose=False):
     """Estimate ordered-formula selection on matched prompts, separately by target rank."""
     if len(docs) != len(rows):
         raise ValueError("Expected one score per diagnostic question")
@@ -179,13 +181,25 @@ def block_scores(docs, rows):
             sum(rows[i]["greedy"] - rows[j]["greedy_swap"] for i, j in pair.values()) / 2
         )
         result["pass1"] = sum(rows[i]["hits"] for i in (hi, lo, lo2, hi2)) / (4 * SAMPLES)
+        if decompose:
+            # Each formula solves exactly one target in a pair. Its pass@1 contribution
+            # is on/2, of which (on+off)/4 remains after randomly assigning the targets.
+            on = (result["larger_on_target"] + result["smaller_on_target"]) / 2
+            off = (result["larger_off_target"] + result["smaller_off_target"]) / 2
+            result.update(
+                on_target=on,
+                off_target=off,
+                formula_frequency_part=(on + off) / 4,
+                formula_selection_part=(on - off) / 4,
+                other_pass1_part=result["pass1"] - on / 2,
+            )
         scores.append(result)
     if not scores or len(scores) * 4 != len(docs):
         raise ValueError("Every block must contain two complete pairs")
     return scores
 
 
-def summarize(scores):
+def summarize(scores, step=500):
     """Report levels, within-arm changes and between-arm differences of changes."""
     for arm, (before, after) in scores.items():
         for metric in before[0]:
@@ -196,7 +210,7 @@ def summarize(scores):
             zeros = [0.0] * len(before)
             comparisons = [
                 ("0", "", initial, zeros),
-                ("500", "", final, zeros),
+                (str(step), "", final, zeros),
                 ("change", "", final, initial),
             ]
             for left, right in PAIRS:
@@ -226,25 +240,45 @@ def summarize(scores):
 
 def report(study, models):
     """Regrade stored samples and retain pairings across arms and checkpoints."""
+    from ladder.rl.zero_countdown.worker import check_evaluation
+
     docs = load_test(study / "data")
+    steps = sorted(map(int, next(iter(models.values()))))
+    if len(steps) < 2 or steps[0] != 0:
+        raise ValueError("Expected base and at least one RL checkpoint")
     scores = {}
     detail = []
     for arm, checkpoints in models.items():
-        scores[arm] = []
-        for step in (0, 500):
+        if sorted(map(int, checkpoints)) != steps:
+            raise ValueError(f"Checkpoint schedule mismatch for {arm}")
+        scores[arm] = {}
+        for step in steps:
             dest = study / "answers" / arm / f"s{step}"
             check_evaluation(Path(checkpoints[str(step)]), dest, FIXED_T, step)
             draws = read_samples(dest / "countdown_test.jsonl", docs, "countdown_test", True)
-            values = block_scores(docs, [d.metrics for d in draws])
-            scores[arm].append(values)
+            values = block_scores(docs, [d.metrics for d in draws], decompose=len(steps) > 2)
+            scores[arm][step] = values
             detail.extend(dict(arm=arm, step=step, **row) for row in values)
+    summary = []
+    for step in steps[1:]:
+        comparison = {arm: (values[0], values[step]) for arm, values in scores.items()}
+        for row in summarize(comparison, step):
+            # Keep the historical two-checkpoint output compatible with the pilot.
+            if len(steps) > 2:
+                base = row["comparison"] == "0"
+                if base and step != steps[1]:
+                    continue
+                row = dict(step=0 if base else step, **row)
+            summary.append(row)
     output = study / "results"
     output.mkdir(parents=True, exist_ok=True)
     write_table(output / "blocks.csv", detail)
-    write_table(output / "summary.csv", list(summarize(scores)))
+    write_table(output / "summary.csv", summary)
 
 
 def main(argv=None):
+    from ladder.rl.zero_countdown.worker import evaluate
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("prepare", "evaluate", "report"))
     parser.add_argument("--study", type=Path, default=os.environ.get("CD_STUDY"))
@@ -268,7 +302,7 @@ def main(argv=None):
     if args.arm not in settings["models"]:
         parser.error("Select an arm in the study with --arm")
     load_test(data)
-    for step in (0, 500):
+    for step in sorted(map(int, settings["models"][args.arm])):
         model = Path(settings["models"][args.arm][str(step)])
         dest = args.study / "answers" / args.arm / f"s{step}"
         evaluate(data, model, dest, FIXED_T, step)

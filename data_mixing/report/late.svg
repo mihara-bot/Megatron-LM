@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="470" viewBox="0 0 1100 470" role="img" aria-labelledby="title desc">
+<title id="title">固定首次出现时间后，放宽重复间隔分布的影响</title>
+<desc id="desc">调整组减半阶段组，两种顺序均值。目标和全量损失差在第 26000 步最大，到终点分别为负 0.000451 和正 0.000243。</desc>
+<rect width="1100" height="470" rx="14" fill="#f6f8fb"/>
+<g font-family="Arial, PingFang SC, Microsoft YaHei, sans-serif">
+<text x="35" y="48" fill="#142f46" font-size="28" font-weight="700" text-anchor="start">放宽第二次出现的时间，终点差异有多大？</text>
+<text x="36" y="82" fill="#405773" font-size="17" font-weight="400" text-anchor="start">调整组减半阶段组   ·   两个数据顺序取均值   ·   纵轴每单位为 0.001 nats/token</text>
+<text x="1060" y="47" fill="#385b7a" font-size="17" font-weight="600" text-anchor="end">R2   /   c06   /   2×</text>
+<rect x="465.25" y="107" width="453.75" height="297" fill="#eaf1f7"/>
+<path d="M90,380.5 L930,380.5" stroke="#cbd8e1" stroke-width="1"/>
+<text x="77" y="385.5" fill="#405773" font-size="15" font-weight="400" text-anchor="end">-0.5</text>
+<path d="M90,319 L930,319" stroke="#718296" stroke-width="1.6"/>
+<text x="77" y="324" fill="#405773" font-size="15" font-weight="400" text-anchor="end">0</text>
+<path d="M90,257.5 L930,257.5" stroke="#cbd8e1" stroke-width="1"/>
+<text x="77" y="262.5" fill="#405773" font-size="15" font-weight="400" text-anchor="end">+0.5</text>
+<path d="M90,196 L930,196" stroke="#cbd8e1" stroke-width="1"/>
+<text x="77" y="201" fill="#405773" font-size="15" font-weight="400" text-anchor="end">+1.0</text>
+<path d="M90,134.5 L930,134.5" stroke="#cbd8e1" stroke-width="1"/>
+<text x="77" y="139.5" fill="#405773" font-size="15" font-weight="400" text-anchor="end">+1.5</text>
+<path d="M465.25,107 L465.25,404" stroke="#516a80" stroke-width="1.6" stroke-dasharray="5 5"/>
+<text x="453.25" y="124" fill="#375974" font-size="16" font-weight="600" text-anchor="end">24,750 步后调整顺序</text>
+<text x="104" y="158" fill="#405773" font-size="15" font-weight="400" text-anchor="start">高于半阶段组</text>
+<text x="104" y="369" fill="#405773" font-size="15" font-weight="400" text-anchor="start">低于半阶段组</text>
+<text x="94.0" y="430" fill="#405773" font-size="16" font-weight="400" text-anchor="middle">22,500</text>
+<text x="259.0" y="430" fill="#405773" font-size="16" font-weight="400" text-anchor="middle">23,500</text>
+<text x="424.0" y="430" fill="#405773" font-size="16" font-weight="400" text-anchor="middle">24,500</text>
+<text x="589.0" y="430" fill="#405773" font-size="16" font-weight="400" text-anchor="middle">25,500</text>
+<text x="754.0" y="430" fill="#405773" font-size="16" font-weight="400" text-anchor="middle">26,500</text>
+<text x="919.0" y="430" fill="#405773" font-size="16" font-weight="400" text-anchor="middle">27,500</text>
+<text x="1055" y="430" fill="#405773" font-size="16" font-weight="400" text-anchor="end">训练步数</text>
+<polyline points="94.0,309.959 176.5,310.328 259.0,314.572 341.5,324.966 424.0,321.521 506.5,188.927 589.0,179.518 671.5,133.701 754.0,338.249 836.5,366.478 919.0,374.473" fill="none" stroke="#086b76" stroke-width="3.5" stroke-linejoin="round"/>
+<circle cx="94.0" cy="309.959" r="5.5" stroke="white" stroke-width="1.8" fill="#086b76"/>
+<circle cx="176.5" cy="310.328" r="5.5" stroke="white" stroke-width="1.8" fill="#086b76"/>
+<circle cx="259.0" cy="314.572" r="5.5" stroke="white" stroke-width="1.8" fill="#086b76"/>
+<circle cx="341.5" cy="324.966" r="5.5" stroke="white" stroke-width="1.8" fill="#086b76"/>
+<circle cx="424.0" cy="321.521" r="5.5" stroke="white" stroke-width="1.8" fill="#086b76"/>
+<circle cx="506.5" cy="188.927" r="5.5" stroke="white" stroke-width="1.8" fill="#086b76"/>
+<circle cx="589.0" cy="179.518" r="5.5" stroke="white" stroke-width="1.8" fill="#086b76"/>
+<circle cx="671.5" cy="133.701" r="5.5" stroke="white" stroke-width="1.8" fill="#086b76"/>
+<circle cx="754.0" cy="338.249" r="5.5" stroke="white" stroke-width="1.8" fill="#086b76"/>
+<circle cx="836.5" cy="366.478" r="5.5" stroke="white" stroke-width="1.8" fill="#086b76"/>
+<circle cx="919.0" cy="374.473" r="5.5" stroke="white" stroke-width="1.8" fill="#086b76"/>
+<text x="937" y="380.473" fill="#086b76" font-size="18" font-weight="700" text-anchor="start">目标 -0.451</text>
+<text x="671.5" y="119.701" fill="#086b76" font-size="16" font-weight="600" text-anchor="middle">+1.5065</text>
+<polyline points="94.0,319.246 176.5,325.949 259.0,319.676 341.5,321.153 424.0,315.741 506.5,308.606 589.0,257.5 671.5,229.579 754.0,253.625 836.5,283.084 919.0,289.111" fill="none" stroke="#ac4717" stroke-width="3.5" stroke-linejoin="round"/>
+<circle cx="94.0" cy="319.246" r="5.5" stroke="white" stroke-width="1.8" fill="#ac4717"/>
+<circle cx="176.5" cy="325.949" r="5.5" stroke="white" stroke-width="1.8" fill="#ac4717"/>
+<circle cx="259.0" cy="319.676" r="5.5" stroke="white" stroke-width="1.8" fill="#ac4717"/>
+<circle cx="341.5" cy="321.153" r="5.5" stroke="white" stroke-width="1.8" fill="#ac4717"/>
+<circle cx="424.0" cy="315.741" r="5.5" stroke="white" stroke-width="1.8" fill="#ac4717"/>
+<circle cx="506.5" cy="308.606" r="5.5" stroke="white" stroke-width="1.8" fill="#ac4717"/>
+<circle cx="589.0" cy="257.5" r="5.5" stroke="white" stroke-width="1.8" fill="#ac4717"/>
+<circle cx="671.5" cy="229.579" r="5.5" stroke="white" stroke-width="1.8" fill="#ac4717"/>
+<circle cx="754.0" cy="253.625" r="5.5" stroke="white" stroke-width="1.8" fill="#ac4717"/>
+<circle cx="836.5" cy="283.084" r="5.5" stroke="white" stroke-width="1.8" fill="#ac4717"/>
+<circle cx="919.0" cy="289.111" r="5.5" stroke="white" stroke-width="1.8" fill="#ac4717"/>
+<text x="937" y="295.111" fill="#ac4717" font-size="18" font-weight="700" text-anchor="start">全量 +0.243</text>
+<text x="671.5" y="215.579" fill="#ac4717" font-size="16" font-weight="600" text-anchor="middle">+0.727</text>
+</g>
+</svg>

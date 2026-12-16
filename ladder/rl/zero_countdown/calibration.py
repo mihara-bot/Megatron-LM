@@ -5,15 +5,15 @@ import math
 from itertools import product
 from statistics import mean
 
-from ladder.rl.zero_countdown import ARMS, FIXED_T, STEPS, TEMPERATURES, checkpoints
+from ladder.rl.zero_countdown import ARMS, FIXED_T, LONG_ARMS, STEPS, TEMPERATURES, checkpoints
 from ladder.rl.zero_countdown.metrics import partners, read_samples, target_control
 from ladder.rl.zero_entropy import write_table
 
 
-def choose(rows, temperatures=TEMPERATURES, signal="mix8"):
+def choose(rows, temperatures=TEMPERATURES, signal="mix8", arms=ARMS):
     """Match initial token entropy while keeping a fraction of each arm's peak mix@8."""
     candidates = {}
-    for arm in ARMS:
+    for arm in arms:
         options = []
         for t in temperatures:
             pair = [r for r in rows if r["arm"] == arm and float(r["T"]) == t]
@@ -93,13 +93,14 @@ def paired_smoke(docs, rows, design, signal):
     return dict(design=design, train=ordered[:4] * 4, validation=ordered[:16])
 
 
-def collect(root, design="v1", steps=STEPS[-1]):
+def collect(root, design="v1", steps=STEPS[-1], *, long_run=False):
     """Only the calibration split enters the plan and the separate four-step smoke test."""
     docs = list(map(json.loads, (root / "data/probe.jsonl").read_text().splitlines()))
     summary, detail, swapped = [], [], []
     temperatures = TEMPERATURES if design == "v1" else (FIXED_T,)
     signal = "signed_mix8" if design == "contrastive" else "mix8"
-    for arm, t in product(ARMS, temperatures):
+    arms = LONG_ARMS if long_run else ARMS
+    for arm, t in product(arms, temperatures):
         path = root / "scan" / arm / f"T{t}" / "countdown_probe.jsonl"
         draws = read_samples(path, docs, "countdown_probe", t == FIXED_T)
         rows = [
@@ -128,9 +129,11 @@ def collect(root, design="v1", steps=STEPS[-1]):
     write_table(root / "summary.csv", summary)
     write_table(root / "by_question.csv", detail)
     write_table(root / "swap.csv", swapped)
-    settings = choose(summary, temperatures, signal)
+    settings = choose(summary, temperatures, signal, arms)
     if design != "v1":
-        settings.update(design=design, steps=checkpoints(design, steps), signal=signal)
+        settings.update(
+            design=design, steps=checkpoints(design, steps, long_run=long_run), signal=signal
+        )
     plan = json.dumps(settings, indent=2)
     (root / "plan.json").write_text(plan)
     print(plan)

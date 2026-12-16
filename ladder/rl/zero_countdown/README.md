@@ -4,6 +4,68 @@ Measure whether the pretraining margin affects how often GRPO reproduces a known
 expression or discovers a new one. Compare Llama3 R2 SFN d0, Forward 0.02/0.05 and Reverse
 0.02/0.05 at TPP50 step 27,500. All arms train directly from pretraining with RL margin 0.
 
+## Three-arm long run
+
+Run from the Megatron-LM root in the Polaris Megatron environment. The first command only
+previews the graph. The second submits one 2,000-step study.
+
+```bash
+python -m ladder.rl.run_zero_countdown --long
+python -m ladder.rl.run_zero_countdown --long --submit
+```
+
+The study starts **d0, f005 and r005** from their respective TPP50 pretraining checkpoints.
+It repeats the contrastive pilot's first epoch in a fresh directory and continues for three
+more. Each arm uses four GPUs for training, up to 12 in parallel. All three share the
+same prompt order, T=0.7, top-p=1, Adam LR 1e-6, GRPO seed 1234 and zero RL margin.
+Each update samples 16 prompts × 8 answers, including groups with uniform rewards.
+Each epoch revisits the same 8,000 problems in a new deterministic order, keeping each
+pair together. This gives **256,000 training answers per arm** for four epochs.
+
+| Option | Effect |
+|---|---|
+| `--steps 4000` | Eight epochs, 512,000 training answers per arm. The first four epochs have exactly the same order as the default. |
+| `--seed 4321` | Run an independent GRPO seed in a separate directory, keeping data order and evaluation seeds fixed. |
+| `--design paired` | Score the alternate target as 0 instead of −1 with the same prompts, schedule and tests. |
+| `--submit --retry-failed` | Reuse the same study arguments and journal to retry failed stages. Recovery checkpoints are saved every 50 steps. |
+
+The default study is `logs/zero_countdown/contrastive-long-2000/`, with weights under
+`<out-root>/rlvr/zero_countdown/contrastive-long-2000/`. The default name includes the
+design, step budget and any nondefault seed. A changed configuration requires a different
+name. Jobs run a calibration scan and a separate four-step smoke test before training.
+Online validation is every 100 steps. Each training job retains the end of each 500-step
+epoch. Once that arm finishes training, one GPU exports and evaluates all retained steps.
+Both the original 512 questions and the frozen 512-question balanced diagnostic are
+evaluated at step 0 and at every retained step, with 64 samples and one greedy answer
+per question. Evaluation seed is 5678 plus the step.
+
+Read the following files relative to the study directory.
+
+- `results/summary.csv` and `results/paired.csv` give levels, changes from each arm's own
+  base and pairwise contrasts. Use `classes=0` for both targets together. Check
+  `pass1_gain`, `pass16_gain`, `pass64_gain` and `net1_gain` alongside replay and discovery.
+  The shared anchor includes only the three participating arms. Rates are fractions.
+- `balanced/results/summary.csv` reports percentage points. At each `step`, use
+  `comparison=change` or `change_vs` to measure gains over base or the difference of
+  those gains. With A = `on_target` and B = `off_target`, the three additive parts of
+  pass@1 are `formula_frequency_part` = (A+B)/4, `formula_selection_part` = (A−B)/4 and
+  `other_pass1_part` for other correct answers. The `balanced` metric is A−B.
+- `results/train_epochs.csv` tracks repeat visits, first and second solutions,
+  positive and negative reward counts and `mixed_steps` (steps with at least one
+  nonuniform reward group). The Reverse 0.05 pilot had sparse feedback at T=0.7.
+  Compare realized signal and support counts before interpreting differences. Intervals
+  reflect variation across question blocks within a seed.
+
+To rescore the saved answers and traces on Polaris after the jobs finish, run
+
+```bash
+study=logs/zero_countdown/contrastive-long-2000
+runs="$HOME/ckpts/rlvr/zero_countdown/contrastive-long-2000"
+python -m ladder.rl.zero_countdown.report --data-dir "$study/data" --runs "$runs" \
+    --plan "$study/plan.json" --output "$study/results"
+python -m ladder.rl.zero_countdown.diagnostic report --study "$study/balanced"
+```
+
 ## Balanced multiply-add diagnostic
 
 Does the policy select `a*b+c` according to the requested target? In the original test,

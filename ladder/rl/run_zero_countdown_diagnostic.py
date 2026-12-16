@@ -8,13 +8,13 @@ from pathlib import Path
 
 from ladder.margin.run_r2_margin_matrix import submit_jobs
 from ladder.rl import run_zero_rl as pilot
-from ladder.rl.zero_countdown import ARMS, FIXED_T, SAMPLES
+from ladder.rl.zero_countdown import ARMS, FIXED_T, LONG_ARMS, SAMPLES
 from ladder.rl.zero_countdown.data import EXCLUSIONS
 from ladder.rl.zero_countdown.diagnostic import TEST_SHA256
 
 LOGS = pilot.REPO / "logs/zero_countdown_diagnostic"
 WORKER = '"$VENV/bin/python" -m ladder.rl.zero_countdown.diagnostic'
-DEFAULT_ARMS = ("d0", "f005", "r005")
+DEFAULT_ARMS = LONG_ARMS
 
 
 def jobs(arms, qos):
@@ -27,11 +27,15 @@ def jobs(arms, qos):
     yield pilot.stage("report", parents, "report", 0, 1, qos, worker=WORKER)
 
 
-def study_settings(arms, out_root, source_runs, data_root):
+def study_settings(arms, out_root, source_runs, data_root, steps=(0, 500)):
     models = {
         arm: {
-            "0": pilot.start(ARMS[arm], out_root)["BASE_MODEL"],
-            "500": str(source_runs / arm / "hf/iter_500"),
+            str(step): (
+                str(source_runs / arm / "hf" / f"iter_{step}")
+                if step
+                else pilot.start(ARMS[arm], out_root)["BASE_MODEL"]
+            )
+            for step in steps
         }
         for arm in arms
     }

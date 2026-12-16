@@ -54,7 +54,7 @@ def options(nums, goals, rng):
             yield (a, b), (rng.choice(singles[a]), rng.choice(singles[b]))
 
 
-def paired_training(pool, rng, steps=EPOCH_SIZE // PROMPTS):
+def paired_training(pool, rng, steps=EPOCH_SIZE // PROMPTS, *, epochs=4):
     """Sample triples without replacement. Keep both prompts in the same GRPO update."""
     available = defaultdict(list)
     for nums, goals in pool:
@@ -87,7 +87,7 @@ def paired_training(pool, rng, steps=EPOCH_SIZE // PROMPTS):
         selected[slot] = rows
 
     train = []
-    for _ in range(4):
+    for _ in range(epochs):
         for pairs in selected.values():
             rng.shuffle(pairs)
         for i in range(steps):

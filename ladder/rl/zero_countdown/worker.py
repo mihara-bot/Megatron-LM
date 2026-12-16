@@ -6,7 +6,17 @@ import subprocess
 import sys
 from pathlib import Path
 
-from ladder.rl.zero_countdown import FIXED_T, GROUP_SIZE, SAMPLES, STEPS, TEMPERATURES
+from ladder.rl.zero_countdown import (
+    EPOCH_STEPS,
+    FIXED_T,
+    GROUP_SIZE,
+    LONG_ARMS,
+    SAMPLES,
+    STEPS,
+    TEMPERATURES,
+    checkpoints,
+    diagnostic,
+)
 from ladder.rl.zero_countdown.calibration import collect
 from ladder.rl.zero_countdown.data import EXCLUSIONS, prepare
 from ladder.rl.zero_countdown.report import report
@@ -120,15 +130,45 @@ def main(stage):
     design = env.get("CD_DESIGN", "v1")
     root, runs = Path(env["CD_STUDY"]), Path(env["CD_RUNS"])
     data, plan = root / "data", root / "plan.json"
+    long_run = env.get("CD_LONG") == "1"
+    balanced = root / "balanced"
+    if long_run:
+        study = json.loads((root / "study.json").read_text())
+        schedule = list(checkpoints(design, study["steps"][-1], long_run=True))
+        if (
+            study["steps"] != schedule
+            or study["design"] != design
+            or set(study["arms"]) != set(LONG_ARMS)
+            or study["balanced"]["test_sha256"] != diagnostic.TEST_SHA256
+            or (stage != "smoke" and int(env["RL_STEPS"]) != schedule[-1])
+            or (stage == "train" and int(env["SEED"]) != study["seed"])
+        ):
+            raise ValueError("Long-run settings do not match study.json")
     if stage == "prepare":
-        return prepare(data, [Path(env["DATA_ROOT"]) / "countdown" / n for n in EXCLUSIONS], design)
+        exclusions = [Path(env["DATA_ROOT"]) / "countdown" / n for n in EXCLUSIONS]
+        if not long_run:
+            return prepare(data, exclusions, design)
+        splits = prepare(data, exclusions, design, epochs=schedule[-1] // EPOCH_STEPS)
+        diagnostic.prepare(balanced / "data", exclusions, paired_splits=splits)
+        (balanced / "study.json").write_text(json.dumps(study["balanced"], indent=2))
+        return
     if stage == "collect":
-        return collect(root, design, int(env["RL_STEPS"]))
-    if stage == "report":
-        return report(data, runs, root / "results", plan)
+        return collect(root, design, int(env["RL_STEPS"]), long_run=long_run)
     if stage == "smoke":
         env["RL_DATA"] = str(data / "smoke.json")
         return train(runs / ("smoke-" + env["SLURM_JOB_ID"]), 0.5 if design == "v1" else FIXED_T)
+
+    if stage in ("report", "train", "post"):
+        settings = json.loads(plan.read_text())
+        if settings.get("design", "v1") != design:
+            raise ValueError("Countdown design does not match the plan")
+        if long_run and (settings["steps"] != schedule or set(settings["arms"]) != set(LONG_ARMS)):
+            raise ValueError("Long-run plan does not match study.json")
+    if stage == "report":
+        report(data, runs, root / "results", plan)
+        if long_run:
+            diagnostic.report(balanced, study["balanced"]["models"])
+        return
 
     arm = env["CD_ARM"]
     run, base = runs / arm, Path(env["BASE_MODEL"])
@@ -136,21 +176,21 @@ def main(stage):
         for t in TEMPERATURES if design == "v1" else (FIXED_T,):
             evaluate(data, base, root / "scan" / arm / f"T{t}", t)
         return
-    if stage == "base":
-        return evaluate(data, base, run / "test/s0" / f"T{FIXED_T}", FIXED_T, 0)
-
-    settings = json.loads(plan.read_text())
-    if settings.get("design", "v1") != design:
-        raise ValueError("Countdown design does not match the plan")
-    temperature = settings["arms"][arm]["T"]
     if stage == "train":
-        return train(run, temperature)
-    if stage != "post":
+        return train(run, settings["arms"][arm]["T"])
+    if stage not in ("base", "post"):
         raise ValueError(f"Unknown stage {stage}")
 
     # Score the endpoint first, then retained checkpoints. Reuse the existing base evaluation.
-    steps = settings.get("steps", STEPS)
-    for step in (0, steps[-1], *steps[1:-1]):
+    steps = (0,)
+    temperature = FIXED_T
+    if stage == "post":
+        temperature = settings["arms"][arm]["T"]
+        retained = settings.get("steps", STEPS)
+        steps = (0, retained[-1], *retained[1:-1])
+    if long_run:
+        diagnostic.load_test(balanced / "data")
+    for step in steps:
         model = base
         if step:
             model = run / "hf" / f"iter_{step}"
@@ -165,6 +205,9 @@ def main(stage):
                 subprocess.run(["bash", "ladder/export/export_hf.sh"], env=export, check=True)
         for t in dict.fromkeys((FIXED_T, temperature)):
             evaluate(data, model, run / "test" / f"s{step}" / f"T{t}", t, step)
+        if long_run:
+            dest = balanced / "answers" / arm / f"s{step}"
+            evaluate(balanced / "data", model, dest, FIXED_T, step)
 
 
 if __name__ == "__main__":
