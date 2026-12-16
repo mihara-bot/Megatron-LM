@@ -1,5 +1,7 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import dataclasses
+
 from megatron.core.models.gpt import GPTModel
 from megatron.core.models.gpt.gpt_layer_specs import (
     get_gpt_decoder_block_spec,
@@ -16,7 +18,13 @@ from megatron.core.models.gpt.experimental_attention_variant_module_specs import
 from megatron.core.models.gpt.heterogeneous.heterogeneous_layer_specs import (
     get_gpt_heterogeneous_layer_spec,
 )
-from megatron.core.transformer.spec_utils import import_module
+from megatron.core.transformer.hyper_connection import HyperConnectionModule
+from megatron.core.transformer.hyper_connection_transformer_layer import (
+    HyperConnectionTransformerLayer,
+)
+from megatron.core.transformer.spec_utils import ModuleSpec, import_module
+from megatron.core.transformer.transformer_block import TransformerBlockSubmodules
+from megatron.core.transformer.transformer_layer import TransformerLayer
 from megatron.training import get_args, print_rank_0
 from megatron.training.arguments import core_transformer_config_from_args
 from megatron.training.global_vars import get_run_config
@@ -54,6 +62,9 @@ def gpt_builder(args, pre_process, post_process, vp_stage=None, config=None, pg_
         else:
             # Define the decoder layer spec
             transformer_layer_spec = _get_transformer_layer_spec(use_te, config)
+        if config.enable_mhc_connections and args.experimental_attention_variant is None:
+            # The experimental-attention builder wires mHC itself; the standard specs do not.
+            transformer_layer_spec = _with_hyper_connections(transformer_layer_spec)
     mtp_block_spec = None
     if args.mtp_num_layers is not None:
         assert not (config.transformer_impl == "inference_optimized")
@@ -111,6 +122,31 @@ def gpt_builder(args, pre_process, post_process, vp_stage=None, config=None, pg_
     )
 
     return model
+
+
+def _with_hyper_connections(spec):
+    """Return a copy of a standard GPT layer (or decoder block) spec with mHC layers.
+
+    Swaps TransformerLayer for HyperConnectionTransformerLayer and puts an mHC module around
+    self-attention and the MLP, the same wiring as the experimental-attention builder.
+    """
+    if isinstance(spec, TransformerBlockSubmodules):
+        return dataclasses.replace(
+            spec, layer_specs=[_with_hyper_connections(s) for s in spec.layer_specs]
+        )
+    if not isinstance(spec, ModuleSpec) or spec.module not in (
+        TransformerLayer,
+        HyperConnectionTransformerLayer,
+    ):
+        raise ValueError(f"--enable-mhc-connections cannot wrap the layer spec {spec!r}")
+    submodules = dataclasses.replace(
+        spec.submodules,
+        self_attention_hyper_connection=HyperConnectionModule,
+        mlp_hyper_connection=HyperConnectionModule,
+    )
+    return dataclasses.replace(
+        spec, module=HyperConnectionTransformerLayer, submodules=submodules
+    )
 
 
 def _get_transformer_layer_spec(use_te, config):

@@ -14,6 +14,8 @@
 #   OPT      adamw (default) | muon
 #   HEAD, MARGIN_D, MARGIN_REVERSE, HEAD_SCALE, SFN_WEIGHT
 #            LM head + token margin (ladder/configs/head.sh), passed to every job and added to its name
+#   RESID, MHC_RECOMPUTE, MHC_FUSED
+#            residual connection (ladder/configs/hc.sh), passed to every job; RESID is added to its name
 #   UPTO     last TPP to train (default TPP_MAX). Below TPP_MAX the stable job stops at the decay start of
 #            UPTO, and only the branches up to UPTO are submitted. Rerunning with a larger UPTO continues
 #            the same stable run (same run directory, same data order) and adds the missing branches.
@@ -39,6 +41,7 @@ NODES=${NODES:-$C_NODES}
 LRS=${LRS:-${C_GRID//,/ }}
 OPT=${OPT:-adamw}
 source ladder/configs/head.sh   # validates the head settings and sets HEAD_TAG
+source ladder/configs/hc.sh     # validates the residual settings and sets HC_TAG
 UPTO=${UPTO:-$C_TPP_MAX}
 STABLE_TIME=${STABLE_TIME:-72:00:00}
 BRANCH_TIME=${BRANCH_TIME:-24:00:00}
@@ -73,16 +76,17 @@ submit() {   # submit <time> <job name> <dependency or ""> VAR=value ...
     fi
 }
 
-echo "== $CONFIG + $OPT${HEAD_TAG}: LRs [$LRS] up to TPP $UPTO (TPP_MAX $C_TPP_MAX), branches [${BRANCHES[*]-}], $NODES node(s) per job"
+echo "== $CONFIG + $OPT${HEAD_TAG}${HC_TAG}: LRs [$LRS] up to TPP $UPTO (TPP_MAX $C_TPP_MAX), branches [${BRANCHES[*]-}], $NODES node(s) per job"
 for lr in $LRS; do
     common=(CONFIG="$CONFIG" OPT="$OPT" LR="$lr" HEAD="$HEAD" MARGIN_D="$MARGIN_D"
-            MARGIN_REVERSE="$MARGIN_REVERSE" HEAD_SCALE="$HEAD_SCALE" SFN_WEIGHT="$SFN_WEIGHT")
+            MARGIN_REVERSE="$MARGIN_REVERSE" HEAD_SCALE="$HEAD_SCALE" SFN_WEIGHT="$SFN_WEIGHT"
+            RESID="$RESID" MHC_RECOMPUTE="$MHC_RECOMPUTE" MHC_FUSED="$MHC_FUSED")
     stop=()
     if [ "$UPTO" != "$C_TPP_MAX" ]; then stop=(STOP_TPP="$UPTO"); fi
-    jid=$(submit "$STABLE_TIME" "${CONFIG}-${OPT}-lr${lr}${HEAD_TAG}-main" "" "${common[@]}" MODE=stable ${stop[@]+"${stop[@]}"})
+    jid=$(submit "$STABLE_TIME" "${CONFIG}-${OPT}-lr${lr}${HEAD_TAG}${HC_TAG}-main" "" "${common[@]}" MODE=stable ${stop[@]+"${stop[@]}"})
     echo "   lr $lr: stable job $jid"
     for t in ${BRANCHES[@]+"${BRANCHES[@]}"}; do
-        bid=$(submit "$BRANCH_TIME" "${CONFIG}-${OPT}-lr${lr}${HEAD_TAG}-tpp${t}" "$jid" "${common[@]}" MODE=branch TPP="$t")
+        bid=$(submit "$BRANCH_TIME" "${CONFIG}-${OPT}-lr${lr}${HEAD_TAG}${HC_TAG}-tpp${t}" "$jid" "${common[@]}" MODE=branch TPP="$t")
         echo "            TPP$t branch job $bid (after $jid)"
     done
 done

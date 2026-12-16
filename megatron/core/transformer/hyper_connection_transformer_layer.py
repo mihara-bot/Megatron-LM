@@ -15,6 +15,7 @@ from megatron.core.transformer.hyper_connection import (
     HyperConnectionResidualConnection,
 )
 from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.mhc_depth import mhc_stream_width, resize_streams
 from megatron.core.transformer.residual_connection import (
     ResidualBranchOutput,
     ResidualConnection,
@@ -108,6 +109,23 @@ class HyperConnectionTransformerLayer(
         if self.config.cuda_graph_impl == "local":
             self.create_mcore_cudagraph_manager(self.config)
 
+        # Residual stream widths (DA-mHC, mhc_depth_layout): this layer's own width, and the
+        # width it receives from the previous layer. Both equal mhc_num_residual_streams for
+        # the uniform layout. The config allows a non-uniform layout only on a single pipeline
+        # stage, so self.layer_number is the global 1-based decoder layer number.
+        self.num_residual_streams = mhc_stream_width(self.config, self.layer_number)
+        self.input_residual_streams = (
+            mhc_stream_width(self.config, self.layer_number - 1)
+            if self.layer_number > 1
+            else self.num_residual_streams
+        )
+        if self.input_residual_streams != self.num_residual_streams and not has_attention:
+            raise NotImplementedError(
+                "DA-mHC changes the residual width at the attention entry; layer "
+                f"{self.layer_number} has no attention branch."
+            )
+        width = self.num_residual_streams
+
         self.self_attention_hyper_connection = None
         self.residual_read_self_attn = None
         self.residual_write_self_attn = None
@@ -118,10 +136,10 @@ class HyperConnectionTransformerLayer(
                 layer_number=self.layer_number,
             )
             self.residual_read_self_attn = HyperConnectionResidualConnection(
-                self.config, operation="read", use_input_residual=True
+                self.config, operation="read", use_input_residual=True, num_residual_streams=width
             )
             self.residual_write_self_attn = HyperConnectionResidualConnection(
-                self.config, operation="write"
+                self.config, operation="write", num_residual_streams=width
             )
 
         self.mlp_hyper_connection = None
@@ -132,10 +150,10 @@ class HyperConnectionTransformerLayer(
                 submodules.mlp_hyper_connection, config=self.config, layer_number=self.layer_number
             )
             self.residual_read_mlp = HyperConnectionResidualConnection(
-                self.config, operation="read", use_input_residual=True
+                self.config, operation="read", use_input_residual=True, num_residual_streams=width
             )
             self.residual_write_mlp = HyperConnectionResidualConnection(
-                self.config, operation="write"
+                self.config, operation="write", num_residual_streams=width
             )
 
         # mHC has always bypassed this legacy hook, which cannot carry residual state.
@@ -174,6 +192,14 @@ class HyperConnectionTransformerLayer(
             return super().__call__(*args, **kwargs)
         finally:
             self._mhc_recompute_context = None
+
+    def _forward_attention(self, hidden_states, /, *args, **kwargs):
+        """Change the residual width once, before this layer's first read (DA-mHC)."""
+        if self.input_residual_streams != self.num_residual_streams:
+            hidden_states = resize_streams(
+                hidden_states, self.input_residual_streams, self.num_residual_streams
+            )
+        return super()._forward_attention(hidden_states, *args, **kwargs)
 
     def _residual_recompute_context(
         self, *, is_mlp: bool = False

@@ -400,6 +400,8 @@ class HybridStack(MegatronModule):
                     f"layer {layer_number} constructed {type(layer).__name__}."
                 )
             if self.config.enable_mhc_connections:
+                if self.config.mhc_depth_layout != "uniform":
+                    raise NotImplementedError("HybridStack does not support mhc_depth_layout.")
                 layer = HyperConnectionHybridLayer(config=layer_config, layer=layer)
             self.layers.append(layer)
 

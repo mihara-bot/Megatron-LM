@@ -27,6 +27,7 @@ from megatron.core.tensor_observation import observe_layer_residuals
 from megatron.core.transformer.cuda_graphs import annotate_first_last_layer
 from megatron.core.transformer.enums import InferenceCudaGraphScope, LayerType
 from megatron.core.transformer.hyper_connection import HyperConnectionModule
+from megatron.core.transformer.mhc_depth import mhc_stream_width
 from megatron.core.transformer.module import GraphableMegatronModule, MegatronModule
 from megatron.core.transformer.residual_recompute import build_residual_stream_recompute_plan
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
@@ -325,6 +326,10 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
             self.config._cpu_offloading_context = None
 
         self.mhc_num_residual_streams = config.mhc_num_residual_streams
+        # Entry and exit widths differ from mhc_num_residual_streams only for a non-uniform
+        # mhc_depth_layout (DA-mHC), which the config limits to a single pipeline stage.
+        self.mhc_input_residual_streams = mhc_stream_width(config, 1)
+        self.mhc_output_residual_streams = mhc_stream_width(config)
         self.mhc_recompute_enabled = (
             config.enable_mhc_connections
             and config.recompute_granularity == 'selective'
@@ -630,7 +635,7 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
         # Only expand at the first PP stage; subsequent stages receive n-stream from previous stage
         if self.config.enable_mhc_connections and self.pre_process:
             hidden_states = HyperConnectionModule.input_expand(
-                hidden_states, self.mhc_num_residual_streams
+                hidden_states, self.mhc_input_residual_streams
             )  # [s, b, C] -> [s, b, n*C]
             # An embedding-only stage sends this tensor without executing a
             # layer. Expansion returns a view, which pipeline output
@@ -772,7 +777,7 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
         # Only contract if the final layer norm is in this stage
         if self.config.enable_mhc_connections and self.has_final_layernorm_in_this_stage():
             hidden_states = HyperConnectionModule.output_contract(
-                hidden_states, self.mhc_num_residual_streams
+                hidden_states, self.mhc_output_residual_streams
             )  # [s, b, n*C] -> [s, b, C]
 
         # Final layer norm.

@@ -22,7 +22,8 @@ import pytest
 REPO = Path(__file__).resolve().parents[2]
 CONFIGS = sorted(p.stem for f in ("llama3", "qwen3") for p in (REPO / "ladder/configs").glob(f"{f}_r*.sh"))
 FAKE_ENV = {"TRAIN_DATA": "x", "VALID_DATA": "x", "TOKENIZER": "x"}
-HEAD_VARS = ("HEAD", "MARGIN_D", "MARGIN_REVERSE", "HEAD_SCALE", "SFN_WEIGHT")
+HEAD_VARS = ("HEAD", "MARGIN_D", "MARGIN_REVERSE", "HEAD_SCALE", "SFN_WEIGHT",
+             "RESID", "MHC_RECOMPUTE", "MHC_FUSED")   # head.sh and hc.sh; cleared unless a test sets them
 VALID_TAG = "lm loss validation"   # what Megatron's torch SummaryWriter writes, spaces included
 
 
@@ -862,3 +863,100 @@ def test_fit_leaves_out_rung_variants(tmp_path):
     m = re.search(r"L\(N,D\) = ([\d.]+) \+ \S+ / N\^([\d.]+) \+ \S+ / D\^([\d.]+)", res.stdout)
     E, al, be = map(float, m.groups())
     assert E == pytest.approx(TRUE["E"], abs=0.02) and al == pytest.approx(TRUE["alpha"], abs=0.02)
+
+
+# ---- residual connection: Pre-Norm / mHC / DA-mHC (ladder/configs/hc.sh) --------------------------
+HC_CASES = [
+    ({}, [], ""),
+    ({"RESID": "mhc4"}, ["--enable-mhc-connections", "--mhc-num-residual-streams", "4"], "_mhc4"),
+    ({"RESID": "mhc3"}, ["--enable-mhc-connections", "--mhc-num-residual-streams", "3"], "_mhc3"),
+    ({"RESID": "da_middle"},
+     ["--enable-mhc-connections", "--mhc-num-residual-streams", "4", "--mhc-depth-layout", "middle"],
+     "_da_middle"),
+    ({"RESID": "da_spread", "MHC_RECOMPUTE": "1"},
+     ["--enable-mhc-connections", "--mhc-num-residual-streams", "4", "--mhc-depth-layout", "spread",
+      "--recompute-granularity", "selective", "--recompute-modules", "mhc"],
+     "_da_spread"),
+]
+HC_FLAGS = ("--enable-mhc-connections", "--mhc-num-residual-streams", "--mhc-depth-layout",
+            "--recompute-granularity", "--recompute-modules", "--use-fused-mhc")
+
+
+def hc_flags(cmd):
+    out, i = [], 0
+    while i < len(cmd):
+        if cmd[i] in HC_FLAGS:
+            out.append(cmd[i])
+            if cmd[i] not in ("--enable-mhc-connections", "--use-fused-mhc"):
+                out.append(cmd[i + 1])
+                i += 1
+        i += 1
+    return out
+
+
+@pytest.mark.parametrize("config", ["llama3_r2", "qwen3_r2"])
+@pytest.mark.parametrize("env,flags,tag", HC_CASES)
+def test_train_resid_args_and_run_name(tmp_path, config, env, flags, tag):
+    base = train_cmd(config, tmp_path, OPT="muon", LR="2e-3")
+    cmd = train_cmd(config, tmp_path, OPT="muon", LR="2e-3", **env)
+    assert hc_flags(cmd) == flags
+    run = f"{config}_muon_lr2e-3{tag}"
+    assert arg(cmd, "--save", str) == str(tmp_path / "runs" / run / "ckpt" / "main")
+    # Same schedule, data and seed as Pre-Norm: only the residual flags differ.
+    arm = [a for a in cmd if run not in a]
+    if flags:
+        i = arm.index(flags[0])
+        assert arm[i:i + len(flags)] == flags
+        del arm[i:i + len(flags)]
+    assert arm == [a for a in base if f"{config}_muon_lr2e-3" not in a]
+    header = train_run(config, tmp_path, OPT="muon", LR="2e-3", **env).stdout.splitlines()[0]
+    assert header.startswith(f"== {config} + muon{tag}: N_eff ")
+
+
+@pytest.mark.parametrize("env", [
+    {"RESID": "da_sideways"},
+    {"RESID": "mhc"},
+    {"MHC_RECOMPUTE": "1"},                     # recompute without mHC
+    {"RESID": "mhc4", "MHC_FUSED": "2"},
+])
+def test_train_rejects_bad_resid(tmp_path, env):
+    res = train_run("llama3_r2", tmp_path, **env)
+    assert res.returncode != 0 and res.stderr.strip() and "pretrain_gpt.py" not in res.stdout
+
+
+def test_sweep_passes_resid():
+    res = run_sweep(CONFIG="llama3_r2", OPT="muon", LRS="2e-3", UPTO="20", RESID="da_back")
+    assert res.returncode == 0, res.stderr
+    jobs = sbatch_jobs(res.stderr)
+    assert [j["name"] for j in jobs] == ["llama3_r2-muon-lr2e-3_da_back-main", "llama3_r2-muon-lr2e-3_da_back-tpp20"]
+    assert all(j["export"]["RESID"] == "da_back" for j in jobs)
+
+
+def _chain_dry_run(tmp_path, chain, **env):
+    full = {**os.environ, "DRY_RUN": "1", "NNODES": "2", "CHAIN": chain, "OUT_ROOT": str(tmp_path),
+            **FAKE_ENV, **env}
+    for k in ("LR", "MODE", "TPP", "STOP_TPP", "RUN", "NAME", *HEAD_VARS):
+        full.pop(k, None)
+    return subprocess.run(["bash", "ladder/launch/chain.sbatch"], cwd=REPO, env=full, capture_output=True,
+                          text=True)
+
+
+def test_dahc_chain_never_touches_the_baseline(tmp_path):
+    res = _chain_dry_run(tmp_path, "ladder/chains/dahc_r2.sh", FAMILY="qwen3", UPTO="50")
+    assert res.returncode == 0, res.stderr
+    runs = re.findall(r"== run (\S+), mode (\w+) \((\w+)\), target iteration (\d+)", res.stdout)
+    arms = ["mhc4", "mhc3", "da_front", "da_middle", "da_back", "da_spread"]
+    expect = []
+    for a in arms:
+        expect += [("main", "22000"), ("tpp20", "11000"), ("tpp50", "27500")]
+    assert [(t, it) for _, _, t, it in runs] == expect
+    names = {os.path.basename(r) for r, *_ in runs}
+    assert names == {f"qwen3_r2_muon_lr2e-3_{a}" for a in arms}
+
+
+def test_dahc_smoke_chain_uses_fresh_run_dirs(tmp_path):
+    res = _chain_dry_run(tmp_path, "ladder/chains/dahc_smoke.sh", FAMILY="llama3")
+    assert res.returncode == 0, res.stderr
+    runs = [os.path.basename(r) for r in re.findall(r"== run (\S+),", res.stdout)]
+    assert len(runs) == 7 and all(r.endswith("_dahcsmoke") for r in runs)
+    assert res.stdout.count("--exit-interval 60") == 7

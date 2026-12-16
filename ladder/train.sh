@@ -37,7 +37,9 @@
 #                 (data_mixing/phase_dataset.py; data_mixing/mix_sweep.sh "decay_groups" writes it)
 #   HEAD, MARGIN_D, MARGIN_REVERSE, HEAD_SCALE, SFN_WEIGHT
 #                 LM head + token margin, see ladder/configs/head.sh (default: plain head)
-#   LR, MBS, SEED, RUN (run directory name, default <CONFIG>_<OPT>_lr<LR><HEAD_TAG>), WANDB_PROJECT, VENV
+#   RESID, MHC_RECOMPUTE, MHC_FUSED
+#                 residual connection: Pre-Norm (default), mHC or DA-mHC, see ladder/configs/hc.sh
+#   LR, MBS, SEED, RUN (run directory name, default <CONFIG>_<OPT>_lr<LR><HEAD_TAG><HC_TAG>), WANDB_PROJECT, VENV
 #   PRETRAIN_DATA_CACHE  GPT shuffle indices (default $OUT_ROOT/data_cache)
 #   NNODES, NODE_RANK, MASTER_ADDR, MASTER_PORT, GPUS_PER_NODE   (set by the launchers)
 #   DRY_RUN=1     print the plan and the command, launch nothing
@@ -59,6 +61,7 @@ source "ladder/configs/${CONFIG}.sh"
 OPT=${OPT:-adamw}
 source "ladder/configs/opt/${OPT}.sh"
 source ladder/configs/head.sh
+source ladder/configs/hc.sh
 if [ -n "${VALID_SETS:-}" ]; then
     if [ -n "${VALID_DATA:-}" ] || [ -n "${VALID_NAMES:-}" ]; then
         echo "set VALID_SETS or VALID_DATA/VALID_NAMES, not both" >&2; exit 1
@@ -90,7 +93,7 @@ fi
 
 MODE=${MODE:-stable}
 SEED=${SEED:-1234}
-RUN=${RUN:-${CONFIG}_${OPT}_lr${LR}${HEAD_TAG}}
+RUN=${RUN:-${CONFIG}_${OPT}_lr${LR}${HEAD_TAG}${HC_TAG}}
 RUN_DIR=$(python3 -m ladder.polaris_archive --map "$OUT_ROOT/runs/$RUN")
 if [ -n "${FORK_CKPT:-}" ]; then FORK_CKPT=$(python3 -m ladder.polaris_archive --map "$FORK_CKPT"); fi
 if [ -n "${PILOT_PARENT:-}" ]; then PILOT_PARENT=$(python3 -m ladder.polaris_archive --map "$PILOT_PARENT"); fi
@@ -137,8 +140,9 @@ fi
 print_plan() {
     # ladder/analysis/lr_fit.py keys runs by this header: the head tag keeps margin runs apart from the
     # plain-head run with the same LR (empty for the plain head, so existing logs parse as before).
-    echo "== $CONFIG + $OPT${HEAD_TAG}: N_eff $N_EFF, $TOK_PER_ITER tokens/iter, warmup $WARMUP_ITERS, LR $LR"
+    echo "== $CONFIG + $OPT${HEAD_TAG}${HC_TAG}: N_eff $N_EFF, $TOK_PER_ITER tokens/iter, warmup $WARMUP_ITERS, LR $LR"
     echo "   LM head: ${HEAD_ARGS[*]:-plain}"
+    echo "   residual: ${HC_ARGS[*]:-pre-norm}"
     echo "   save every $SAVE_INTERVAL (stable run keeps multiples of $RETAIN), validate every $EVAL_INTERVAL, branch ends on multiples of $Q"
     printf "   %-8s %10s %10s %12s %8s\n" target decay_from end tokens TPP
     for t in $BRANCH_TPPS $TPP_MAX; do
@@ -314,7 +318,7 @@ SYSTEM_ARGS=(
 )
 
 read -r -a EXTRA <<< "${EXTRA_ARGS:-}"
-ARGS=("${MODEL_ARGS[@]}" ${HEAD_ARGS[@]+"${HEAD_ARGS[@]}"} "${OPT_ARGS[@]}" "${SCHED_ARGS[@]}" "${DATA_ARGS[@]}" "${EVAL_ARGS[@]}"
+ARGS=("${MODEL_ARGS[@]}" ${HEAD_ARGS[@]+"${HEAD_ARGS[@]}"} ${HC_ARGS[@]+"${HC_ARGS[@]}"} "${OPT_ARGS[@]}" "${SCHED_ARGS[@]}" "${DATA_ARGS[@]}" "${EVAL_ARGS[@]}"
       "${LOG_ARGS[@]}" "${SYSTEM_ARGS[@]}" "${LOAD_ARGS[@]}" "${SAVE_ARGS[@]}" ${EXTRA[@]+"${EXTRA[@]}"})
 
 if [ "$NODE_RANK" = 0 ]; then

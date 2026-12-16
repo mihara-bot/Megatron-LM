@@ -1464,7 +1464,14 @@ class TransformerConfig(ModelParallelConfig):
     """Enable mHC residual connections."""
 
     mhc_num_residual_streams: int = 4
-    """Number of residual streams (n in paper)."""
+    """Number of residual streams (n in paper); the peak width for a non-uniform
+    mhc_depth_layout."""
+
+    mhc_depth_layout: Literal["uniform", "front", "middle", "back", "spread"] = "uniform"
+    """Depth-aware mHC (DA-mHC) width schedule. ``uniform`` keeps mhc_num_residual_streams
+    streams in every layer. The other layouts give one quarter of the decoder layers
+    mhc_num_residual_streams streams and the rest one fewer, with fixed mean-preserving width
+    transitions; see megatron/core/transformer/mhc_depth.py for the exact layer sets."""
 
     mhc_sinkhorn_iterations: int = 20
     """Number of Sinkhorn-Knopp iterations for doubly stochastic projection."""
@@ -3520,6 +3527,29 @@ class TransformerConfig(ModelParallelConfig):
                 raise ValueError(
                     "mhc_init_gating_factor must be non-negative, got "
                     f"{self.mhc_init_gating_factor}."
+                )
+
+        if self.mhc_depth_layout != "uniform":
+            from megatron.core.transformer.mhc_depth import mhc_depth_widths
+
+            if not self.enable_mhc_connections:
+                raise ValueError("mhc_depth_layout requires enable_mhc_connections=True.")
+            # Validates the layer count and the peak width.
+            mhc_depth_widths(self.mhc_depth_layout, self.num_layers, self.mhc_num_residual_streams)
+            # Widths are looked up by global layer number, and the width changes at a layer's
+            # attention entry, outside any captured graph. Keep to the plain GPT decoder.
+            if (
+                self.pipeline_model_parallel_size != 1
+                or self.virtual_pipeline_model_parallel_size is not None
+            ):
+                raise NotImplementedError("mhc_depth_layout supports a single pipeline stage only.")
+            if self.mtp_num_layers:
+                raise NotImplementedError("mhc_depth_layout does not support MTP.")
+            if self.cuda_graph_impl != "none":
+                raise NotImplementedError("mhc_depth_layout does not support CUDA graphs.")
+            if self.heterogeneous_block_specs:
+                raise NotImplementedError(
+                    "mhc_depth_layout does not support heterogeneous block specs."
                 )
 
         buffer_size = self.fine_grained_offloading_buffer_size_gib

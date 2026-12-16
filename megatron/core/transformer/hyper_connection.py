@@ -14,6 +14,7 @@ from torch import Tensor
 from torch.utils.checkpoint import checkpoint
 
 from megatron.core.tensor_parallel.random import CheckpointWithoutOutputManager
+from megatron.core.transformer.mhc_depth import mhc_stream_width
 from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from megatron.core.transformer.residual_connection import (
     ResidualBranchOutput,
@@ -271,7 +272,8 @@ class HyperConnectionModule(MegatronModule):
         super().__init__(config)
         self.config = config
         self.layer_number = layer_number
-        self.n = config.mhc_num_residual_streams
+        # The layer's own width: mhc_num_residual_streams unless mhc_depth_layout varies it.
+        self.n = mhc_stream_width(config, layer_number)
         self.hidden_size = config.hidden_size
         self.sinkhorn_iterations = config.mhc_sinkhorn_iterations
         self.sinkhorn_eps = _MHC_SINKHORN_EPS
@@ -957,9 +959,12 @@ class HyperConnectionResidualConnection(ResidualConnection):
         *,
         operation: ResidualConnectionOperation,
         use_input_residual: bool = False,
+        num_residual_streams: int | None = None,
     ) -> None:
+        if num_residual_streams is None:
+            num_residual_streams = config.mhc_num_residual_streams
         super().__init__(
-            config.mhc_num_residual_streams * config.hidden_size,
+            num_residual_streams * config.hidden_size,
             config.hidden_size,
             operation=operation,
         )
