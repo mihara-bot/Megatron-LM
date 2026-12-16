@@ -19,7 +19,7 @@ def arm_spec(plan, arm):
     duration A/C-short/C-long).
     """
     if "arms" in plan:
-        if arm in repeat_spacing.SHIFTED_ARMS and plan.get("kind") == "anneal" and plan.get("factor") == 2:
+        if repeat_spacing.supported(plan, arm):
             return plan["arms"].get("C-rep")
         return plan["arms"].get(arm)
     allowed = ("A", "C-short", "C-long") if plan.get("short_steps", 0) else ("A", "B", "C", "D", "E")
@@ -77,7 +77,11 @@ class PilotDataset:
         if self.weighted:
             self.pointers = load("pointers")
             self.spans = load("spans")
-        if spec.get("extra"):
+        if arm == repeat_spacing.DOSE:
+            self.extra = np.load(directory.parent / repeat_spacing.DOSE_PLAN / "extra_rep.npy", mmap_mode="r")
+            if self.extra.shape != (int(-self.order.min()) * self.length + 1,):
+                raise ValueError("dose order and common repeat buffer differ")
+        elif spec.get("extra"):
             self.extra = load(spec["extra"])
 
     def __len__(self):

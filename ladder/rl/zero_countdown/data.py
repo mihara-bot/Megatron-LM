@@ -130,9 +130,7 @@ def training(pool, rng):
     return train
 
 
-def prepare(output, exclusions, design="v1"):
-    if design not in DESIGNS:
-        raise ValueError(f"Unknown Countdown design {design}")
+def official_keys(exclusions):
     held = set()
     total = 0
     for path in exclusions:
@@ -142,6 +140,13 @@ def prepare(output, exclusions, design="v1"):
     # Three entries in the multi-solution set repeat a sorted (numbers, target) key.
     if total != 2 * 1024 or len(held) < 2045:
         raise ValueError("Expected both 1,024-problem Countdown evaluation sets")
+    return held
+
+
+def build_splits(held, design):
+    """Reproduce a study's deterministic splits without writing any run files."""
+    if design not in DESIGNS:
+        raise ValueError(f"Unknown Countdown design {design}")
     reserved = RESERVED.copy()
     rng = random.Random(121530)
     probe = matched(candidates(held, reserved, 18, 40), random.Random(20261215), 64)
@@ -152,23 +157,32 @@ def prepare(output, exclusions, design="v1"):
         train = training(candidates(held, reserved, 32, 64), rng)
     else:
         train = paired_training(candidates(held, reserved, 64, 96), rng)
+    return train, probe, test
 
+
+def write_eval_split(output, name, rows):
+    """Write problems and the corresponding few-shot vLLM evaluation config."""
     output.mkdir(parents=True, exist_ok=True)
-    for name, rows in (("probe", probe), ("test", test)):
-        (output / f"{name}.jsonl").write_text("".join(json.dumps(d) + "\n" for d in rows))
-        task = task_template()
-        task.update(
-            path="{data_root}/" + name + ".jsonl",
-            expected_size=len(rows),
-            max_new_tokens=MAX_NEW_TOKENS,
-        )
-        config = dict(
-            tasks={f"countdown_{name}": task},
-            sampling=dict(top_p=1, seed=1234),
-            greedy=True,
-            num_samples=SAMPLES,
-        )
-        (output / f"{name}.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
+    (output / f"{name}.jsonl").write_text("".join(json.dumps(d) + "\n" for d in rows))
+    task = task_template()
+    task.update(
+        path="{data_root}/" + name + ".jsonl",
+        expected_size=len(rows),
+        max_new_tokens=MAX_NEW_TOKENS,
+    )
+    config = dict(
+        tasks={f"countdown_{name}": task},
+        sampling=dict(top_p=1, seed=1234),
+        greedy=True,
+        num_samples=SAMPLES,
+    )
+    (output / f"{name}.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
+
+
+def prepare(output, exclusions, design="v1"):
+    train, probe, test = build_splits(official_keys(exclusions), design)
+    write_eval_split(output, "probe", probe)
+    write_eval_split(output, "test", test)
     dataset = dict(train=train, validation=probe)
     if design != "v1":
         dataset["design"] = design

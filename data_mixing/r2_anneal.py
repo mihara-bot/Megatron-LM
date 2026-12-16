@@ -19,6 +19,9 @@ duration A and, when the experiment has one, with its own rerun A2. --experiment
   c06gap2w / c06gap2h  repeat just the window / half-phase treatment on c06s2, respectively.
   c06sweep / c06sweep2  train the 100, 500 and 1000 step gap arms on c06 / c06s2. Include the
           original controls and the existing window and half-phase runs in the paired reports.
+  c06late / c06late2  change only the second half of C-rep-half's extra blocks on each order.
+  c11long / c11long2 / c01long / c05long  half-phase replay on code (two orders), QA and business.
+  c06dose15 / c06dose2 / c06dose3  1.5x, 2x and 3x with successive gaps near 1/6 of decay.
 
 ANNEAL_QOS selects the training arms' QoS (default standard, e.g. polaris_idle); the CPU and evaluation jobs always
 use standard QoS. ANNEAL_AFTER=JOB makes the arms wait for that job to succeed. ANNEAL_SERIAL=1 starts each arm after
@@ -51,7 +54,7 @@ EXPERIMENTS = {
     "c11": dict(target="c11-code", factor=2, plan="r2_c11_anneal_v1",
                 runs={"A2": "A", "B": "B", "Burst": "Burst", "C-fresh": "C-fresh", "C-rep": "C-rep"}),
     "c11x3": dict(target="c11-code", factor=3, plan="r2_c11_anneal_x3_v1", runs={"C-fresh": "C-fresh"}),
-    "c06": dict(target="c06-research", factor=2, plan="r2_c06_anneal_v1",
+    "c06": dict(target="c06-research", factor=2, plan=repeat_spacing.DOSE_PLAN,
                 runs={"A2": "A", "B": "B", "C-fresh": "C-fresh", "C-rep": "C-rep"}, benchmarks=True),
     # A second data order: A2 is A on that order, the baseline of B and C-rep.
     "c06s2": dict(target="c06-research", factor=2, order_seed=2, plan="r2_c06_anneal_s2_v1",
@@ -66,9 +69,31 @@ for _name, _controls, _arms in (
 ):
     EXPERIMENTS[_name] = dict(EXPERIMENTS[_controls], controls=_controls,
                               runs={arm: arm for arm in _arms})
-for _name, _anchors in (("c06sweep", ("c06gap",)), ("c06sweep2", ("c06gap2w", "c06gap2h"))):
-    EXPERIMENTS[_name] = dict(EXPERIMENTS[_anchors[0]], anchors=_anchors,
-                              runs={arm: arm for arm in repeat_spacing.GAPS})
+for _suffix, _window, _half in (("", "c06gap", "c06gap"), ("2", "c06gap2w", "c06gap2h")):
+    EXPERIMENTS["c06sweep" + _suffix] = dict(
+        EXPERIMENTS[_window], anchors={repeat_spacing.WINDOW: _window, repeat_spacing.HALF: _half},
+        runs={arm: arm for arm in repeat_spacing.GAPS})
+    EXPERIMENTS["c06late" + _suffix] = dict(
+        EXPERIMENTS[_half], anchors={repeat_spacing.HALF: _half},
+        runs={repeat_spacing.LATE: repeat_spacing.LATE})
+
+# The dated cohorts were produced outside this launcher. Only read their files.
+for _name, _control, _target, _factor in (
+    ("c01long", "r2_c01qa_20261214", "c01-qa", 2),
+    ("c05long", "r2_c05biz_20261214", "c05-business", 2),
+    ("c06dose15", "r2_c06x150_20261214", "c06-research", 1.5),
+    ("c06dose3", "r2_c06x300_20261214", "c06-research", 3),
+):
+    _arm = repeat_spacing.HALF if _factor == 2 else repeat_spacing.DOSE
+    EXPERIMENTS[_name] = dict(target=_target, factor=_factor, plan=_control, controls=_control,
+                              runs={_arm: _arm}, benchmarks=True)
+for _name, _control, _arm in (
+    ("c11long", "c11", repeat_spacing.HALF),
+    ("c11long2", "c11s2", repeat_spacing.HALF),
+    ("c06dose2", "c06", repeat_spacing.DOSE),
+):
+    EXPERIMENTS[_name] = dict(EXPERIMENTS[_control], controls=_control, runs={_arm: _arm},
+                              benchmarks=_name != "c11long")
 COMMON = dict(start=DECAY, steps=END - DECAY, window=20, gbs=256, length=4096, train_iters=55000, seed=1234,
               cache_hash="007512f27f1018a6b238f0b65cedc363")
 BENCH_ITEMS = BASE / "data/bench_items/small_train_n1000.jsonl"
@@ -112,52 +137,113 @@ def cohort_metadata(name, plan, frozen, root, previous, fork, env):
     return valid, metadata
 
 
-def spacing_metadata(name, runs, cohort, plan, valid, items):
-    """Bind the treatments to the exact old plan, fork, validation sets and benchmark items."""
-    experiment = EXPERIMENTS[name]
+def control_labels(experiment):
     control = experiment["controls"]
-    source = runs / f"r2_{control}_anneal_{plan['id'][:12]}"
-    if json.loads((source / "cohort.json").read_text()) != cohort:
-        raise ValueError(f"control cohort differs at {source}")
-    if public_validation((source / "valid_sets.tsv").read_text()).split() != valid.split():
-        raise ValueError(f"control validation sets differ at {source}")
-    if plan["duration_plan_id"] != json.loads((Path(plan["duration_plan"]) / "plan.json").read_text())["id"]:
-        raise ValueError("control duration plan changed")
-    item_hash = hashlib.sha256(items.read_bytes()).hexdigest()
-    for arm in EXPERIMENTS[control]["runs"]:
-        run = source.name + "_" + arm
-        for path in (source.parent / run / "DONE", source.parent / run / "pilot.log",
-                     source / "benchmark_small" / run / f"pilot_iter{END}" / "results.json"):
-            if not path.is_file():
-                raise FileNotFoundError(path)
+    if control in EXPERIMENTS:
+        return EXPERIMENTS[control]["runs"]
+    return ("A2", "B", "C-fresh", "C-rep")
+
+
+def check_control(source, arm, item_hash):
+    run = source.name + "_" + arm
+    for path in (source.parent / run / "DONE", source.parent / run / "pilot.log"):
+        if not path.is_file():
+            raise FileNotFoundError(path)
+    if item_hash is not None:
+        result = source / "benchmark_small" / run / f"pilot_iter{END}" / "results.json"
+        if not result.is_file():
+            raise FileNotFoundError(result)
         bench = json.loads((source / "bench" / f"{arm}.json").read_text())
         if bench["version"] != BENCH_VERSION or bench["items_sha256"] != item_hash:
             raise ValueError(f"control benchmark items differ for {run}")
-    anchors = experiment.get("anchors", ())
-    stats = repeat_spacing.audit(Path(cohort["plan"]), plan, sweep=bool(anchors))
-    if (any(v["same_step"] for arm, v in stats.items() if arm != "C-rep")
-            or not 9 <= stats[repeat_spacing.WINDOW]["median_steps"] <= 11
-            or not 2700 <= stats[repeat_spacing.HALF]["median_steps"] <= 2800):
-        raise ValueError(f"unexpected c06 spacing: {stats}")
-    metadata = dict(control_prefix=str(source), spacing=stats)
+
+
+def check_cohort(source, expected, valid):
+    if json.loads((source / "cohort.json").read_text()) != expected:
+        raise ValueError(f"control cohort differs at {source}")
+    if public_validation((source / "valid_sets.tsv").read_text()).split() != valid.split():
+        raise ValueError(f"control validation sets differ at {source}")
+
+
+def dose_reference(runs, cohort, plan, valid):
+    """All three doses read the same original target stream and the same A2 control."""
+    directory = Path(cohort["plan"])
+    reference = directory.parent / repeat_spacing.DOSE_PLAN
+    base = json.loads((reference / "plan.json").read_text())
+    expected = dict(spec("c06"), kind="anneal", duration_plan_id=plan["duration_plan_id"],
+                    repeat_tokens=plan["repeat_tokens"])
+    if (any(base.get(k) != v for k, v in expected.items()) or base.get("order_seed")
+            or map_path(base["root"]) != plan["root"]):
+        raise ValueError("incompatible 2x reference for the dose experiment")
+    if directory != reference:
+        # The 1.5x and 3x plans own separate but byte-identical copies of the validation files.
+        for filename in ("A.npy", "repeat_pieces.npy", "target.idx", "target.bin",
+                         "target_large.idx", "target_large.bin"):
+            if (directory / filename).read_bytes() != (reference / filename).read_bytes():
+                raise ValueError(f"dose reference differs at {filename}")
+    source = runs / f"r2_c06_anneal_{base['id'][:12]}"
+    check_cohort(source, dict(cohort, plan=str(reference), plan_id=base["id"]),
+                 valid.replace(str(directory) + "/", str(reference) + "/"))
+    return dict(a2_prefix=str(source), repeat_plan=str(reference), repeat_plan_id=base["id"])
+
+
+def spacing_metadata(name, runs, cohort, plan, valid, items):
+    """Bind each treatment to its original plan, fork, validation sets and benchmark items."""
+    experiment = EXPERIMENTS[name]
+    control = experiment["controls"]
+    source = runs / (f"r2_{control}_anneal_{plan['id'][:12]}" if control in EXPERIMENTS else control)
+    check_cohort(source, cohort, valid)
+    if plan["duration_plan_id"] != json.loads((Path(plan["duration_plan"]) / "plan.json").read_text())["id"]:
+        raise ValueError("control duration plan changed")
+    item_hash = hashlib.sha256(items.read_bytes()).hexdigest() if experiment.get("benchmarks") else None
+    treatments = tuple(experiment["runs"])
+    anchors = experiment.get("anchors", {})
+    metadata = dict(control_prefix=str(source))
+    if repeat_spacing.DOSE in treatments:
+        metadata.update(dose_reference(runs, cohort, plan, valid))
+    for arm in control_labels(experiment):
+        origin = Path(metadata["a2_prefix"]) if arm == "A2" and "a2_prefix" in metadata else source
+        check_control(origin, arm, item_hash)
+
+    # Older gap experiments stored both rotations even for a single-arm run.
+    sweep = repeat_spacing.WINDOW in anchors
+    arms = None
+    if repeat_spacing.LATE in treatments:
+        arms = (repeat_spacing.HALF, repeat_spacing.LATE)
+    elif repeat_spacing.DOSE in treatments or plan["target"] != "c06-research":
+        arms = treatments
+    stats = repeat_spacing.audit(Path(cohort["plan"]), plan, arms=arms, sweep=sweep)
+    for arm, record in stats.items():
+        if arm == "C-rep":
+            continue
+        median = record["median_steps"]
+        if arm == repeat_spacing.WINDOW:
+            ok = 9 <= median <= 11
+        elif arm in repeat_spacing.GAPS:
+            gap = repeat_spacing.GAPS[arm]
+            ok = abs(median - gap) <= 0.02 * gap
+        elif arm == repeat_spacing.DOSE:
+            gap = plan["steps"] / 6
+            ok = record["min_steps"] >= gap * 0.98 and record["max_steps"] <= gap * 1.02
+        else:
+            ok = 2700 <= median <= 2800
+        if not ok or record["same_step"]:
+            raise ValueError(f"unexpected spacing for {arm}: {record}")
+    metadata["spacing"] = stats
     if anchors:
-        for arm, gap in repeat_spacing.GAPS.items():
-            if abs(stats[arm]["median_steps"] - gap) > 0.02 * gap:
-                raise ValueError(f"unexpected median gap for {arm}: {stats[arm]}")
-        # The earlier jobs may still be evaluating. Bind their frozen assignments
-        # now and read the completed logs and scores only at report/collect time.
         prefixes = {}
-        for anchor in anchors:
+        for arm, anchor in anchors.items():
             path = runs / f"r2_{anchor}_anneal_{plan['id'][:12]}"
             previous = json.loads((path / "cohort.json").read_text())
             recorded = previous.pop("spacing")
             if (previous != dict(cohort, control_prefix=str(source))
                     or public_validation((path / "valid_sets.tsv").read_text()).split() != valid.split()):
                 raise ValueError(f"spacing cohort differs at {path}")
-            for arm in EXPERIMENTS[anchor]["runs"]:
-                if recorded[arm]["order_sha256"] != stats[arm]["order_sha256"]:
-                    raise ValueError(f"spacing order differs for {arm} at {path}")
-                prefixes[arm] = str(path)
+            if recorded[arm]["order_sha256"] != stats[arm]["order_sha256"]:
+                raise ValueError(f"spacing order differs for {arm} at {path}")
+            if repeat_spacing.LATE in treatments:
+                check_control(path, arm, item_hash)
+            prefixes[arm] = str(path)
         metadata["spacing_prefixes"] = prefixes
     print(json.dumps(stats, indent=2), flush=True)
     return metadata
@@ -170,9 +256,11 @@ def comparison_sources(prefix, name):
     if "controls" in experiment:
         cohort = json.loads((prefix / "cohort.json").read_text())
         source = Path(cohort["control_prefix"])
-        sources.update(dict.fromkeys(EXPERIMENTS[experiment["controls"]]["runs"], source))
+        sources.update(dict.fromkeys(control_labels(experiment), source))
+        if "a2_prefix" in cohort:
+            sources["A2"] = Path(cohort["a2_prefix"])
         if "anchors" in experiment:
-            for arm in repeat_spacing.ARMS:
+            for arm in experiment["anchors"]:
                 sources[arm] = Path(cohort["spacing_prefixes"][arm])
     sources.update(dict.fromkeys(experiment["runs"], prefix))
     return sources
@@ -257,7 +345,7 @@ def report(prefix, name="c11"):
     rerun = "A2" if "A2" in runs else None
     contrasts = ["C-rep", "B"] if "controls" in EXPERIMENTS[name] else []
     if "anchors" in EXPERIMENTS[name]:
-        contrasts.extend(repeat_spacing.ARMS)
+        contrasts.extend(EXPERIMENTS[name]["anchors"])
 
     def value(label, it, set_name):
         loss = logs[label].get(it, {}) if label else {}
@@ -304,8 +392,13 @@ def collect(prefix, name, tasks):
     means over the k tasks that are not label tasks (bench_bpb.py), the regmix bench9/choice9 objectives."""
     sources = comparison_sources(prefix, name)
     runs = list(sources)
-    collect_scores(prefix, "small", tasks, arms=runs, iterations=(END,), sources=sources)
-    rows, first, items = [], None, None
+    experiment = EXPERIMENTS[name]
+    contrasts = ()
+    if "controls" in experiment and (repeat_spacing.LATE in runs or repeat_spacing.DOSE in runs
+                                     or experiment["target"] != "c06-research"):
+        contrasts = ("B", "C-rep", *experiment.get("anchors", {}))
+    collect_scores(prefix, "small", tasks, arms=runs, iterations=(END,), sources=sources, contrasts=contrasts)
+    by_arm, items = {}, None
     for label in runs:
         bench = json.loads((sources[label] / "bench" / f"{label}.json").read_text())
         if bench["version"] != BENCH_VERSION or (items and bench["items_sha256"] != items):
@@ -319,15 +412,17 @@ def collect(prefix, name, tasks):
                   f"acc{len(choice)}": mean(scored[t]["acc"] for t in choice)}
         for task, d in scored.items():
             scores.update({f"{task}:{k}": d[k] for k in ("bpb", "choice_nll", "acc") if k in d})
-        first = first or scores
-        if scores.keys() != first.keys():
+        if by_arm and scores.keys() != by_arm[runs[0]].keys():
             raise ValueError(f"{label} has other benchmark tasks than {runs[0]}")
-        rows.extend((END, label, k, f"{v:.6f}", f"{v - first[k]:+.6f}") for k, v in scores.items())
+        by_arm[label] = scores
+    references = (runs[0], *contrasts)
     tmp = prefix / "bench.tsv.tmp"
     with tmp.open("w") as f:
         writer = csv.writer(f, delimiter="\t", lineterminator="\n")
-        writer.writerow(("iteration", "arm", "metric", "value", "minus_" + runs[0]))
-        writer.writerows(rows)
+        writer.writerow(("iteration", "arm", "metric", "value", *("minus_" + ref for ref in references)))
+        for label, scores in by_arm.items():
+            for k, v in scores.items():
+                writer.writerow((END, label, k, f"{v:.6f}", *(f"{v - by_arm[ref][k]:+.6f}" for ref in references)))
     tmp.replace(prefix / "bench.tsv")
 
 

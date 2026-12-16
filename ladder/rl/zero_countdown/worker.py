@@ -12,12 +12,17 @@ from ladder.rl.zero_countdown.data import EXCLUSIONS, prepare
 from ladder.rl.zero_countdown.report import report
 
 
-def evaluate(data, model, dest, temperature, step=None):
+def evaluation_settings(temperature, step):
     probe = step is None
     split = "probe" if probe else "test"
-    task = "countdown_" + split
     greedy = not probe or temperature == FIXED_T
     seed = 1234 if probe else 5678 + step
+    return split, greedy, seed
+
+
+def evaluate(data, model, dest, temperature, step=None):
+    split, greedy, seed = evaluation_settings(temperature, step)
+    task = "countdown_" + split
     summary = dest / "summary.json"
     if not summary.exists():
         cmd = [
@@ -53,6 +58,14 @@ def evaluate(data, model, dest, temperature, step=None):
         if not greedy:
             cmd.append("--no-greedy")
         subprocess.run(cmd, check=True)
+    check_evaluation(model, dest, temperature, step)
+
+
+def check_evaluation(model, dest, temperature, step):
+    """Validate cached completions before either evaluation or offline scoring reuses them."""
+    split, greedy, seed = evaluation_settings(temperature, step)
+    task = "countdown_" + split
+    summary = dest / "summary.json"
     meta = json.loads(summary.read_text())
     expected = dict(
         model=str(model.resolve()),
@@ -69,7 +82,7 @@ def evaluate(data, model, dest, temperature, step=None):
         if meta.get(key) != value:
             raise ValueError(f"{summary}: expected {key}={value}, got {meta.get(key)}")
     with (dest / f"{task}.jsonl").open() as stream:
-        if sum(1 for _ in stream) != (256 if probe else 512) * (SAMPLES + int(greedy)):
+        if sum(1 for _ in stream) != (256 if split == "probe" else 512) * (SAMPLES + int(greedy)):
             raise ValueError(f"Incomplete evaluation in {dest}")
 
 

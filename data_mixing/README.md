@@ -1073,3 +1073,71 @@ The latter counts distinct original target label positions seen by each validati
 midpoint (24,750), including positions seen first in an extra block. Divide by the final count
 for coverage. A single document can contribute many positions. Earlier coverage and repeat
 gaps can change together, so this sweep alone cannot isolate their causal effects.
+
+### Follow-ups to the [December 16 spacing report](report/2026-12-16/README.md)
+
+Each entry below adds one independent 8-GPU run from step 22,000 through 27,500. All reuse
+frozen plans and read existing controls in place. Run a local preview, then check the plans on
+Polaris from the repository root in the Megatron environment.
+
+```bash
+python -m data_mixing.r2_anneal --experiment c06late --dry-run
+for experiment in c06late c06late2 c11long c11long2 c01long c05long c06dose15 c06dose2 c06dose3
+do
+    python -m data_mixing.r2_anneal --experiment "$experiment" --check-spacing || break
+done
+```
+
+Omit the check flag to submit a selected experiment. The command checks the controls again in
+the CPU preparation job. Each training job has its own report and, wherever the baseline has
+benchmark results, its own evaluation. All rows use the same model seed. Order 2 permutes
+only the input stream.
+
+| Priority | Experiment | Treatment | Median gap | 5th–95th percentiles |
+|---|---|---|---:|---:|
+| P0 | `c06late` | Research, change late copies only | 2,752 | 1,376–4,129 |
+| P0 | `c06late2` | Same, order 2 | 2,750 | 1,374–4,128 |
+| P1 | `c11long` | Code, half-phase | 2,712 | 2,680–2,748 |
+| P1 | `c11long2` | Same, order 2 | 2,755 | 2,720–2,789 |
+| P1 | `c01long` | QA, half-phase | 2,762 | 2,732–2,770 |
+| P1 | `c05long` | Business, half-phase | 2,745 | 2,740–2,751 |
+| P2 | `c06dose15` | Research, 1.5× | 915 | 910–919 |
+| P2 | `c06dose2` | Research, 2× | 915 | 910–919 |
+| P2 | `c06dose3` | Research, 3× | 917 | 910–923 |
+
+The table describes the schedules measured on the frozen orders. A gap counts optimizer steps
+between chronologically consecutive appearances of an original target label position. Three
+appearances contribute two gaps. The audit splits intervals at each block boundary, accounts for
+the one-token lookahead and any buffer wrap, and records coverage and the order hash in
+`cohort.json`. All nine treatments have zero same-step repeats.
+
+**P0.** `C-rep-late` starts with the exact `C-rep-half` permutation. Keep the first 85,677 extra
+slots fixed and rotate the last 85,677 left by 42,838 blocks. The audit checks every moved block's
+last original label against both destinations. Both must come strictly after the original, so
+each label's first step is unchanged. The average gap also stays fixed. This tests the timing
+of second exposures at fixed first exposures. The learning rate at the second appearance of
+an individual label can still change. Use the same-order `C-rep-half` as the primary comparison.
+
+**P1.** Compare the same-order `C-rep-half` against `C-rep` and B. The original code cohort
+has validation losses only. Use `c11long2` for the paired code benchmarks. QA block rounding
+wraps 1,841 labels into an additional copy. Moving the rotation cut by one block to the nearest
+step boundary separates the two extra copies of these labels by one step. Their positions and
+multiplicities in the repeat buffer are unchanged.
+
+**P2.** Three appearances cannot each be half a phase apart. Use six equal groups of the 171,354
+blocks from the original 2× `extra_rep.npy` for all doses. At 2×, exchange adjacent sixths.
+At 1.5×, select every other source block across the full stream and use the same exchange.
+At 3×, divide each half into thirds and interleave copies from both other thirds. All consecutive
+gaps are between 907 and 926 steps across the three schedules. Each dose retains its own
+replacement slots and per-step target counts. The launcher verifies that A, the repeat source
+pieces and the target validation files match the 2× plan before reusing its A2 and buffer.
+
+Compare the three new `C-rep-sixth` results relative to A2 and to each dose's B. The old 1.5×
+buffer covered only the first half of the target stream. The old 3× buffer cycled at the token
+boundary, while the new schedule repeats complete 2× blocks twice. These differences affect
+which positions repeat and their context. Comparisons with the old `C-rep` at those two doses
+therefore include changes beyond timing.
+
+Read `target_large`, `all` and the available non-target sets from `anneal.tsv`. New paired
+benchmark tables include differences from A2, B and C-rep. For P0 use `minus_C-rep-half` in
+`anneal.tsv` and `bench.tsv`, and `delta_vs_C-rep-half` in `benchmark_small/scores.tsv`.

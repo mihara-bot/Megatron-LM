@@ -100,7 +100,87 @@ def test_sweep_keeps_full_windows_at_both_ends_and_counts_first_exposures(tmp_pa
         repeat_spacing.gap_stats(order, plan, [1] * steps, detailed=True)
 
 
-@pytest.mark.parametrize("experiment,selected", [("c06gap", "C-rep-half"), ("c06sweep2", "C-rep-gap1000")])
+def _dose_fixture(root, factor):
+    # Twelve steps with two natural labels per step plus the skipped input token at step zero.
+    path = root / (repeat_spacing.DOSE_PLAN if factor == 2 else f"dose{factor}")
+    path.mkdir()
+    slots = [int(factor - 1) if factor != 1.5 else i % 2 for i in range(12)]
+    plan = dict(version=2, kind="anneal", factor=factor, target="c06-research", start=4, steps=12,
+                gbs=4, length=2, extra_target_blocks=sum(slots), repeat_tokens=25, cache_hash="example",
+                arms={"C-rep": {"order": "C", "extra": "extra_rep"}})
+    (path / "plan.json").write_text(json.dumps(plan))
+    order = np.arange(16, 64)
+    np.save(path / "A.npy", order)
+    mask = (np.arange(4) < np.array(slots)[:, None]).ravel()
+    order[mask] = -1 - np.arange(sum(slots))
+    np.save(path / "C.npy", order)
+    np.save(path / "extra_rep.npy", np.arange(2 * sum(slots) + 1) % 25)
+    with (path / "exposure.tsv").open("w") as f:
+        print("A_tokens\tC-rep_tokens", file=f)
+        for i, n in enumerate(slots):
+            labels = 3 if i == 0 else 2
+            print(labels, labels + 2 * n, sep="\t", file=f)
+    return path, plan
+
+
+def test_late_replay_preserves_individual_first_steps_and_mean(tmp_path):
+    path, plan = _dose_fixture(tmp_path, 2)
+    half, late = repeat_spacing.HALF, repeat_spacing.LATE
+    stats = repeat_spacing.audit(path, plan, arms=(half, late))
+    assert stats[half]["mean_steps"] == stats[late]["mean_steps"] == 6
+    assert (stats[late]["p05_steps"], stats[late]["p95_steps"]) == (3, 9)
+    base = SimpleNamespace(unique_description_hash="example", index_split="train")
+    old, new = (PilotDataset(base, path, name).order for name in (half, late))
+    assert np.array_equal(old[:24], new[:24])
+    assert new[24::4].tolist() == [-4, -5, -6, -1, -2, -3]
+    for label in range(12):
+        before, after = (np.flatnonzero(order == -1 - label)[0] // 4 for order in (old, new))
+        assert min(label, before) == min(label, after)
+    with pytest.raises(ValueError, match="strictly after"):
+        repeat_spacing.check_late(old, new, plan, [0] * 6 + [5] * 5 + [0])
+
+
+def test_doses_read_common_blocks_and_measure_both_successive_gaps(tmp_path):
+    arm = repeat_spacing.DOSE
+    base = SimpleNamespace(unique_description_hash="example", index_split="train")
+    for factor in (2, 1.5, 3):
+        path, plan = _dose_fixture(tmp_path, factor)
+        profile = repeat_spacing.audit(path, plan, arms=(arm,))[arm]
+        assert profile["labels"] == 24 * (factor - 1)
+        assert profile["min_steps"] == profile["max_steps"] == 2
+        first = PilotDataset(base, path, arm)
+        resumed = PilotDataset(base, path, arm)
+        assert np.array_equal(first.order, resumed.order)
+        visits = {label: [(label - 1) // 2] for label in range(1, 25)}
+        for slot in np.flatnonzero(first.order < 0):
+            for token in resumed[resumed.start + int(slot)]["labels"].tolist():
+                visits[token].append(int(slot) // 4)
+        for label, times in visits.items():
+            assert len(times) == (1 + ((label - 1) // 2) % 2 if factor == 1.5 else factor)
+            times.sort()
+            assert all(b - a == 2 for a, b in zip(times, times[1:]))
+        assert profile["seen_labels"]["10"] == 1 + sum(min(v) < 6 for v in visits.values())
+        with pytest.raises(ValueError, match="unsupported"):
+            repeat_spacing.rotate(first.order, dict(plan, order_seed=2), arm)
+
+
+def test_wrapped_qa_rotation_separates_the_two_extra_copies():
+    plan = dict(kind="anneal", factor=2, target="c01-qa", steps=8, gbs=4, length=2, repeat_tokens=15)
+    order = np.arange(32)
+    slots = [0, 4, 8, 12, 13, 16, 24, 28]
+    order[slots] = -1 - np.arange(8)
+    shifted = repeat_spacing.rotate(order, plan, repeat_spacing.HALF)
+    # The first and last extra block both contain original label 1.
+    assert shifted[slots].tolist() == [-6, -7, -8, -1, -2, -3, -4, -5]
+    visits = list(repeat_spacing.exposure_intervals(shifted, plan, [3, 2, 2, 2, 2, 2, 1, 1]))
+    assert (1, [0, 2, 3]) in visits
+    assert sum(n * (len(times) - 1) for n, times in visits) == 16
+
+
+@pytest.mark.parametrize("experiment,selected", [
+    ("c06gap", "C-rep-half"), ("c06sweep2", "C-rep-gap1000"),
+    ("c06late2", "C-rep-late"), ("c06dose15", "C-rep-sixth"),
+])
 def test_spacing_pairs_old_controls_without_retraining_or_rewriting(tmp_path, monkeypatch, experiment, selected):
     old, new, parent = [tmp_path / k for k in ("old", "new", "duration")]
     for path in (old, new, parent):
@@ -112,14 +192,25 @@ def test_spacing_pairs_old_controls_without_retraining_or_rewriting(tmp_path, mo
     if experiment == "c06gap":
         controls["C-fresh"] = 40
         treatments = {"C-rep-window": 45, "C-rep-half": 43}
+    elif experiment == "c06dose15":
+        a2 = tmp_path / "shared"
+        a2.mkdir()
+        cohort["a2_prefix"] = str(a2)
+        sources[a2] = {"A2": controls.pop("A2")}
+        controls["C-fresh"] = 40
+        treatments = {selected: 43}
     else:
         cohort["spacing_prefixes"] = {}
         for arm, score in [("C-rep-window", 45), ("C-rep-half", 42)]:
+            if experiment == "c06late2" and arm == "C-rep-window":
+                continue
             path = tmp_path / arm
             path.mkdir()
             cohort["spacing_prefixes"][arm] = str(path)
             sources[path] = {arm: score}
         treatments = {"C-rep-gap100": 46, "C-rep-gap500": 44, "C-rep-gap1000": 43}
+        if experiment == "c06late2":
+            treatments = {selected: 43}
     sources[new] = treatments
     (new / "cohort.json").write_text(json.dumps(cohort))
     (tmp_path / "duration_A").mkdir()
@@ -133,7 +224,7 @@ def test_spacing_pairs_old_controls_without_retraining_or_rewriting(tmp_path, mo
     assert [j[2]["PILOT_ARM"] for j in jobs[:-2]] == list(treatments)
     assert all(j[3] is None for j in jobs[:-2])
     assert jobs[-1][1][-len(treatments):] == list(treatments)
-    assert jobs[-1][3] == jobs[-2][3] == ("1:2" if experiment == "c06gap" else "1:2:3")
+    assert jobs[-1][3] == jobs[-2][3] == ":".join(str(i + 1) for i in range(len(treatments)))
     for prefix, values in sources.items():
         (prefix / "bench").mkdir()
         for arm, value in values.items():
@@ -161,6 +252,8 @@ def test_spacing_pairs_old_controls_without_retraining_or_rewriting(tmp_path, mo
         assert {r["arm"] for r in rows} == {arm for values in sources.values() for arm in values}
         row = next(r for r in rows if r["arm"] == selected)
         assert float(row[column]) == pytest.approx(-0.07)
+        if experiment == "c06late2":
+            assert float(row[column.replace("A2", "C-rep-half")]) == pytest.approx(0.01)
         if filename == "anneal.tsv":
             assert float(row["minus_C-rep"]) == pytest.approx(-0.04)
             assert float(row["minus_B"]) == pytest.approx(-0.03)

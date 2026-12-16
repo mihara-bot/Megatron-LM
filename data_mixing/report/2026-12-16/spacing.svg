@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="605" viewBox="0 0 1100 605" role="img" aria-labelledby="title desc">
+<title id="title">重复组相对加权组的损失变化</title><desc id="desc">研究类两倍实验中，目标损失在100步档首次优于加权，全量损失直到半阶段档才优于加权。各点为两种数据顺序均值。</desc>
+<rect width="1100" height="605" rx="15" fill="#f6f8fb"/>
+<g font-family="Arial, PingFang SC, Microsoft YaHei, sans-serif">
+<text x="38" y="48" font-size="28" font-weight="700" fill="#152d46" text-anchor="start">研究类数据翻倍，间隔多长才能超过加权？</text>
+<text x="38" y="82" font-size="17" font-weight="400" fill="#4b6076" text-anchor="start">第 27,500 步  ·  两种数据顺序取均值  ·  损失差以 0.001 nats/token 为单位</text>
+<text x="1054" y="47" font-size="16" font-weight="600" fill="#4b6076" text-anchor="end">R2    /    TPP50    /    c06</text>
+<path d="M780,76 L804,76" stroke="#086b76" stroke-width="3"/>
+<text x="814" y="82" font-size="17" font-weight="600" fill="#086b76" text-anchor="start">研究类目标</text>
+<path d="M950,76 L974,76" stroke="#ad4b17" stroke-width="3"/>
+<text x="984" y="82" font-size="17" font-weight="600" fill="#ad4b17" text-anchor="start">全量</text>
+<rect x="91" y="277" width="932" height="232" fill="#e9f3ef"/>
+<path d="M91,161 L1023,161" stroke="#cfdce4" stroke-width="1"/>
+<text x="73" y="167" font-size="16" font-weight="400" fill="#233a53" text-anchor="end">+4</text>
+<path d="M91,219 L1023,219" stroke="#cfdce4" stroke-width="1"/>
+<text x="73" y="225" font-size="16" font-weight="400" fill="#233a53" text-anchor="end">+2</text>
+<path d="M91,277 L1023,277" stroke="#65798c" stroke-width="1.9"/>
+<text x="73" y="283" font-size="16" font-weight="600" fill="#233a53" text-anchor="end">0</text>
+<path d="M91,335 L1023,335" stroke="#cfdce4" stroke-width="1"/>
+<text x="73" y="341" font-size="16" font-weight="400" fill="#233a53" text-anchor="end">−2</text>
+<path d="M91,393 L1023,393" stroke="#cfdce4" stroke-width="1"/>
+<text x="73" y="399" font-size="16" font-weight="400" fill="#233a53" text-anchor="end">−4</text>
+<path d="M91,451 L1023,451" stroke="#cfdce4" stroke-width="1"/>
+<text x="73" y="457" font-size="16" font-weight="400" fill="#233a53" text-anchor="end">−6</text>
+<path d="M91,509 L1023,509" stroke="#cfdce4" stroke-width="1"/>
+<text x="73" y="515" font-size="16" font-weight="400" fill="#233a53" text-anchor="end">−8</text>
+<text x="102" y="299" font-size="15" font-weight="600" fill="#347058" text-anchor="start">低于加权</text>
+<text x="1011" y="266" font-size="15" font-weight="600" fill="#233a53" text-anchor="end">加权基准</text>
+<text x="131" y="543" font-size="19" font-weight="600" fill="#233a53" text-anchor="middle">原重复</text>
+<text x="299" y="543" font-size="19" font-weight="600" fill="#233a53" text-anchor="middle">10</text>
+<text x="467" y="543" font-size="19" font-weight="600" fill="#233a53" text-anchor="middle">100</text>
+<text x="635" y="543" font-size="19" font-weight="600" fill="#233a53" text-anchor="middle">500</text>
+<text x="803" y="543" font-size="19" font-weight="600" fill="#233a53" text-anchor="middle">1,000</text>
+<text x="971" y="543" font-size="19" font-weight="600" fill="#233a53" text-anchor="middle">约 2,750</text>
+<polyline fill="none" stroke="#086b76" points="131,205.964 299,253.786 467,320.268 635,380.385 803,402.28 971,473.721" stroke-width="3.3" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="131" cy="205.964" r="6.3" stroke="#ffffff" stroke-width="2" fill="#086b76"/>
+<text x="131" y="231.964" font-size="17" font-weight="700" fill="#086b76" text-anchor="middle">+2.450</text>
+<circle cx="299" cy="253.786" r="6.3" stroke="#ffffff" stroke-width="2" fill="#086b76"/>
+<text x="299" y="239.786" font-size="17" font-weight="700" fill="#086b76" text-anchor="middle">+0.801</text>
+<circle cx="467" cy="320.268" r="13" fill="#086b76" fill-opacity=".14"/>
+<circle cx="467" cy="320.268" r="6.3" stroke="#ffffff" stroke-width="2" fill="#086b76"/>
+<text x="467" y="346.268" font-size="17" font-weight="700" fill="#086b76" text-anchor="middle">−1.492</text>
+<circle cx="635" cy="380.385" r="6.3" stroke="#ffffff" stroke-width="2" fill="#086b76"/>
+<text x="635" y="406.385" font-size="17" font-weight="700" fill="#086b76" text-anchor="middle">−3.565</text>
+<circle cx="803" cy="402.28" r="6.3" stroke="#ffffff" stroke-width="2" fill="#086b76"/>
+<text x="803" y="428.28" font-size="17" font-weight="700" fill="#086b76" text-anchor="middle">−4.320</text>
+<circle cx="971" cy="473.721" r="6.3" stroke="#ffffff" stroke-width="2" fill="#086b76"/>
+<text x="971" y="499.721" font-size="17" font-weight="700" fill="#086b76" text-anchor="middle">−6.784</text>
+<polyline fill="none" stroke="#ad4b17" points="131,158.738 299,140.627 467,163.102 635,233.007 803,269.547 971,339.394" stroke-width="3.3" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="131" cy="158.738" r="6.3" stroke="#ffffff" stroke-width="2" fill="#ad4b17"/>
+<text x="131" y="144.738" font-size="17" font-weight="700" fill="#ad4b17" text-anchor="middle">+4.078</text>
+<circle cx="299" cy="140.627" r="6.3" stroke="#ffffff" stroke-width="2" fill="#ad4b17"/>
+<text x="299" y="126.62700000000001" font-size="17" font-weight="700" fill="#ad4b17" text-anchor="middle">+4.703</text>
+<circle cx="467" cy="163.102" r="6.3" stroke="#ffffff" stroke-width="2" fill="#ad4b17"/>
+<text x="467" y="149.102" font-size="17" font-weight="700" fill="#ad4b17" text-anchor="middle">+3.928</text>
+<circle cx="635" cy="233.007" r="6.3" stroke="#ffffff" stroke-width="2" fill="#ad4b17"/>
+<text x="635" y="219.007" font-size="17" font-weight="700" fill="#ad4b17" text-anchor="middle">+1.517</text>
+<circle cx="803" cy="269.547" r="6.3" stroke="#ffffff" stroke-width="2" fill="#ad4b17"/>
+<text x="803" y="255.54700000000003" font-size="17" font-weight="700" fill="#ad4b17" text-anchor="middle">+0.257</text>
+<circle cx="971" cy="339.394" r="13" fill="#ad4b17" fill-opacity=".14"/>
+<circle cx="971" cy="339.394" r="6.3" stroke="#ffffff" stroke-width="2" fill="#ad4b17"/>
+<text x="971" y="325.394" font-size="17" font-weight="700" fill="#ad4b17" text-anchor="middle">−2.152</text>
+<text x="550" y="582" font-size="17" font-weight="400" fill="#4b6076" text-anchor="middle">重复间隔档位（步）  ·  横轴按档位等距排列  ·  负值表示优于加权</text>
+</g></svg>

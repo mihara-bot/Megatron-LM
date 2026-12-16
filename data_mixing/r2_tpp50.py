@@ -74,12 +74,14 @@ def launch(plan, prefix, parent, env, queue, dry=False):
         after = submit(prefix.name + "_" + suite, cmd, evaluation, env, queue, ledger, after, dry)
 
 
-def collect(prefix, suite, tasks, arms=("A", "C-short", "C-long"), iterations=(DECAY, END), sources=None):
-    """Check the full harness runs of every arm and iteration and publish scores paired with the first arm."""
+def collect(prefix, suite, tasks, arms=("A", "C-short", "C-long"), iterations=(DECAY, END), sources=None,
+            contrasts=()):
+    """Check the harness runs and pair each score with the first arm and optional controls."""
     root = prefix / ("benchmark_" + suite)
+    references = (arms[0], *contrasts)
     results = []
     for it in iterations:
-        baseline = {}
+        by_arm = {}
         for arm in arms:
             source = sources[arm] if sources else prefix
             path = source / ("benchmark_" + suite) / (source.name + "_" + arm) / f"pilot_iter{it}" / "results.json"
@@ -99,16 +101,18 @@ def collect(prefix, suite, tasks, arms=("A", "C-short", "C-long"), iterations=(D
             if suite == "small":
                 scores["macro_average_12"] = ("equal_task_weight", sum(v[1] for v in scores.values()),
                                               mean(v[2] for v in scores.values()))
-            if arm == arms[0]:
-                baseline = scores
+            by_arm[arm] = scores
+        for arm, scores in by_arm.items():
             for task, (metric, n, score) in scores.items():
-                if (metric, n) != baseline[task][:2]:
+                if (metric, n) != by_arm[arms[0]][task][:2]:
                     raise ValueError(f"different metric or sample count for {arm} {task}")
-                results.append((it, arm, task, metric, n, score, score - baseline[task][2]))
+                results.append((it, arm, task, metric, n, score,
+                                *(score - by_arm[ref][task][2] for ref in references)))
     tmp = root / "scores.tsv.tmp"
     with tmp.open("w") as f:
         writer = csv.writer(f, delimiter="\t", lineterminator="\n")
-        writer.writerow(("iteration", "arm", "task", "metric", "n", "score", "delta_vs_" + arms[0]))
+        writer.writerow(("iteration", "arm", "task", "metric", "n", "score",
+                         *("delta_vs_" + ref for ref in references)))
         writer.writerows(results)
     tmp.replace(root / "scores.tsv")
 

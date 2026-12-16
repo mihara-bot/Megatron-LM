@@ -4,6 +4,60 @@ Measure whether the pretraining margin affects how often GRPO reproduces a known
 expression or discovers a new one. Compare Llama3 R2 SFN d0, Forward 0.02/0.05 and Reverse
 0.02/0.05 at TPP50 step 27,500. All arms train directly from pretraining with RL margin 0.
 
+## Balanced multiply-add diagnostic
+
+Does the policy select `a*b+c` according to the requested target? In the original test,
+all 12 pairs where this formula solves one target put that solution on the larger
+target. The new test reverses that association within each of 128 blocks. Each block
+has two triples with matching digit widths and the same two targets. The formula
+solves the larger target on one triple and the smaller target on the other. Each
+prompt shows one triple and one target. All 512 problems have a unique solution.
+Targets range from 39 to 96. The triples exclude the two official tests and all
+train, probe and test splits from v1 and contrastive.
+
+Run from the repository root. The first command previews the graph. The second
+submits the evaluation on Polaris.
+
+```bash
+python -m ladder.rl.run_zero_countdown_diagnostic
+python -m ladder.rl.run_zero_countdown_diagnostic --submit
+```
+
+By default each of `d0 f005 r005` uses one GPU to evaluate two existing HF exports
+in sequence, first TPP50 step 27,500 (RL step 0), then `contrastive-500` step 500.
+CPU jobs prepare the data and aggregate the scores. Each question gets one greedy
+answer and 64 samples at T=0.7, top-p=1. This workflow performs no training or export.
+Use `--source-runs` for another directory containing `<arm>/hf/iter_500`. Use a new
+`--name` when changing inputs, or `--submit --retry-failed` to retry the same study.
+
+The default study is `logs/zero_countdown_diagnostic/contrastive-500/`. It records the
+inputs in `study.json`, job IDs in `jobs.tsv` and completions under `answers/<arm>/s<step>/`.
+To regenerate only the frozen questions on CPU with local copies of the official sets, run
+
+```bash
+python -m ladder.rl.zero_countdown.diagnostic prepare --study /tmp/countdown-diagnostic \
+    --exclude "$HOME/data/countdown/test_tinyzero_1024.jsonl" "$HOME/data/countdown/test_multi_1024.jsonl"
+```
+
+For each triple, subtract the rate of producing the formula's solution when asked
+for the other target from the rate when asked for the formula's target. The strict
+verifier counts equivalent expressions. `larger` and `smaller` group these differences
+by the rank of the formula's target. For each rank, `_on_target` and `_off_target`
+give the two rates separately. The mean of the two differences, `balanced`, cancels any selection
+rule based only on target value. Inspect both directions alongside `greedy_balanced`
+and overall `pass1`. A positive balance alone cannot establish general exploitation
+or exploration of a second solution.
+
+`results/blocks.csv` contains fractions by block. `results/summary.csv` reports
+percentage points with paired 95% intervals over blocks. These intervals reflect
+variation across problems within one training seed. `change` is step 500 minus
+step 0, and `change_vs` subtracts the control arm's change from the named arm's change.
+To rescore the saved answers on CPU, run
+
+```bash
+python -m ladder.rl.zero_countdown.diagnostic report --study logs/zero_countdown_diagnostic/contrastive-500
+```
+
 ## Paired-target experiment
 
 The December 15 models reached 26/256 greedy on the probe. Exactly 26 questions allow

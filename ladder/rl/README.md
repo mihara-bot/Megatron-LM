@@ -8,6 +8,9 @@ The [experiment guide](zero_countdown/README.md) covers both designs, the Decemb
 reproduction (`--design v1`), and scoring repeated versus newly discovered solutions.
 All five runs use the two-example Countdown prompt, no SFT, and zero RL margin.
 
+Use the [balanced multiply-add diagnostic](zero_countdown/README.md#balanced-multiply-add-diagnostic)
+to evaluate the existing step 0 and 500 HF checkpoints on 512 new questions.
+
 ## Qwen3 R2 replication on Polaris
 
 From the repository root, `python -m ladder.rl.run_qwen3_r2` prints the dependency graph.
