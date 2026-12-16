@@ -10,7 +10,7 @@ from itertools import combinations, permutations
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from ladder.rl.zero_countdown import FIXED_T, SAMPLES
+from ladder.rl.zero_countdown import FIXED_T, REVERSE_ARMS, SAMPLES
 from ladder.rl.zero_countdown.data import RESERVED, build_splits, official_keys, write_eval_split
 from ladder.rl.zero_countdown.metrics import partners, read_samples
 from ladder.rl.zero_countdown.report import PAIRS, paired
@@ -114,7 +114,7 @@ def balanced_problems(excluded, blocks=BLOCKS, max_number=64, max_target=96):
     return rows
 
 
-def prepare(output, exclusions, *, paired_splits=None):
+def prepare(output, exclusions, *, paired_splits=None, three_numbers=False):
     if (output / "test.jsonl").exists():
         load_test(output)
     excluded = exclude_triples(exclusions, paired_splits)
@@ -123,7 +123,7 @@ def prepare(output, exclusions, *, paired_splits=None):
     output.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output) as tmp:
         staging = Path(tmp)
-        write_eval_split(staging, "test", rows)
+        write_eval_split(staging, "test", rows, three_numbers=three_numbers)
         load_test(staging)
         for name in ("test.jsonl", "test.yaml"):
             (staging / name).replace(output / name)
@@ -187,6 +187,7 @@ def block_scores(docs, rows, *, decompose=False):
             on = (result["larger_on_target"] + result["smaller_on_target"]) / 2
             off = (result["larger_off_target"] + result["smaller_off_target"]) / 2
             result.update(
+                valid1=sum(rows[i]["valid1"] for i in (hi, lo, lo2, hi2)) / 4,
                 on_target=on,
                 off_target=off,
                 formula_frequency_part=(on + off) / 4,
@@ -238,11 +239,17 @@ def summarize(scores, step=500):
                 )
 
 
-def report(study, models):
+def report(study, models, *, temperature=FIXED_T, control=None, output=None):
     """Regrade stored samples and retain pairings across arms and checkpoints."""
     from ladder.rl.zero_countdown.worker import check_evaluation
 
     docs = load_test(study / "data")
+    sources = {a: study / "answers" / a for a in models}
+    if control is not None:
+        load_test(control / "data")
+        ref = json.loads((control / "study.json").read_text())
+        models = {**models, "r005_control": ref["models"]["r005"]}
+        sources["r005_control"] = control / "answers/r005"
     steps = sorted(map(int, next(iter(models.values()))))
     if len(steps) < 2 or steps[0] != 0:
         raise ValueError("Expected base and at least one RL checkpoint")
@@ -253,8 +260,8 @@ def report(study, models):
             raise ValueError(f"Checkpoint schedule mismatch for {arm}")
         scores[arm] = {}
         for step in steps:
-            dest = study / "answers" / arm / f"s{step}"
-            check_evaluation(Path(checkpoints[str(step)]), dest, FIXED_T, step)
+            dest = sources[arm] / f"s{step}"
+            check_evaluation(Path(checkpoints[str(step)]), dest, temperature, step)
             draws = read_samples(dest / "countdown_test.jsonl", docs, "countdown_test", True)
             values = block_scores(docs, [d.metrics for d in draws], decompose=len(steps) > 2)
             scores[arm][step] = values
@@ -270,7 +277,7 @@ def report(study, models):
                     continue
                 row = dict(step=0 if base else step, **row)
             summary.append(row)
-    output = study / "results"
+    output = output or study / "results"
     output.mkdir(parents=True, exist_ok=True)
     write_table(output / "blocks.csv", detail)
     write_table(output / "summary.csv", summary)
@@ -291,21 +298,23 @@ def main(argv=None):
     if args.action == "prepare" and args.exclude:
         return prepare(data, args.exclude)
     settings = json.loads((args.study / "study.json").read_text())
-    expected = dict(test_sha256=TEST_SHA256, samples=SAMPLES, temperature=FIXED_T)
+    three_numbers = settings.get("three_numbers", False)
+    temperature = REVERSE_ARMS["r005_3num"].temperature if three_numbers else FIXED_T
+    expected = dict(test_sha256=TEST_SHA256, samples=SAMPLES, temperature=temperature)
     for key, value in expected.items():
         if settings.get(key) != value:
             parser.error(f"Expected {key}={value} in {args.study / 'study.json'}")
     if args.action == "prepare":
-        return prepare(data, [Path(p) for p in settings["exclusions"]])
+        return prepare(data, [Path(p) for p in settings["exclusions"]], three_numbers=three_numbers)
     if args.action == "report":
-        return report(args.study, settings["models"])
+        return report(args.study, settings["models"], temperature=temperature)
     if args.arm not in settings["models"]:
         parser.error("Select an arm in the study with --arm")
     load_test(data)
     for step in sorted(map(int, settings["models"][args.arm])):
         model = Path(settings["models"][args.arm][str(step)])
         dest = args.study / "answers" / args.arm / f"s{step}"
-        evaluate(data, model, dest, FIXED_T, step)
+        evaluate(data, model, dest, temperature, step)
 
 
 if __name__ == "__main__":

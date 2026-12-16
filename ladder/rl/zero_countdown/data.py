@@ -19,8 +19,24 @@ EXCLUSIONS = ("test_tinyzero_1024.jsonl", "test_multi_1024.jsonl")
 RESERVED = {(3, 5, 7), (2, 3, 6)}
 
 
-def task_template():
-    return yaml.safe_load(Path(CONFIG).read_text())["tasks"]["countdown"]
+def task_template(*, three_numbers=False):
+    """Keep the original first example and replace only the four-number demonstration."""
+    task = yaml.safe_load(Path(CONFIG).read_text())["tasks"]["countdown"]
+    if three_numbers:
+        marker = "\n\nProblem:\n"
+        intro, first, second, query = task["prompt_template"].split(marker)
+        if "[8, 3, 6, 2]" not in second:
+            raise ValueError("Expected the original four-number Countdown demonstration")
+        # Both example triples are already excluded by RESERVED. Keep a failed attempt.
+        example = (
+            task["problem_template"].replace("{nums}", "[6, 3, 2]").replace("{target}", "24")
+            + "\n\nSolution:\nWe need to combine 6, 3 and 2, each exactly once, to get 24.\n"
+            "Trying 6 * 3 = 18 and 18 + 2 = 20 misses the target, so that does not work.\n"
+            "Instead, 6 + 2 = 8 and 8 * 3 = 24. So (6 + 2) * 3 = 24, "
+            "and every number is used once.\n\nThe final equation is \\boxed{(6 + 2) * 3}."
+        )
+        task["prompt_template"] = marker.join((intro, first, example, query))
+    return task
 
 
 def candidates(held, reserved, max_number, max_target):
@@ -160,11 +176,11 @@ def build_splits(held, design, *, epochs=4):
     return train, probe, test
 
 
-def write_eval_split(output, name, rows):
+def write_eval_split(output, name, rows, *, three_numbers=False):
     """Write problems and the corresponding few-shot vLLM evaluation config."""
     output.mkdir(parents=True, exist_ok=True)
     (output / f"{name}.jsonl").write_text("".join(json.dumps(d) + "\n" for d in rows))
-    task = task_template()
+    task = task_template(three_numbers=three_numbers)
     task.update(
         path="{data_root}/" + name + ".jsonl",
         expected_size=len(rows),

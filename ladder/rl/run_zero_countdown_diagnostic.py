@@ -8,7 +8,7 @@ from pathlib import Path
 
 from ladder.margin.run_r2_margin_matrix import submit_jobs
 from ladder.rl import run_zero_rl as pilot
-from ladder.rl.zero_countdown import ARMS, FIXED_T, LONG_ARMS, SAMPLES
+from ladder.rl.zero_countdown import ARMS, FIXED_T, LONG_ARMS, SAMPLES, pretrain_key
 from ladder.rl.zero_countdown.data import EXCLUSIONS
 from ladder.rl.zero_countdown.diagnostic import TEST_SHA256
 
@@ -33,7 +33,7 @@ def study_settings(arms, out_root, source_runs, data_root, steps=(0, 500)):
             str(step): (
                 str(source_runs / arm / "hf" / f"iter_{step}")
                 if step
-                else pilot.start(ARMS[arm], out_root)["BASE_MODEL"]
+                else pilot.start(pretrain_key(arm), out_root)["BASE_MODEL"]
             )
             for step in steps
         }

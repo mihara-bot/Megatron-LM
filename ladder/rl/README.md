@@ -2,6 +2,10 @@
 
 ## Countdown Zero-RL from R2 SFN pretraining
 
+`python -m ladder.rl.run_zero_countdown --reverse` previews the three
+[Reverse experiments](zero_countdown/README.md#reverse-experiments) for 4,000 steps each.
+Add `--submit` to run them on Polaris. The existing Reverse 0.05 control can be reused offline.
+
 `python -m ladder.rl.run_zero_countdown --long` previews a fresh 2,000-step comparison of
 d0, Forward 0.05 and Reverse 0.05. Add `--submit` to launch on Polaris. The
 [long-run guide](zero_countdown/README.md#three-arm-long-run) covers the 4,000-step

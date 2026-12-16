@@ -15,8 +15,10 @@ from ladder.rl.zero_countdown import (
     GROUP_SIZE,
     LONG_ARMS,
     PROMPTS,
+    REVERSE_ARMS,
     SAMPLES,
     STEPS,
+    reverse_settings,
 )
 from ladder.rl.zero_countdown.metrics import read_samples, target_control
 from ladder.rl.zero_countdown.pairs import family
@@ -29,6 +31,10 @@ PAIRS = (
     ("r002", "d0"),
     ("f005", "r005"),
     ("f002", "r002"),
+    ("r005_3num", "r002"),
+    ("r005_valid", "r002"),
+    ("r005_valid", "r005_3num"),
+    *((arm, "r005_control") for arm in REVERSE_ARMS),
 )
 HALF = SAMPLES // 2
 
@@ -87,6 +93,8 @@ def question(draw, base, anchor, doc):
             "swap1",
             "net1",
             "both_targets64",
+            "valid1",
+            "four_number_template",
             "pass1",
             "pass8",
             "pass16",
@@ -108,7 +116,7 @@ def question(draw, base, anchor, doc):
         both4096=int(len(found) > 1) if count == 2 else None,
     )
     # Use the same question at the arm's own untrained checkpoint for all gains.
-    for key in ("pass1", "pass8", "pass16", "pass64", "net1"):
+    for key in ("pass1", "pass8", "pass16", "pass64", "net1", "valid1"):
         stats[key + "_gain"] = stats[key] - base.metrics[key]
     delta = gains(anchor, base, draw, count)
     stats.update(delta)
@@ -230,7 +238,7 @@ def comparison(docs, data, temps, output, steps=STEPS):
         write_table(output / f"{name}.csv", rows)
 
 
-def visits(train, run, design="v1"):
+def visits(train, run, design="v1", *, reverse=None):
     """Use the latest trace for replayed positions when resuming from a checkpoint."""
     seen = {}
     for path in sorted(run.glob("trace-*.jsonl"), key=lambda p: p.stat().st_mtime_ns):
@@ -244,16 +252,28 @@ def visits(train, run, design="v1"):
                     raise ValueError(f"Training order mismatch at {path}, position {pos}")
                 if sol is not None and sol not in train[pos]["classes"]:
                     raise ValueError(f"Unknown solution at {path}, position {pos}")
+                partial = False
                 if design == "v1":
                     if extra:
                         raise ValueError(f"Unexpected paired trace in {path}")
                     swapped, reward = None, int(sol is not None)
                 else:
-                    swapped, reward = extra
+                    if reverse:
+                        swapped, reward, partial = extra
+                        if not isinstance(partial, bool) or (
+                            partial and (sol is not None or swapped)
+                        ):
+                            raise ValueError(
+                                f"Inconsistent validity label at {path}, position {pos}"
+                            )
+                    else:
+                        swapped, reward = extra
                     expected = int(sol is not None) - int(swapped and design == "contrastive")
+                    if partial:
+                        expected = reverse.valid_reward
                     if (swapped and sol is not None) or reward != expected:
                         raise ValueError(f"Inconsistent paired reward at {path}, position {pos}")
-                segment[pos].append((sol, swapped, reward))
+                segment[pos].append((sol, swapped, reward, partial))
         seen.update(segment)
 
     history = defaultdict(set)
@@ -263,12 +283,12 @@ def visits(train, run, design="v1"):
             raise ValueError(
                 f"{run} position {pos} has {len(records)} draws, expected {GROUP_SIZE}"
             )
-        draws, swapped, rewards = zip(*records)
+        draws, swapped, rewards, partial = zip(*records)
         pid = doc["id"]
         good, known = classes(draws), history[pid]
         hits = sum(x is not None for x in draws)
         count = len(doc["classes"])
-        yield dict(
+        row = dict(
             arm=run.name,
             epoch=1 + pos // EPOCH_SIZE,
             position=pos,
@@ -287,13 +307,23 @@ def visits(train, run, design="v1"):
             replay=sum(x in known for x in draws) if known else None,
             second=int(bool(good - known)) if len(known) == 1 and count == 2 else None,
         )
+        if reverse:
+            row.update(
+                valid=hits + sum(swapped) + sum(partial),
+                partial=sum(partial) if reverse.valid_reward else 0,
+                strict_mixed=int(
+                    len({int(s is not None) - int(w) for s, w in zip(draws, swapped)}) > 1
+                ),
+            )
+        yield row
         known.update(good)
 
 
-def traces(train, runs, output, design="v1", arms=ARMS):
+def traces(train, runs, output, design="v1", arms=ARMS, *, reverse=False):
     groups = defaultdict(list)
     for arm in arms:
-        for row in visits(train, runs / arm, design):
+        spec = REVERSE_ARMS[arm] if reverse else None
+        for row in visits(train, runs / arm, design, reverse=spec):
             groups[arm, row["epoch"]].append(row)
     epochs = []
     for (arm, epoch), rows in groups.items():
@@ -325,11 +355,35 @@ def traces(train, runs, output, design="v1", arms=ARMS):
                 second_n=len(second),
             )
         )
+        if reverse:
+            epochs[-1].update(
+                valid1=mean(r["valid"] for r in rows) / GROUP_SIZE,
+                partial=sum(r["partial"] for r in rows),
+                strict_mixed_steps=len({r["step"] for r in rows if r["strict_mixed"]}),
+            )
     write_table(output / "train_visits.csv", [r for rows in groups.values() for r in rows])
     write_table(output / "train_epochs.csv", epochs)
 
 
-def report(data_dir, runs, output, plan=None):
+def check_control(study, control):
+    """Require the same run budget, seed, original prompts, order, and r005 start."""
+    left, right = [json.loads((p / "study.json").read_text()) for p in (study, control)]
+    if (
+        left.get("reverse") != reverse_settings()
+        or right.get("design") != "contrastive"
+        or right["arms"].get("r005") != "r0.05"
+        or right["temperatures"] != [FIXED_T]
+        or any(left[k] != right[k] for k in ("seed", "steps", "samples"))
+        or left["balanced"]["models"]["r005_valid"]["0"] != right["balanced"]["models"]["r005"]["0"]
+    ):
+        raise ValueError("Expected a matching contrastive-long r005 control")
+    for name in ("data/data.json", "data/test.jsonl", "data/test.yaml", "balanced/data/test.yaml"):
+        if (study / name).read_bytes() != (control / name).read_bytes():
+            raise ValueError(f"Control study mismatch in {name}")
+    return left, right
+
+
+def report(data_dir, runs, output, plan=None, control_study=None):
     """Without a plan, score only the fixed-temperature baselines in the study."""
     docs = list(map(json.loads, (data_dir / "test.jsonl").read_text().splitlines()))
     output.mkdir(parents=True, exist_ok=True)
@@ -345,15 +399,32 @@ def report(data_dir, runs, output, plan=None):
         design = settings.get("design", "v1")
         if dataset.get("design", "v1") != design:
             raise ValueError("Countdown design does not match the plan")
-        if set(selected) not in (set(ARMS), set(LONG_ARMS)) or (
+        reverse = set(selected) == set(REVERSE_ARMS)
+        if reverse and (
+            design != "contrastive"
+            or settings.get("reverse") != reverse_settings()
+            or any(selected[a]["T"] != spec.temperature for a, spec in REVERSE_ARMS.items())
+        ):
+            raise ValueError("Invalid Reverse plan")
+        if set(selected) not in (set(ARMS), set(LONG_ARMS), set(REVERSE_ARMS)) or (
             manifest.is_file() and set(selected) != set(arms)
         ):
             raise ValueError("Incomplete or unknown arm set in Countdown plan")
         temps = {a: entry["T"] for a, entry in selected.items()}
+    folders = {a: runs / a for a in temps}
+    if control_study is not None:
+        if plan is None or not reverse:
+            raise ValueError("A control study requires a Reverse training plan")
+        study, control = check_control(data_dir.parent, control_study)
+        if steps != study["steps"] or runs.resolve() != Path(study["runs"]).resolve():
+            raise ValueError("Wrong Reverse run directory or schedule")
+        # Restrict comparisons with the existing control to the identical evaluation protocol.
+        temps = dict.fromkeys([*temps, "r005_control"], FIXED_T)
+        folders["r005_control"] = Path(control["runs"]) / "r005"
     data = {}
     for arm in temps:
         for t, step in product(sorted({FIXED_T, temps[arm]}), steps):
-            folder = runs / arm / "test" / f"s{step}" / f"T{t}"
+            folder = folders[arm] / "test" / f"s{step}" / f"T{t}"
             meta = json.loads((folder / "summary.json").read_text())
             if (meta["num_samples"], meta["temperature"], meta["seed"]) != (
                 SAMPLES,
@@ -368,10 +439,19 @@ def report(data_dir, runs, output, plan=None):
     write_table(output / "baseline.csv", controls)
     if plan is not None:
         comparison(docs, data, temps, output, steps)
+        if control_study is not None:
+            from ladder.rl.zero_countdown import diagnostic
+
+            return diagnostic.report(
+                data_dir.parent / "balanced",
+                study["balanced"]["models"],
+                control=control_study / "balanced",
+                output=output / "balanced",
+            )
         length = steps[-1] * PROMPTS
         if len(dataset["train"]) < length:
             raise ValueError("Too few training prompts for the requested checkpoints")
-        traces(dataset["train"][:length], runs, output, design, temps)
+        traces(dataset["train"][:length], runs, output, design, temps, reverse=reverse)
 
 
 if __name__ == "__main__":
@@ -379,4 +459,7 @@ if __name__ == "__main__":
     for arg in ("data-dir", "runs", "output"):
         parser.add_argument("--" + arg, type=Path, required=True)
     parser.add_argument("--plan", type=Path, help="Omit for fixed-temperature baselines only")
+    parser.add_argument(
+        "--control-study", type=Path, help="Compare Reverse with saved long-run r005 answers"
+    )
     report(**vars(parser.parse_args()))

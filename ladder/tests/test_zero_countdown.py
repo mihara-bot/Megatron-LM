@@ -17,6 +17,7 @@ from ladder.rl import run_zero_countdown as launch
 from ladder.rl.zero_countdown import (
     ARMS,
     LONG_ARMS,
+    REVERSE_ARMS,
     STEPS,
     TEMPERATURES,
     calibration,
@@ -24,6 +25,7 @@ from ladder.rl.zero_countdown import (
     data,
     metrics,
     report,
+    reverse_settings,
     worker,
 )
 from ladder.rl.zero_countdown.pairs import family, paired_training
@@ -155,6 +157,84 @@ def test_strict_regrading_and_swapped_target(tmp_path):
         metrics.read_samples(path, docs, "countdown_test", True)
 
 
+def test_validity_adds_signal_without_test_credit(tmp_path):
+    path = tmp_path / "samples.jsonl"
+    docs = problems()
+    with path.open("w") as f:
+        for i, d in enumerate(docs):
+            for j in range(64):
+                # 5 * (3 - 2) misses both targets, the other answer introduces a fourth number.
+                text = r"\boxed{5 * (3 - 2)}" if j == 0 else r"\boxed{(5+3)*(2-1)}"
+                row = dict(
+                    index=i,
+                    sample=j,
+                    task="countdown_probe",
+                    text=text,
+                    gold=countdown_gold(d["nums"], d["target"]),
+                    finish_reason="stop",
+                    token_stats=dict(n=10, nll=1),
+                )
+                f.write(json.dumps(row) + "\n")
+    for draw in metrics.read_samples(path, docs, "countdown_probe", False):
+        m = draw.metrics
+        assert m["valid1"] == 1 / 64 and m["four_number_template"] == 63 / 64
+        assert m["pass1"] == m["swap1"] == m["signed_mix8"] == 0
+        assert m["valid_mix8"] == 8 / 64
+    rows = [
+        dict(
+            arm=a,
+            T=t,
+            classes=n,
+            tokens=100,
+            hits=0,
+            solved=0,
+            entropy=0.5,
+            signed_mix8=0,
+            valid_mix8=8 / 64,
+        )
+        for a in REVERSE_ARMS
+        for t in (0.5, 0.7)
+        for n in (1, 2)
+    ]
+    selected = calibration.choose(rows, signal="signed_mix8", arms=REVERSE_ARMS, reverse=True)[
+        "arms"
+    ]
+    assert selected["r005_valid"]["mix8"] == 8 / 64
+    assert selected["r005_3num"]["T"] == 0.5 and selected["r005_3num"]["mix8"] == 0
+
+
+def test_reverse_control_requires_matching_seed_and_data(tmp_path):
+    new, old = tmp_path / "reverse", tmp_path / "control"
+    common = dict(seed=1234, design="contrastive", steps=[0, 500, 1000, 1500, 2000], samples=64)
+    for folder, arm in [(new, "r005_valid"), (old, "r005")]:
+        (folder / "data").mkdir(parents=True)
+        (folder / "balanced/data").mkdir(parents=True)
+        for name in (
+            "data/data.json",
+            "data/test.jsonl",
+            "data/test.yaml",
+            "balanced/data/test.yaml",
+        ):
+            (folder / name).write_text("same")
+        manifest = dict(
+            common,
+            arms={arm: "r0.05"},
+            temperatures=[0.7],
+            balanced=dict(models={arm: {"0": "base"}}),
+        )
+        if folder == new:
+            manifest["reverse"] = reverse_settings()
+        (folder / "study.json").write_text(json.dumps(manifest))
+    report.check_control(new, old)
+    (old / "study.json").write_text(json.dumps(dict(manifest, seed=123)))
+    with pytest.raises(ValueError, match="control"):
+        report.check_control(new, old)
+    (old / "study.json").write_text(json.dumps(manifest))
+    (old / "data/data.json").write_text("changed")
+    with pytest.raises(ValueError, match="data.json"):
+        report.check_control(new, old)
+
+
 def test_baseline_resampling_and_paired_support(tmp_path):
     docs = problems()
 
@@ -166,6 +246,8 @@ def test_baseline_resampling_and_paired_support(tmp_path):
             greedy_swap=0,
             swap1=0,
             net1=0,
+            valid1=int(code is not None),
+            four_number_template=0,
             both_targets64=0,
             box=1,
             cut=0,
@@ -268,6 +350,118 @@ def test_repeated_training_visits(tmp_path):
     trace.write_text("".join(lines[:-1]))
     with pytest.raises(ValueError, match="7 draws"):
         list(report.visits([doc] * 3, tmp_path))
+
+
+@pytest.mark.parametrize("arm", ["r002", "r005_3num", "r005_valid"])
+def test_reverse_rollouts_and_unshaped_validation(tmp_path, monkeypatch, arm):
+    pytest.importorskip("pydantic")
+    from ladder.rl import gsm8k_agent
+    from ladder.rl.zero_countdown.agent import CDZeroAgent
+
+    docs = problems()
+    path = tmp_path / "pool.json"
+    path.write_text(json.dumps(dict(train=docs, validation=docs, design="contrastive")))
+    monkeypatch.setenv("CD_REVERSE", "1")
+    monkeypatch.setenv("CD_ARM", arm)
+    monkeypatch.setenv("RL_RUN_DIR", str(tmp_path))
+    monkeypatch.setattr(gsm8k_agent, "_training_context", lambda: (None, 0, 8))
+    agent = CDZeroAgent(dataset_file=path, max_k=1)
+    prompt, gold = asyncio.run(agent.get_prompt())
+    is_three = arm == "r005_3num"
+    assert ("[6, 3, 2]" in prompt) == is_three
+    assert ("[8, 3, 6, 2]" in prompt) != is_three
+    assert "[3, 5, 7]" in prompt and prompt.count("Problem:") == 3
+    data.write_eval_split(tmp_path, "test", docs, three_numbers=is_three)
+    task = yaml.safe_load((tmp_path / "test.yaml").read_text())["tasks"]["countdown_test"]
+    problem = render_template(task["problem_template"], docs[0])
+    assert prompt == render_template(task["prompt_template"], {"problem": problem})
+    partial = r"\boxed{2 * (5 - 3)}"
+    answers = [
+        r"\boxed{2+3+5}",
+        r"\boxed{2*5+3}",
+        partial,
+        r"\boxed{5+5+3}",
+        r"\boxed{2+3+5+1}",
+        r"2+3+5 = 10 so \boxed{10}",
+        "2+3+5",
+        r"\boxed{2/(5-3-2)}",
+    ]
+    bonus = 0.1 if arm == "r005_valid" else 0
+    assert [asyncio.run(agent.get_reward(x, gold, "stop")) for x in answers] == [
+        1,
+        -1,
+        bonus,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ]
+    _, gold = asyncio.run(agent.get_prompt())
+    for x in [partial] + ["invalid"] * 7:
+        asyncio.run(agent.get_reward(x, gold, "stop"))
+    _, val = asyncio.run(agent.evaluation_prompts(1, True))[0]
+    assert asyncio.run(agent.get_reward(partial, val, "stop")) == 0
+    assert asyncio.run(agent.get_reward(answers[1], val, "stop")) == 0
+    a, b = report.visits(docs, tmp_path, "contrastive", reverse=REVERSE_ARMS[arm])
+    assert (a["hits"], a["swap_hits"], a["valid"]) == (1, 1, 3)
+    assert a["reward"] == pytest.approx(bonus / 8)
+    assert b["mixed"] == bool(bonus) and b["strict_mixed"] == 0 and b["hits"] == 0
+    assert b["partial"] == int(bool(bonus))
+    with pytest.raises(ValueError):
+        list(report.visits(docs, tmp_path, "contrastive"))
+
+
+def test_reverse_worker_and_study_isolation(tmp_path, monkeypatch):
+    monkeypatch.setattr(launch, "LOGS", tmp_path / "logs")
+    launch.main(["--reverse"])
+    assert not launch.LOGS.exists()
+    with pytest.raises(SystemExit):
+        launch.main(["--reverse", "--design", "paired"])
+    graph = {
+        n: (parents, env)
+        for n, parents, env, _ in launch.jobs(
+            tmp_path, "test", "contrastive", 4000, long_run=True, reverse=True
+        )
+    }
+    assert set(graph["report"][0]) == {"post-r002", "post-r005_3num", "post-r005_valid"}
+    assert "rev_d0.02" in graph["train-r002"][1]["INIT_CKPT"]
+    steps = list(range(0, 4001, 500))
+    runs = tmp_path / "runs"
+    arms = {a: dict(T=spec.temperature) for a, spec in REVERSE_ARMS.items()}
+    plan = dict(design="contrastive", steps=steps, reverse=reverse_settings(), arms=arms)
+    study = dict(
+        plan,
+        runs=str(runs),
+        seed=1234,
+        arms={a: s.pretrain for a, s in REVERSE_ARMS.items()},
+        balanced=launch.study_settings(arms, tmp_path, runs, tmp_path, steps),
+    )
+    (tmp_path / "study.json").write_text(json.dumps(study))
+    (tmp_path / "plan.json").write_text(json.dumps(plan))
+    calls = []
+    monkeypatch.setattr(worker.diagnostic, "load_test", lambda path: None)
+    monkeypatch.setattr(worker.subprocess, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(worker, "evaluate", lambda *args: calls.append(args))
+    for arm in arms:
+        for key, val in dict(
+            graph["post-" + arm][1], CD_STUDY=str(tmp_path), CD_RUNS=str(runs), SLURM_JOB_ID="1"
+        ).items():
+            monkeypatch.setenv(key, val)
+        calls.clear()
+        worker.main("post")
+        assert (
+            len(calls)
+            == len({c[2] for c in calls})
+            == len(steps) * (4 if arm == "r005_3num" else 2)
+        )
+        for folder, model, dest, t, step in calls:
+            assert str(model) == study["balanced"]["models"][arm][str(step)]
+            assert t == (0.5 if "three_numbers" in folder.parts else 0.7)
+    arms["r005_3num"]["T"] = 0.7
+    (tmp_path / "plan.json").write_text(json.dumps(plan))
+    with pytest.raises(ValueError, match="plan"):
+        worker.main("post")
 
 
 @pytest.mark.parametrize("design,steps,t", [("v1", 2000, 0.5), ("contrastive", 500, 0.7)])

@@ -5,9 +5,9 @@ import os
 from pathlib import Path
 
 from ladder.rl.gsm8k_agent import GSM8KEvaluationResponse, GSM8KResult, LadderGSM8KAgent
-from ladder.rl.zero_countdown import DESIGNS, MAX_NEW_TOKENS
+from ladder.rl.zero_countdown import DESIGNS, MAX_NEW_TOKENS, REVERSE_ARMS
 from ladder.rl.zero_countdown.data import task_template
-from ladder.rl.zero_countdown.metrics import partners, solution, solves_other
+from ladder.rl.zero_countdown.metrics import partners, solution, solves_other, valid_other
 from ladder.sft.eval.math_grader import countdown_gold, grade_countdown
 from ladder.sft.prepare_sft_data import render_template
 from megatron.rl.agent.api import EvaluationResponse
@@ -16,6 +16,7 @@ from megatron.rl.agent.api import EvaluationResponse
 class PairedResult(GSM8KResult):
     swapped: bool
     greedy_swapped: bool
+    valid: bool
 
 
 @EvaluationResponse.register_subclass
@@ -29,6 +30,7 @@ class PairedEvaluationResponse(GSM8KEvaluationResponse):
         metrics = super().metrics()
         metrics["net1"] = [r.reward[0] - r.swapped for r in self.results]
         metrics["greedy_net1"] = [r.greedy_reward - r.greedy_swapped for r in self.results]
+        metrics["valid1"] = [int(r.valid) for r in self.results]
         return metrics
 
 
@@ -39,11 +41,16 @@ class CDZeroAgent(LadderGSM8KAgent):
 
     def __init__(self, **kwargs) -> None:
         super().__init__(prompt="fewshot", max_new_tokens=MAX_NEW_TOKENS, **kwargs)
-        task = task_template()
+        self._reverse = (
+            REVERSE_ARMS[os.environ["CD_ARM"]] if os.getenv("CD_REVERSE") == "1" else None
+        )
+        task = task_template(three_numbers=bool(self._reverse and self._reverse.three_numbers))
         self._template = task["prompt_template"]
         self._problem = task["problem_template"]
         self._trace = None
         self._design = self._splits.get("design", "v1")
+        if self._reverse and self._design != "contrastive":
+            raise ValueError("Reverse experiments require contrastive training pairs")
         if self._design not in DESIGNS or os.getenv("CD_DESIGN", self._design) != self._design:
             raise ValueError("Countdown design does not match the dataset")
         if self._design != "v1":
@@ -79,9 +86,16 @@ class CDZeroAgent(LadderGSM8KAgent):
             return response
         other = self._twins[golden["row"]["id"]]
         result = response.results[0]
+        text = result.response[0].content
+        swapped = solves_other(text, other)
         paired = PairedResult(
             **result.model_dump(),
-            swapped=solves_other(result.response[0].content, other),
+            swapped=swapped,
+            valid=bool(
+                result.reward[0]
+                or swapped
+                or valid_other(grade_countdown(text, golden["answer"]), golden["row"], other)
+            ),
             greedy_swapped=solves_other(result.greedy_response.content, other),
         )
         return PairedEvaluationResponse(results=[paired], env_id=self.env_id)
@@ -109,6 +123,13 @@ class CDZeroAgent(LadderGSM8KAgent):
                 swapped = not reward and solves_other(response, golden["other"])
                 if swapped and self._design == "contrastive":
                     reward = -1.0
+                # Shape training only. Validation remains strict even for the validity arm.
+                if self._reverse:
+                    partial = not reward and valid_other(grade, golden["row"], golden["other"])
+                    if partial:
+                        reward = self._reverse.valid_reward
                 record.extend([swapped, reward])
+                if self._reverse:
+                    record.append(partial)
             self._trace.write(json.dumps(record) + "\n")
         return reward

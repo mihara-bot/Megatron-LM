@@ -1,5 +1,7 @@
 """Few-shot Countdown Zero-RL on the R2 SFN pretraining margin matrix."""
 
+from dataclasses import asdict, dataclass
+
 # Keep the short run names used on Polaris. Values index run_zero_rl.ARMS.
 ARMS = {"d0": "d0", "f005": "f0.05", "r005": "r0.05", "f002": "f0.02", "r002": "r0.02"}
 LONG_ARMS = ("d0", "f005", "r005")
@@ -14,6 +16,36 @@ GROUP_SIZE = 8
 EPOCH_SIZE = 8000
 EPOCH_STEPS = EPOCH_SIZE // PROMPTS
 MAX_NEW_TOKENS = 256
+
+
+@dataclass(frozen=True)
+class ReverseArm:
+    """A training condition. The primary test always uses the original prompt at FIXED_T."""
+
+    pretrain: str
+    temperature: float = FIXED_T
+    three_numbers: bool = False
+    valid_reward: float = 0.0
+
+    @property
+    def scan_temperatures(self):
+        # Cross both prompts with both temperatures on the same r005 calibration questions.
+        return (0.5, FIXED_T) if self.pretrain == "r0.05" else (FIXED_T,)
+
+
+REVERSE_ARMS = {
+    "r002": ReverseArm("r0.02"),
+    "r005_3num": ReverseArm("r0.05", temperature=0.5, three_numbers=True),
+    "r005_valid": ReverseArm("r0.05", valid_reward=0.1),
+}
+
+
+def reverse_settings():
+    return {arm: asdict(spec) for arm, spec in REVERSE_ARMS.items()}
+
+
+def pretrain_key(arm):
+    return REVERSE_ARMS[arm].pretrain if arm in REVERSE_ARMS else ARMS[arm]
 
 
 def checkpoints(design, steps, *, long_run=False):

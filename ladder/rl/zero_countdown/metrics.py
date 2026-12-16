@@ -2,6 +2,7 @@
 
 import json
 import math
+import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from statistics import mean
@@ -44,9 +45,26 @@ def solves_other(text, other):
     return solution(grade_countdown(text, gold), other) is not None
 
 
-def signed_mix(hits, swapped):
+def valid_other(grade, doc, other):
+    """A boxed, evaluable expression using exactly the inputs and hitting neither target."""
+    expr = grade["extracted"]
+    if not grade["boxed"] or grade["fallback"] or not expr or len(expr) > 200:
+        return False
+    if not re.fullmatch(r"[\d+\-*/().\s]+", expr):
+        return False
+    nums = sorted(doc["nums"])
+    if sorted(map(int, re.findall(r"\d+", expr))) != nums:
+        return False
+    try:
+        tree = parse(expr)
+        return sorted(leaves(tree)) == nums and value(tree) not in (doc["target"], other["target"])
+    except (SyntaxError, ValueError, ZeroDivisionError, OverflowError, RecursionError):
+        return False
+
+
+def signed_mix(hits, swapped, partial=0):
     """Probability that eight draws without replacement contain at least two reward values."""
-    counts = (hits, swapped, SAMPLES - hits - swapped)
+    counts = (hits, swapped, partial, SAMPLES - hits - swapped - partial)
     uniform = sum(math.comb(n, GROUP_SIZE) for n in counts)
     return 1 - uniform / math.comb(SAMPLES, GROUP_SIZE)
 
@@ -112,6 +130,9 @@ def read_samples(path, docs, task, greedy):
             swapped = False
             if code is None and grade["boxed"] and not grade["fallback"]:
                 swapped = solves_other(row["text"], docs[twins[i]])
+            partial = code is None and not swapped and valid_other(grade, docs[i], docs[twins[i]])
+            # Count the original four-number demonstration shape on three-input tasks.
+            shape = re.sub(r"\d+", "N", grade["extracted"] or "").replace(" ", "")
             stats = row.get("token_stats", {})
             groups[i][j] = (
                 code,
@@ -120,13 +141,17 @@ def read_samples(path, docs, task, greedy):
                 row["finish_reason"] == "length",
                 stats.get("n"),
                 stats.get("nll"),
+                partial,
+                shape == "(N+N)*(N-N)",
             )
 
     draws = []
     for i, group in enumerate(groups):
         if set(group) != set(range(-int(greedy), SAMPLES)):
             raise ValueError(f"Incomplete or unexpected draws for problem {i} in {path}")
-        sols, swapped, boxes, cuts, lengths, nll = zip(*(group[j] for j in range(SAMPLES)))
+        sols, swapped, boxes, cuts, lengths, nll, partial, four = zip(
+            *(group[j] for j in range(SAMPLES))
+        )
         if None in lengths or None in nll:
             raise ValueError(f"Missing token statistics for problem {i} in {path}")
         metrics = statistics(sols)
@@ -141,6 +166,9 @@ def read_samples(path, docs, task, greedy):
             swap1=mean(swapped),
             net1=metrics["pass1"] - mean(swapped),
             signed_mix8=signed_mix(metrics["hits"], sum(swapped)),
+            valid_mix8=signed_mix(metrics["hits"], sum(swapped), sum(partial)),
+            valid1=(metrics["hits"] + sum(swapped) + sum(partial)) / SAMPLES,
+            four_number_template=mean(four),
         )
         draws.append(Draws(sols, lengths, metrics))
     for i, draw in enumerate(draws):

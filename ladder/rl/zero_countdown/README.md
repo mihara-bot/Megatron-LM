@@ -4,6 +4,86 @@ Measure whether the pretraining margin affects how often GRPO reproduces a known
 expression or discovers a new one. Compare Llama3 R2 SFN d0, Forward 0.02/0.05 and Reverse
 0.02/0.05 at TPP50 step 27,500. All arms train directly from pretraining with RL margin 0.
 
+## Reverse experiments
+
+From the Megatron-LM root in the Polaris environment, preview the three jobs and their
+dependencies with the first command. The second submits them.
+
+```bash
+python -m ladder.rl.run_zero_countdown --reverse
+python -m ladder.rl.run_zero_countdown --reverse --submit
+```
+
+Each arm starts from its own TPP50 base at step 27,500. The default is 4,000 GRPO
+updates, eight epochs of 8,000 prompts, seed 1234, 16 prompts × 8 answers per update
+and four GPUs per arm. Up to 12 training GPUs can run concurrently. The data order,
+optimizer, save schedule and evaluation seeds match `--long --steps 4000`.
+Use `--steps 2000` for four epochs or `--seed` for another training seed. Reuse the
+same arguments with `--submit --retry-failed` to retry failed stages.
+
+| Run | Pretraining | Rollout T | Demonstrations | Reward for a legal answer missing both targets |
+|---|---|---:|---|---:|
+| `r002` | Reverse 0.02 | 0.7 | Original | 0 |
+| `r005_3num` | Reverse 0.05 | 0.5 | Two three-number examples | 0 |
+| `r005_valid` | Reverse 0.05 | 0.7 | Original | +0.1 |
+
+All three give +1 for a strict solution, −1 for a strict solution to the paired
+target and 0 for invalid output. The partial reward requires an evaluable boxed
+expression using each given number exactly once. A bare answer with a supporting
+equation elsewhere gets no credit. Partial credit applies only during training.
+The rollout trace adds an eighth field recording a legal answer to neither target.
+Group normalization can give a lone +0.1 a large advantage when all other answers
+receive zero. Check strict gains and the rate of solving the wrong target alongside reward.
+
+The prompt change keeps the first example and replaces the second four-number
+example with `(6 + 2) * 3 = 24`, including a failed attempt. Both example triples
+are excluded from all splits. The probe crosses the original and modified prompts
+with T=0.5 and T=0.7 on the same Reverse 0.05 base. Compare `r005_valid` and
+`r005_3num` at the same temperature in `summary.csv` using `valid1`, `cut`,
+`four_number_template`, `pass1` and `signed_mix8`. The rollout temperatures are fixed
+in advance. The training comparison for `r005_3num` changes two factors together.
+The independent four-step smoke test uses `r005_valid` and calibration pairs
+selected by `valid_mix8`, the estimated fraction of groups with differing rewards
+under the four-level rule.
+
+Logs and results use `logs/zero_countdown/reverse-4000/`. Checkpoints use
+`<out-root>/rlvr/zero_countdown/reverse-4000/`. The default study contains 16 Slurm
+stages. Base and every retained multiple of 500 steps are evaluated on the original
+and balanced tests. Both tests use 64 samples and a greedy answer per problem.
+
+- In `results/summary.csv` and `results/paired.csv`, use `mode=fixed` and `classes=0`
+  for the common original prompt and T=0.7. Check `valid1_gain`, `pass1_gain`,
+  `pass64_gain`, `net1_gain` and `four_number_template`. The latter tracks the
+  original `(a+b)*(c-d)` pattern regardless of correctness. The additional
+  `mode=train` rows use each arm's rollout prompt and temperature.
+- `balanced/results/summary.csv` uses the common settings. The additional
+  `balanced/three_numbers/results/summary.csv` uses the modified prompt and T=0.5
+  for `r005_3num` only. Compare `balanced` and `formula_frequency_part` to check
+  whether more frequent formula use also improves target selection.
+- In `results/train_epochs.csv`, `positive` counts +1 answers, `negative` counts
+  −1 answers, and `partial` counts +0.1 answers. Compare `mixed_steps` with
+  `strict_mixed_steps`, which rescored the same draws with partial credit set to zero.
+
+### Compare with the existing Reverse 0.05 control
+
+After both studies finish their post-training evaluations, the following CPU command
+regrades saved answers for all three experiments and the existing `r005` arm. It
+checks the seed, steps, base path, prompt configurations and dataset before pairing
+the original-prompt T=0.7 results. It does not launch a fourth training run.
+
+```bash
+study=logs/zero_countdown/reverse-4000
+python -m ladder.rl.zero_countdown.report \
+    --data-dir "$study/data" --plan "$study/plan.json" \
+    --runs "$HOME/ckpts/rlvr/zero_countdown/reverse-4000" \
+    --control-study logs/zero_countdown/contrastive-long-4000 \
+    --output "$study/vs-control"
+```
+
+Read `vs-control/paired.csv` with `right=r005_control` for new arm minus control.
+For the balanced test, use `vs-control/balanced/summary.csv` with
+`comparison=change_vs` and `control=r005_control` for differences of gains.
+
 ## Three-arm long run
 
 Run from the Megatron-LM root in the Polaris Megatron environment. The first command only
