@@ -395,14 +395,20 @@ def write_spans(out, replay, start, counts):
     np.save(out / "spans.npy", np.asarray(spans, dtype=np.int32).reshape(-1, 2))
 
 
-def write_plan(report, out):
+def plan_id(report, out):
     # Content identity also namespaces checkpoints across separately prepared plans.
     digest = hashlib.sha256(json.dumps(report, sort_keys=True).encode())
     for path in sorted(out.glob("*")):
+        if path.name == "plan.json":
+            continue
         with path.open("rb") as f:
             for chunk in iter(lambda: f.read(1 << 20), b""):
                 digest.update(chunk)
-    report["id"] = digest.hexdigest()
+    return digest.hexdigest()
+
+
+def write_plan(report, out):
+    report["id"] = plan_id(report, out)
     (out / "plan.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))
 

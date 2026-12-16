@@ -32,6 +32,7 @@
 | 切换配比 | [分阶段采样](phase_dataset.py)、[迁移评测](phase_transfer.py) | [分阶段迁移](EXPERIMENTS.md#transfer) |
 | 比较干预时机 | [短期预实验](pilot_submit.py)、[长程续训](r2_tpp50.py) | [A–E 对照](EXPERIMENTS.md#pilot) · [TPP50](EXPERIMENTS.md#duration) |
 | 比较加权、重复和新文档 | [冻结计划](anneal_plan.py)、[衰减期训练](r2_anneal.py)、[排程与核验](repeat_spacing.py) | [单域实验](EXPERIMENTS.md#anneal) · [重复间隔](EXPERIMENTS.md#spacing) · [本地测试](DATA.md#tests) |
+| 同时提高代码、问答、商业的份额 | [联合排程](joint_plan.py)、[提交入口](r2_joint.sh) | [三域联合配比与单域对照](EXPERIMENTS.md#joint) |
 
 <a id="intermediate-repeat-gaps-on-both-c06-orders"></a>
 
@@ -43,6 +44,7 @@
 python -m data_mixing.phase_transfer --dry-run
 python -m data_mixing.r2_tpp50 --dry-run
 python -m data_mixing.r2_anneal --experiment c06sweep --dry-run
+bash data_mixing/r2_joint.sh --dry-run
 ```
 
 两种顺序的间隔档位见[排程说明](EXPERIMENTS.md#intermediate-repeat-gaps-on-both-c06-orders)。按日期整理的旧报告保留在[历史索引](report/data/README.md#archive)。

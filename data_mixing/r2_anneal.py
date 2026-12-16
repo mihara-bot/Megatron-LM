@@ -22,6 +22,7 @@ duration A and, when the experiment has one, with its own rerun A2. --experiment
   c06late / c06late2  change only the second half of C-rep-half's extra blocks on each order.
   c11long / c11long2 / c01long / c05long  half-phase replay on code (two orders), QA and business.
   c06dose15 / c06dose2 / c06dose3  1.5x, 2x and 3x with successive gaps near 1/6 of decay.
+  joint  code, QA and business together at 2x on the natural order: A2, B, C-rep, C-rep-half.
 
 ANNEAL_QOS selects the training arms' QoS (default standard, e.g. polaris_idle); the CPU and evaluation jobs always
 use standard QoS. ANNEAL_AFTER=JOB makes the arms wait for that job to succeed. ANNEAL_SERIAL=1 starts each arm after
@@ -39,7 +40,7 @@ import sys
 from pathlib import Path
 from statistics import mean
 
-from data_mixing import repeat_spacing
+from data_mixing import joint_plan, repeat_spacing
 from data_mixing.bench_bpb import VERSION as BENCH_VERSION
 from data_mixing.pilot_plan import TARGETS
 from data_mixing.pilot_submit import public_validation, submit
@@ -51,6 +52,10 @@ REPO = Path(__file__).resolve().parents[1]
 DURATION_PLAN = "r2_c11_tpp50_duration_v1"
 # runs: run label -> plan arm. A2 reruns the duration experiment's A from the same checkpoint.
 EXPERIMENTS = {
+    "joint": dict(target="joint", factor=2, plan="r2_joint_anneal_v1",
+                  sources=("c11", "c01long", "c05long"), contrasts=("C-rep", "B"),
+                  runs={"A2": "A", "B": "B", "C-rep": "C-rep", repeat_spacing.HALF: repeat_spacing.HALF},
+                  benchmarks=True),
     "c11": dict(target="c11-code", factor=2, plan="r2_c11_anneal_v1",
                 runs={"A2": "A", "B": "B", "Burst": "Burst", "C-fresh": "C-fresh", "C-rep": "C-rep"}),
     "c11x3": dict(target="c11-code", factor=3, plan="r2_c11_anneal_x3_v1", runs={"C-fresh": "C-fresh"}),
@@ -110,7 +115,11 @@ def duration_prefix(out, duration):
     return out / "runs" / ("r2_c11_tpp50_" + json.loads((duration / "plan.json").read_text())["id"][:12])
 
 
-def prepare(plan, duration, root, out, name):
+def prepare(plan, duration, root, out, name, *, check_only=False):
+    if name == "joint":
+        inputs = [EXPERIMENTS[k] for k in EXPERIMENTS[name]["sources"]]
+        sources = {entry["target"]: plan.parent / entry["plan"] for entry in inputs}
+        return joint_plan.prepare(plan, duration, root, spec(name), sources, check_only=check_only)
     if not (plan / "plan.json").is_file():
         if "controls" in EXPERIMENTS[name]:
             raise FileNotFoundError(f"spacing requires the original plan at {plan}")
@@ -134,6 +143,8 @@ def cohort_metadata(name, plan, frozen, root, previous, fork, env):
                     fork=str(fork), start=DECAY, end=END, nodes=2, gpus_per_node=4)
     if "controls" in EXPERIMENTS[name]:
         metadata.update(spacing_metadata(name, previous.parent, metadata, frozen, valid, Path(env["BENCH_ITEMS"])))
+    if name == "joint":
+        metadata["single_effects"] = joint_plan.single_effects(frozen)
     return valid, metadata
 
 
@@ -269,6 +280,22 @@ def comparison_sources(prefix, name):
 def valid_sets(report, plan, root, previous):
     """The duration A's sets, in its order, when the plan shares its target validation. Otherwise the topic
     groups, the plan's target and target_large, and the v1 validation set of every cluster that is not the target."""
+    if report.get("kind") == "joint":
+        lines = public_validation((root / "val_groups/valid_sets.tsv").read_text()).strip().splitlines()
+        domains = report["domains"]
+        for domain, info in domains.items():
+            for key in ("target", "target_large"):
+                lines.append(f"{key}_{domain} {info['validation']}/{key}")
+        clusters = sorted(c for group in json.loads(GROUPS.read_text())["groups"] for c in group["clusters"])
+        lines += [f"cluster_{c:02} {root}/val/cluster_{c:02}/val" for c in clusters if f"c{c:02}" not in domains]
+        if len({line.split()[0] for line in lines}) != 32:
+            raise ValueError("expected all, eight groups, six targets and 17 other clusters")
+        for line in lines:
+            for suffix in (".bin", ".idx"):
+                path = Path(line.split()[1] + suffix)
+                if not path.is_file():
+                    raise FileNotFoundError(path)
+        return "\n".join(lines) + "\n"
     if report.get("validation_sets", "duration") == "duration":
         return public_validation((previous / "valid_sets.tsv").read_text())
     cluster, pattern = TARGETS[report["target"]]
@@ -338,17 +365,25 @@ def report(prefix, name="c11"):
 
     mine, theirs = table(prefix / "valid_sets.tsv"), table(base / "valid_sets.tsv")
     sets = [*mine, "group_mean"]
+    averages = {}
+    if name == "joint":
+        averages["target_large_mean"] = [k for k in mine if k.startswith("target_large_")]
+        averages["other17_mean"] = [k for k in mine if k.startswith("cluster_")]
+        sets.extend(averages)
     shared = {name for name, path in mine.items() if theirs.get(name) == path}
     groups = {name for name in mine if name.startswith("all_")}
     if groups and groups <= shared:
         shared.add("group_mean")
     rerun = "A2" if "A2" in runs else None
-    contrasts = ["C-rep", "B"] if "controls" in EXPERIMENTS[name] else []
+    contrasts = ["C-rep", "B"] if "controls" in EXPERIMENTS[name] else list(EXPERIMENTS[name].get("contrasts", ()))
     if "anchors" in EXPERIMENTS[name]:
         contrasts.extend(EXPERIMENTS[name]["anchors"])
 
     def value(label, it, set_name):
         loss = logs[label].get(it, {}) if label else {}
+        if set_name in averages:
+            keys = averages[set_name]
+            return mean(loss[k] for k in keys) if all(k in loss for k in keys) else None
         if set_name != "group_mean":
             return loss.get(set_name)
         groups = [loss[k] for k in loss if k.startswith("all_")]
@@ -380,8 +415,10 @@ def report(prefix, name="c11"):
                          *("minus_" + ref for ref in contrasts)))
         writer.writerows(rows)
     tmp.replace(prefix / "anneal.tsv")
+    if name == "joint":
+        joint_plan.write_comparison(prefix, cohort["single_effects"], END)
     for row in rows:
-        if row[0] == END and row[2] == "target_large":
+        if row[0] == END and row[2].startswith("target_large"):
             print(*row, sep="\t")
     (prefix / "report.DONE").touch()
 
@@ -393,7 +430,7 @@ def collect(prefix, name, tasks):
     sources = comparison_sources(prefix, name)
     runs = list(sources)
     experiment = EXPERIMENTS[name]
-    contrasts = ()
+    contrasts = experiment.get("contrasts", ())
     if "controls" in experiment and (repeat_spacing.LATE in runs or repeat_spacing.DOSE in runs
                                      or experiment["target"] != "c06-research"):
         contrasts = ("B", "C-rep", *experiment.get("anchors", {}))
@@ -437,7 +474,8 @@ def main():
     parser.add_argument("--collect", nargs=2, metavar=("PREFIX", "TASKS"), help=argparse.SUPPRESS)
     args = parser.parse_args()
     name = args.experiment
-    if args.check_spacing and ("controls" not in EXPERIMENTS[name] or args.dry_run or args.prepare_and_submit
+    if args.check_spacing and (("controls" not in EXPERIMENTS[name] and name != "joint")
+                               or args.dry_run or args.prepare_and_submit
                                or args.report or args.collect):
         parser.error("--check-spacing requires a spacing experiment and no other action")
     if args.report:
@@ -468,8 +506,13 @@ def main():
         if experiment.get("benchmarks") and not Path(env["BENCH_ITEMS"]).is_file():
             parser.error(f"missing BENCH_ITEMS={env['BENCH_ITEMS']}: build it with data_mixing/bench_items.sh")
         if args.check_spacing:
-            frozen = prepare(plan, duration, root, out, name)
-            cohort_metadata(name, plan, frozen, root, previous, fork, env)
+            frozen = prepare(plan, duration, root, out, name, check_only=True)
+            if name == "joint":
+                valid_sets(frozen, plan, root, previous)
+                joint_plan.single_effects(frozen)
+                print(json.dumps(frozen, indent=2))
+            else:
+                cohort_metadata(name, plan, frozen, root, previous, fork, env)
             return
         ctl.mkdir(parents=True, exist_ok=True)
         Path("logs").mkdir(exist_ok=True)

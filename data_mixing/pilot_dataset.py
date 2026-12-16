@@ -71,7 +71,7 @@ class PilotDataset:
         short_steps = self.plan.get("short_steps", 0)
         self.short_offset = self.active - short_steps * self.plan["gbs"] if arm == "C-short" else 0
         self.order = load(spec["order"])
-        if arm in repeat_spacing.SHIFTED_ARMS:
+        if repeat_spacing.supported(self.plan, arm):
             self.order = repeat_spacing.rotate(self.order, self.plan, arm)
         self.weighted = bool(spec.get("weighted"))
         if self.weighted:
@@ -93,8 +93,14 @@ class PilotDataset:
             raise IndexError(f"sample {index} lies outside the checkpoint continuation")
         source = index if local < self.short_offset else int(self.order[local])
         if source < 0:
-            offset = (-source - 1) * self.length
-            text = torch.from_numpy(self.extra[offset:offset + self.length + 1].astype(np.int64))
+            block = -source - 1
+            if self.extra.ndim == 2:
+                # Joint plans keep each domain's own lookahead at buffer boundaries.
+                text = self.extra[block]
+            else:
+                offset = block * self.length
+                text = self.extra[offset:offset + self.length + 1]
+            text = torch.from_numpy(text.astype(np.int64))
             # R1 uses no position/attention resets, no EOD loss masking and no padding.
             return dict(tokens=text[:-1], labels=text[1:], position_ids=torch.arange(self.length),
                         loss_mask=torch.ones(self.length))
