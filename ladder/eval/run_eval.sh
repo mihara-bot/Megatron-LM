@@ -5,7 +5,8 @@
 #   eval    vLLM env: ladder/eval/lm_eval.sh on every export of the run -> logs/pretrain_evals/<run>/<tag>_iter<N>/
 #           results.json, one line per model in logs/pretrain_evals/<run>/summary.jsonl and logs/pretrain_evals/summary.jsonl
 # Run from the Megatron-LM root with the Megatron uv environment active: `bash ladder/eval/run_eval.sh` submits every
-# chain at the bottom of the rungs in RUNGS (default both), e.g. `RUNGS=r1 bash ladder/eval/run_eval.sh`; CHAINS picks
+# chain at the bottom of the rungs in RUNGS (default "r2 r1"; also "dahc" and "dahc-qwen3", the DA-mHC arms and their
+# baselines), e.g. `RUNGS=r1 bash ladder/eval/run_eval.sh`; CHAINS picks
 # chains by name, e.g. `CHAINS="r1-plain r1-hfn-d0.02" bash ladder/eval/run_eval.sh`. IDLE: which steps run on idle
 # resources (--qos=polaris_idle, preemptible; both steps survive a requeue: export keeps the exports that passed their
 # check, eval skips the models with a results.json): 0 (default) | 1 or all | export | eval.
@@ -27,7 +28,7 @@ export OPT=${OPT:-muon}
 IDLE=${IDLE:-0}
 SBATCH_1GPU=(sbatch --parsable -A polaris -p polaris -N 1 --ntasks-per-node=1 --gpus-per-node=1
              --cpus-per-task=16 --mem=128G -o logs/%x-%j.out --open-mode=append)
-JOB_VARS=(CONFIG OPT LR HEAD MARGIN_D MARGIN_REVERSE HEAD_SCALE SFN_WEIGHT RUN TAGS ITERS MODEL TASK_SET TASKS)
+JOB_VARS=(CONFIG OPT LR HEAD MARGIN_D MARGIN_REVERSE HEAD_SCALE SFN_WEIGHT RESID RUN TAGS ITERS MODEL TASK_SET TASKS)
 
 submit() {   # submit <sbatch command>: its job id; with DRY_RUN=1 print it instead, and use the job name as the id
     if [ "${DRY_RUN:-0}" != 1 ]; then "$@"; return; fi
@@ -43,9 +44,11 @@ submit() {   # submit <sbatch command>: its job id; with DRY_RUN=1 print it inst
     echo "$name"
 }
 
-# eval_chain <name> CONFIG=.. LR=.. [OPT=.. HEAD=.. MARGIN_D=.. MARGIN_REVERSE=.. HEAD_SCALE=.. SFN_WEIGHT=.. RUN=..]
-#            [TAGS=..] [ITERS=..] [TASK_SET=.. | TASKS=..] [AFTER=<job id>] [STEPS=export,eval] [IDLE=..]
-# The run as ladder/train.sh names it (<CONFIG>_<OPT>_lr<LR><head tag>, RUN overrides). TAGS / ITERS go to export.sh
+# eval_chain <name> CONFIG=.. LR=.. [OPT=.. HEAD=.. MARGIN_D=.. MARGIN_REVERSE=.. HEAD_SCALE=.. SFN_WEIGHT=.. RESID=..
+#            RUN=..] [TAGS=..] [ITERS=..] [TASK_SET=.. | TASKS=..] [AFTER=<job id>] [STEPS=export,eval] [IDLE=..]
+# The run as ladder/train.sh names it (<CONFIG>_<OPT>_lr<LR><head tag><residual tag>, RUN overrides). RESID (ladder/
+# configs/hc.sh, default prenorm): an mHC / DA-mHC run exports with its model code and evaluates on vLLM's
+# Transformers backend (ladder/EVAL.md). TAGS / ITERS go to export.sh
 # (default: every checkpoint directory, its decayed checkpoint); the eval then reads <run>/hf/<tag>_iter* of those
 # tags (default <run>/hf/*_iter*: every export of the run, earlier ones included; evaluated ones are skipped).
 # AFTER: a job the chain waits for, e.g. the run's branch job. STEPS=eval redoes the eval of existing exports (no
@@ -54,8 +57,8 @@ eval_chain() (
     local name=$1 after="" steps=${STEPS:-export,eval} idle=$IDLE kv s run models t
     shift
     if [ -n "${CHAINS:-}" ] && [[ " $CHAINS " != *" $name "* ]]; then return 0; fi
-    export HEAD=plain MARGIN_D=0 MARGIN_REVERSE=0
-    unset RUN MODEL                               # per run; TAGS / ITERS / TASK_SET / TASKS from the caller apply to all
+    export HEAD=plain MARGIN_D=0 MARGIN_REVERSE=0 RESID=prenorm
+    unset RUN MODEL MHC_FUSED MHC_RECOMPUTE                               # per run; TAGS / ITERS / TASK_SET / TASKS from the caller apply to all
     for kv in "$@"; do
         case $kv in
             AFTER=*) after=${kv#AFTER=} ;;
@@ -74,7 +77,9 @@ eval_chain() (
     }
     : "${CONFIG:?eval_chain $name: pass CONFIG=..}" "${LR:?eval_chain $name: pass LR=.., the peak LR of the run}"
     source ladder/configs/head.sh               # -> HEAD_TAG, as ladder/train.sh names the run
-    run=${RUN:-${CONFIG}_${OPT}_lr${LR}${HEAD_TAG}}
+    source ladder/configs/hc.sh                 # -> HC_TAG
+    unset MHC_FUSED MHC_RECOMPUTE               # hc.sh's defaults; export.sh sets them again from RESID
+    run=${RUN:-${CONFIG}_${OPT}_lr${LR}${HEAD_TAG}${HC_TAG}}
     local run_dir
     run_dir=$(python3 -m ladder.polaris_archive --map "$OUT_ROOT/runs/$run")
     if [ -n "${TAGS:-}" ]; then
@@ -115,6 +120,20 @@ if [[ " $RUNGS " == *" r1 "* ]]; then
 eval_chain r1-plain     CONFIG=llama3_r1 LR=2.8e-3                         # llama3_r1_muon_lr2.8e-3
 eval_chain r1-hfn-d0.02 CONFIG=llama3_r1 LR=2.8e-3 HEAD=hfn MARGIN_D=0.02  # ..._hfn_d0.02
 eval_chain r1-sfn-d0.02 CONFIG=llama3_r1 LR=2.8e-3 HEAD=sfn MARGIN_D=0.02  # ..._sfn_d0.02
+fi
+# ---- DA-mHC (ladder/DAHC/README.md): mHC / DA-mHC arms of R2; their Pre-Norm baseline is r2-plain (Llama3) -----------
+# Qwen3 arms run at LR 2.8e-3 against the existing plain qwen3_r2_muon_lr2.8e-3 (chain q2-plain-lr2.8e-3).
+if [[ " $RUNGS " == *" dahc "* ]]; then
+eval_chain r2-plain     CONFIG=llama3_r2 LR=2e-3                           # the Llama3 Pre-Norm baseline
+for resid in mhc4 da_front mhc3; do
+    eval_chain "r2-$resid" CONFIG=llama3_r2 LR=2e-3 RESID=$resid           # llama3_r2_muon_lr2e-3_<resid>
+done
+fi
+if [[ " $RUNGS " == *" dahc-qwen3 "* ]]; then
+eval_chain q2-plain-lr2.8e-3 CONFIG=qwen3_r2 LR=2.8e-3                     # the Qwen3 Pre-Norm baseline
+for resid in mhc4 da_front mhc3; do
+    eval_chain "q2-$resid" CONFIG=qwen3_r2 LR=2.8e-3 RESID=$resid
+done
 fi
 # queued behind pretraining:    eval_chain r1-hfn-d0.02 CONFIG=llama3_r1 LR=2.8e-3 HEAD=hfn MARGIN_D=0.02 AFTER=<job>
 # a larger task set afterwards: eval_chain r1-plain CONFIG=llama3_r1 LR=2.8e-3 STEPS=eval TASK_SET=core

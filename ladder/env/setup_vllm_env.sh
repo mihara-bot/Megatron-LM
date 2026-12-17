@@ -5,7 +5,7 @@
 # the NGC image's torch (which TransformerEngine and apex are built against) inside that venv. The environment
 # built here is isolated instead: no --system-site-packages, its own torch from the vLLM wheel. It needs no
 # Megatron: ladder/sft/eval/eval_vllm.py uses vllm, transformers, pyyaml, pyarrow and sympy (+ antlr4 for its
-# LaTeX parser). ladder/sft/eval/run_isolated.sh keeps the Megatron shell's PYTHONPATH / LD_LIBRARY_PATH away
+# LaTeX parser); lm-eval (ladder/eval/lm_eval.sh) also needs accelerate, which its Hugging Face model module imports. ladder/sft/eval/run_isolated.sh keeps the Megatron shell's PYTHONPATH / LD_LIBRARY_PATH away
 # from it at run time (eval.sh calls it).
 #
 # transformers and tokenizers are pinned to the Megatron environment's exact versions (read from the active venv),
@@ -27,6 +27,11 @@
 # clone next to Megatron-LM, editable, constrained to the lock so transformers / tokenizers / torch stay where they are:
 #   cd ../lm-evaluation-harness && $VLLM_VENV/bin/python -m pip install -e . -c $VLLM_VENV/requirements.lock
 #   bash ladder/sft/eval/run_isolated.sh $VLLM_VENV/bin/python ladder/env/check_vllm_env.py --lm-eval
+# A venv built before accelerate was added here lacks it (check_vllm_env.py --lm-eval says so); add it the same way,
+# constrained to the lock, from a directory without Megatron's pyproject.toml (its [tool.uv] overrides torch away):
+#   (cd /tmp && unset PIP_CONSTRAINT UV_CONSTRAINT VIRTUAL_ENV && uv pip install --python $VLLM_VENV/bin/python \
+#       accelerate -c $VLLM_VENV/requirements.lock && uv pip freeze --python $VLLM_VENV/bin/python \
+#       > $VLLM_VENV/requirements.lock)
 #
 # Variables:
 #   VLLM_VENV        target directory on storage every node reads (required; must not exist)
@@ -92,7 +97,7 @@ uvn() { (cd "$NEUTRAL" && uv "$@"); }
 uvn venv --seed --python "$BASE_PYTHON" "$VLLM_VENV"
 PY=$VLLM_VENV/bin/python
 if ! uvn pip install --python "$PY" "vllm==$VLLM_VERSION" "$TRANSFORMERS" "$TOKENIZERS" pyyaml pyarrow sympy \
-        "antlr4-python3-runtime==4.11.*"; then        # sympy's LaTeX parser is generated with ANTLR 4.11
+        "antlr4-python3-runtime==4.11.*" accelerate; then   # sympy's LaTeX parser is generated with ANTLR 4.11
     echo "install failed. A conflict on transformers / tokenizers means vLLM $VLLM_VERSION does not accept" \
          "$TRANSFORMERS $TOKENIZERS: pick another VLLM_VERSION (see the top of this script). Remove $VLLM_VENV" \
          "before retrying." >&2

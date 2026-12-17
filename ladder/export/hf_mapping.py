@@ -10,6 +10,9 @@ Megatron layouts (TP = 1, as loaded by export_hf.py):
                      linear_fc1.layer_norm_weight) or separate modules with the local spec
 A SphereFace-R head (lm_head_feature_norm) is folded into lm_head.weight, so the HF model is a plain
 LlamaForCausalLM / Qwen3ForCausalLM that transformers and vLLM load without remote code.
+mHC / DA-mHC models (DenseSpec.mhc_widths) have no Hugging Face architecture: they export as LadderMHCForCausalLM,
+whose code (ladder/export/hf_mhc) is written next to the weights (write_remote_code) and named in config.json's
+auto_map. Their hyper-connection parameters map one to one (mapping_proj.weight -> mapping_weight) and stay FP32.
 Tied embeddings (no --untie-embeddings-and-output-weights): the output layer has no weight of its own,
 so there is no lm_head.weight; config.json says tie_word_embeddings and HF / vLLM tie lm_head to
 model.embed_tokens themselves.
@@ -18,8 +21,9 @@ model.embed_tokens themselves.
 import json
 import math
 import os
+import shutil
 from dataclasses import asdict, dataclass
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 import torch
 
@@ -45,6 +49,18 @@ class DenseSpec:
     head_mode: Optional[str] = None  # lm_head_feature_norm: None | nfn | hfn | sfn
     head_scale: Optional[float] = None
     tie_word_embeddings: bool = False  # lm_head is the input embedding (share_embeddings_and_output_weights)
+    mhc_widths: Optional[Tuple[int, ...]] = None  # residual streams per layer (mHC / DA-mHC); None = plain residual
+    mhc_sinkhorn_iterations: int = 20
+    mhc_maps_in_fp32: bool = False   # mhc_keep_mappings_in_fp32
+
+
+# Megatron hyper-connection module of a layer -> its name in modeling_ladder_mhc.LadderMHCDecoderLayer.
+HC_MODULES = (("self_attention_hyper_connection", "attn_hyper_connection"),
+              ("mlp_hyper_connection", "mlp_hyper_connection"))
+HC_PARAMS = (("mapping_proj.weight", "mapping_weight"), ("alpha_pre", "alpha_pre"), ("alpha_post", "alpha_post"),
+             ("alpha_res", "alpha_res"), ("bias", "bias"))
+REMOTE_CODE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hf_mhc")
+REMOTE_CODE_FILES = ("configuration_ladder_mhc.py", "modeling_ladder_mhc.py")
 
 
 def split_qkv(weight: torch.Tensor, spec: DenseSpec):
@@ -122,6 +138,17 @@ def megatron_to_hf(sd: Dict[str, torch.Tensor], spec: DenseSpec) -> Dict[str, to
         out[h + "mlp.gate_proj.weight"] = gate
         out[h + "mlp.up_proj.weight"] = up
         out[h + "mlp.down_proj.weight"] = sd.pop(m + "mlp.linear_fc2.weight")
+        if spec.mhc_widths is not None:
+            n = spec.mhc_widths[i]
+            shapes = {"mapping_weight": (n * n + 2 * n, n * spec.hidden_size), "alpha_pre": (1,), "alpha_post": (1,),
+                      "alpha_res": (1,), "bias": (n * n + 2 * n,)}
+            for src, dst in HC_MODULES:
+                for p_src, p_dst in HC_PARAMS:
+                    t = sd.pop(f"{m}{src}.{p_src}")
+                    if tuple(t.shape) != shapes[p_dst]:
+                        raise ValueError(f"{m}{src}.{p_src} has shape {tuple(t.shape)}, expected {shapes[p_dst]} "
+                                         f"for {n} streams")
+                    out[f"{h}{dst}.{p_dst}"] = t
     final_norm = sd.pop("decoder.final_layernorm.weight")
     out["model.norm.weight"] = final_norm
     if spec.tie_word_embeddings:
@@ -193,7 +220,29 @@ def hf_config(spec: DenseSpec, *, bos_token_id, eos_token_id, dtype: str = "bflo
         "eos_token_id": eos_token_id,
         "torch_dtype": dtype,
     }
-    if spec.qk_layernorm:
+    if spec.mhc_widths is not None:
+        names = [f.rsplit(".", 1)[0] for f in REMOTE_CODE_FILES]
+        cfg.update(
+            architectures=["LadderMHCForCausalLM"],
+            model_type="ladder_mhc",
+            auto_map={
+                "AutoConfig": f"{names[0]}.LadderMHCConfig",
+                "AutoModel": f"{names[1]}.LadderMHCModel",
+                "AutoModelForCausalLM": f"{names[1]}.LadderMHCForCausalLM",
+            },
+            mhc_layer_widths=list(spec.mhc_widths),
+            mhc_sinkhorn_iterations=spec.mhc_sinkhorn_iterations,
+            mhc_sinkhorn_eps=1e-6,       # hyper_connection._MHC_SINKHORN_EPS
+            mhc_norm_eps=1e-6,           # the mapping norm epsilon without mhc_norm_eps_inside_sqrt
+            mhc_compute_h_eps=1e-6,      # hyper_connection._MHC_COMPUTE_H_EPS
+            mhc_maps_in_fp32=spec.mhc_maps_in_fp32,
+            qk_layernorm=spec.qk_layernorm,
+            mlp_bias=False,
+            pretraining_tp=1,
+            layer_types=["full_attention"] * spec.num_layers,
+            sliding_window=None,
+        )
+    elif spec.qk_layernorm:
         cfg.update(
             architectures=["Qwen3ForCausalLM"],
             model_type="qwen3",
@@ -206,6 +255,19 @@ def hf_config(spec: DenseSpec, *, bos_token_id, eos_token_id, dtype: str = "bflo
             architectures=["LlamaForCausalLM"], model_type="llama", mlp_bias=False, pretraining_tp=1
         )
     return cfg
+
+
+def is_hyper_connection(name: str) -> bool:
+    """Hugging Face names of the hyper-connection parameters, which are exported in FP32."""
+    return "_hyper_connection." in name
+
+
+def write_remote_code(out_dir: str) -> list:
+    """Copy the LadderMHC model code (config.json's auto_map) into an export directory."""
+    os.makedirs(out_dir, exist_ok=True)
+    for f in REMOTE_CODE_FILES:
+        shutil.copy2(os.path.join(REMOTE_CODE_DIR, f), os.path.join(out_dir, f))
+    return list(REMOTE_CODE_FILES)
 
 
 def save_safetensors(tensors: Dict[str, torch.Tensor], out_dir: str, max_shard_bytes: int) -> None:

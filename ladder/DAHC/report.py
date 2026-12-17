@@ -18,7 +18,16 @@ Tables, per config:
   * speed (--speed): median ms/iter over training lines (skipping the first 30 of each job and lines
     right after a validation or save), its ratio to Pre-Norm, and the largest "max allocated" memory.
 Writes <out-dir>/endpoints.csv and <out-dir>/curves.csv.
+
+    python ladder/DAHC/report.py --bench logs/pretrain_evals/summary.jsonl [--lr 2e-3] [--configs ...]
+
+--bench instead reads the benchmark summary that ladder/eval/lm_eval.sh appends to (HF exports evaluated on vLLM;
+mHC / DA-mHC export with their model code, ladder/EVAL.md): per config and checkpoint tag, the lm-eval average and
+each task's score (acc_norm, else acc) of every arm and their difference to Pre-Norm (positive = better). Only rows of
+the chosen task set without LIMIT count; a checkpoint evaluated twice keeps its latest row. Writes
+<out-dir>/bench.csv.
 """
+import json
 import argparse
 import csv
 import glob
@@ -121,6 +130,76 @@ def fmt(x, nd=4, sign=False):
     return f"{x:+.{nd}f}" if sign else f"{x:.{nd}f}"
 
 
+BENCH_RUN = re.compile(r"^(?P<config>.+?)_(?P<opt>[a-z]+)_lr(?P<lr>[0-9.]+e-?\d+|[0-9.]+)"
+                       r"(?:_(?P<resid>mhc\d|da_[a-z]+))?$")
+
+
+def bench_rows(path, configs, opt, lr, task_set):
+    """Latest summary row per (config, arm, tag)."""
+    rows = {}
+    with open(path) as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            if row.get("limit") is not None:
+                continue
+            if task_set and row.get("task_set") != task_set:
+                continue
+            m = BENCH_RUN.match(row.get("run") or "")
+            if not m or m["config"] not in configs or m["opt"] != opt or abs(float(m["lr"]) - lr) > 1e-12:
+                continue
+            rows[(m["config"], m["resid"] or "prenorm", row.get("tag"))] = row
+    return rows
+
+
+def bench_report(args):
+    configs = args.configs.split(",")
+    rows = bench_rows(args.bench, configs, args.opt, args.lr, args.task_set)
+    if not rows:
+        sys.exit(f"no rows of {configs} + {args.opt} at LR {args.lr} in {args.bench}")
+    os.makedirs(args.out_dir, exist_ok=True)
+    out = []
+    for config in configs:
+        sel = {(r, t): row for (c, r, t), row in rows.items() if c == config}
+        if not sel:
+            continue
+        resids = sorted({r for r, _ in sel}, key=lambda r: (ORDER.index(r) if r in ORDER else len(ORDER), r))
+        tags = sorted({t for _, t in sel}, key=lambda t: (t == "main", int(t[3:]) if t.startswith("tpp") else 0))
+        tasks = next(iter(sel.values()))["tasks"]
+        print(f"\n## {config} + {args.opt}, LR {args.lr:g}: lm-eval ({args.task_set})")
+        print("\nAverage score over the tasks (Δ = arm − Pre-Norm, positive = better):\n")
+        print("| arm | " + " | ".join(f"{t} | Δ PN" for t in tags) + " |")
+        print("|" + "---|" * (1 + 2 * len(tags)))
+        for resid in resids:
+            cells = []
+            for t in tags:
+                v = (sel.get((resid, t)) or {}).get("avg_score")
+                pn = (sel.get(("prenorm", t)) or {}).get("avg_score")
+                cells += [fmt(v), fmt(v - pn if v is not None and pn is not None else None, sign=True)]
+            print(f"| {resid} | " + " | ".join(cells) + " |")
+        for t in tags:
+            print(f"\nPer task at {t}:\n")
+            print("| arm | " + " | ".join(tasks) + " |")
+            print("|" + "---|" * (1 + len(tasks)))
+            for resid in resids:
+                row = sel.get((resid, t))
+                if row is None:
+                    continue
+                print(f"| {resid} | " + " | ".join(fmt(row.get(f"score/{k}"), 3) for k in tasks) + " |")
+                out.append({"config": config, "arm": resid, "tag": t, "iteration": row.get("iteration"),
+                            "avg_score": row.get("avg_score"),
+                            **{k: row.get(f"score/{k}") for k in tasks}})
+    if out:
+        fields = list(dict.fromkeys(k for r in out for k in r))
+        with open(os.path.join(args.out_dir, "bench.csv"), "w", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=fields)
+            w.writeheader()
+            w.writerows(out)
+        print(f"\nwrote {args.out_dir}/bench.csv")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--logs", nargs="+", default=["logs/*.out", "logs/logs/*.out"])
@@ -129,7 +208,12 @@ def main():
     ap.add_argument("--configs", default="llama3_r2,qwen3_r2")
     ap.add_argument("--out-dir", default="logs/dahc")
     ap.add_argument("--speed", action="store_true")
+    ap.add_argument("--bench", default=None, help="benchmark summary.jsonl (see above) instead of training logs")
+    ap.add_argument("--task-set", default="small", help="--bench: the task set to compare ('' = any)")
     args = ap.parse_args()
+    if args.bench:
+        bench_report(args)
+        return
 
     runs = collect(args.logs)
     configs = args.configs.split(",")

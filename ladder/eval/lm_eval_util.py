@@ -4,7 +4,8 @@
     <vllm python> ladder/eval/lm_eval_util.py preflight <model dir> [--allow-hf-version-mismatch]
     python3 ladder/eval/lm_eval_util.py collect --model <dir> --out <eval dir> --tasks a,b [--summary <jsonl>]... ...
 
-model-args: the token convention, as extra lm-eval --model_args. Ladder pretraining data is tokenized EOS-only
+model-args: the token convention, as extra lm-eval --model_args (plus trust_remote_code=True,model_impl=transformers for
+an export that ships its model code: config.json auto_map, the mHC / DA-mHC exports). Ladder pretraining data is tokenized EOS-only
 (text + EOS, no BOS; ladder/data/tokenize_dataset.py) and SFT data the same way, so with "eos" lm-eval adds no BOS
 (the Llama-3 tokenizer would prepend <|begin_of_text|>, a token these models never saw) and uses EOS, the token
 that precedes every document in training, as its prefix token: the context of empty-context requests and the
@@ -62,6 +63,14 @@ def token_args(model_dir: str, tokens: str = "auto") -> Tuple[str, str]:
     if not isinstance(eos, int):
         raise SystemExit(f"{model_dir}/config.json: eos_token_id is {eos!r}; the eos convention needs one id")
     return "eos", f"add_bos_token=False,prefix_token_id={eos}"
+
+
+def remote_code_args(model_dir: str) -> str:
+    """Extra --model_args for a model whose code ships with it (config.json auto_map: the ladder's mHC / DA-mHC
+    exports, LadderMHCForCausalLM): transformers needs trust_remote_code, and vLLM, which has no such
+    architecture, runs the model's own code through its Transformers backend."""
+    config = read_json(os.path.join(model_dir, "config.json")) or {}
+    return "trust_remote_code=True,model_impl=transformers" if config.get("auto_map") else ""
 
 
 # ---- preflight ----------------------------------------------------------------------------------
@@ -234,6 +243,7 @@ def main(argv=None) -> None:
     args = p.parse_args(argv)
     if args.cmd == "model-args":
         convention, extra = token_args(args.model, args.tokens)
+        extra = ",".join(x for x in (extra, remote_code_args(args.model)) if x)
         print(f"{convention} {extra}".rstrip())
     elif args.cmd == "preflight":
         print(f"[lm_eval] {preflight(args.model, args.allow_hf_version_mismatch)}", flush=True)

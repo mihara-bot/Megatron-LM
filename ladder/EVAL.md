@@ -122,10 +122,32 @@ never overwrites the full results. A model whose `results.json` exists is skippe
   only warns.
 - Exports that failed their logits check are refused.
 
+## mHC / DA-mHC models
+
+Hugging Face has no hyper-connection architecture, so `export.sh` with `RESID=mhc<n>|da_*` (`ladder/configs/hc.sh`)
+exports a LadderMHCForCausalLM. Its model code (`ladder/export/hf_mhc/`) is copied next to the weights and named in
+`config.json`'s `auto_map`:
+
+- **Model code.** It reuses transformers' Llama / Qwen3 attention, MLP and norms and adds the hyper connections as
+  Megatron computes them (read, Sinkhorn, write, the DA-mHC width changes, the stream mean at the exit). The
+  hyper-connection parameters stay FP32.
+- **transformers** loads the export with `trust_remote_code=True`.
+- **vLLM** has no such architecture either, so it runs the same code on its Transformers backend
+  (`model_impl="transformers"`) with its own attention and KV cache. `lm_eval.sh` adds both model arguments for
+  any export whose `config.json` has an `auto_map` (`lm_eval_util.py model-args`).
+- **Checks.**
+  - The usual Megatron vs HF logits check of every export.
+  - `tests/unit_tests/models/test_hf_export_mhc.py`: FP32 equality with Megatron for n = 4, n = 3 and DA-mHC
+    widths, with Llama and Qwen3 attention.
+
+Llama3-R2 mHC-4 at iteration 4400 passed the export check: mean KL 9e-4 over 4 × 512 random tokens. Its per-token
+prompt log-probabilities agree between vLLM and transformers (2026-12-17).
+
 ## 4. Chains
 
 `ladder/eval/run_eval.sh` submits, per run, the export job and then the eval job (afterok). The default chains are
-the token-margin runs and their baselines: R2 and R1 × plain / hfn / sfn. `RUNGS`, `CHAINS`, `IDLE` and `AFTER=<job>`
+the token-margin runs and their baselines: R2 and R1 × plain / hfn / sfn. `RUNGS=dahc` (Llama3) and `RUNGS=dahc-qwen3`
+are the DA-mHC arms with their Pre-Norm baselines (ladder/DAHC/README.md). `RUNGS`, `CHAINS`, `IDLE` and `AFTER=<job>`
 work as in `ladder/sft/run_sft.sh`, and `DRY_RUN=1` prints the sbatch commands. `STEPS=eval TASK_SET=core` re-runs
 only the eval, with a larger set.
 

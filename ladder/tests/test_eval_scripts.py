@@ -22,7 +22,8 @@ import lm_eval_util as util  # noqa: E402
 SCRUB = ("HEAD", "MARGIN_D", "MARGIN_REVERSE", "HEAD_SCALE", "SFN_WEIGHT", "CONFIG", "OPT", "LR", "RUN", "TAGS", "ITERS",
          "TOKENIZER", "OUT_ROOT", "FORCE", "ALLOW_UNFINISHED", "MODEL", "TASK_SET", "TASKS", "NUM_FEWSHOT", "LIMIT",
          "TOKENS", "EVAL_DIR", "EVAL_ROOT", "EVAL_DATA_DIR", "VLLM_PYTHON", "LOG_SAMPLES", "MODEL_ARGS", "ALLOW_HF_MISMATCH",
-         "CHAINS", "RUNGS", "IDLE", "STEPS", "MODE", "TPP", "STOP_TPP", "DRY_RUN")
+         "CHAINS", "RUNGS", "IDLE", "STEPS", "MODE", "TPP", "STOP_TPP", "DRY_RUN", "RESID", "MHC_FUSED",
+         "MHC_RECOMPUTE")
 SMALL = ("hellaswag,arc_easy,arc_challenge,piqa,winogrande,openbookqa,sciq,boolq,lambada_openai,copa,social_iqa,"
          "commonsense_qa")
 RUN = "llama3_r1_muon_lr2.8e-3_hfn_d0.02"
@@ -258,6 +259,44 @@ def test_token_args(tmp_path):
         util.token_args(str(ref), "eos")
     with pytest.raises(SystemExit):
         util.token_args(str(ref), "bos")
+
+
+def test_remote_code_args(tmp_path):
+    """An mHC / DA-mHC export ships its model code (auto_map): trust it, and run it on vLLM's Transformers backend."""
+    exp = make_export(tmp_path / "exp")
+    assert util.remote_code_args(str(exp)) == ""
+    cfg = json.loads((exp / "config.json").read_text())
+    cfg["auto_map"] = {"AutoModelForCausalLM": "modeling_ladder_mhc.LadderMHCForCausalLM"}
+    (exp / "config.json").write_text(json.dumps(cfg))
+    assert util.remote_code_args(str(exp)) == "trust_remote_code=True,model_impl=transformers"
+    res = subprocess.run([sys.executable, "ladder/eval/lm_eval_util.py", "model-args", str(exp)], cwd=REPO,
+                         capture_output=True, text=True)
+    assert res.stdout.split() == ["eos", "add_bos_token=False,prefix_token_id=128001,trust_remote_code=True,"
+                                         "model_impl=transformers"]
+
+
+def test_mhc_runs_export_and_evaluate(tmp_path):
+    for resid, layout_flag in (("mhc4", "--mhc-num-residual-streams 4"), ("da_front", "--mhc-depth-layout front")):
+        run_dir = tmp_path / "runs" / f"llama3_r2_muon_lr2e-3_{resid}"
+        make_tag(run_dir, "tpp20", 11000, "--train-iters 55000 --exit-interval 11000", iters=(11000,))
+        res = run_script("ladder/eval/export.sh", {"CONFIG": "llama3_r2", "LR": "2e-3", "RESID": resid,
+                                                   "OUT_ROOT": tmp_path})
+        assert res.returncode == 0, res.stderr
+        (line,) = plus_lines(res.stdout)
+        assert f"RESID={resid} MHC_FUSED=1 " in line and f"OUT={run_dir}/hf/tpp20_iter11000 " in line
+        res = run_script("ladder/export/export_hf.sh", {"CONFIG": "llama3_r2", "RESID": resid, "TOKENIZER": "/tok",
+                                                        "CKPT": run_dir / "ckpt" / "tpp20"})
+        assert "--enable-mhc-connections" in res.stdout and layout_flag in res.stdout and "--use-fused-mhc" in res.stdout
+    res = run_script("ladder/export/export_hf.sh", {"CONFIG": "llama3_r2", "TOKENIZER": "/tok",
+                                                    "CKPT": tmp_path / "ckpt"})
+    assert res.returncode == 0 and "--enable-mhc-connections" not in res.stdout   # Pre-Norm stays plain
+    res = run_script("ladder/eval/run_eval.sh", {"OUT_ROOT": tmp_path, "RUNGS": "dahc"})
+    assert res.returncode == 0, res.stderr
+    lines = plus_lines(res.stderr)
+    assert len(lines) == 8 and "RESID=prenorm " in lines[0] and "RESID=da_front " in lines[4]
+    assert f"MODEL={tmp_path}/runs/llama3_r2_muon_lr2e-3_mhc3/hf/*_iter* " in lines[7]
+    res = run_script("ladder/eval/run_eval.sh", {"OUT_ROOT": tmp_path, "RUNGS": "dahc-qwen3", "CHAINS": "q2-mhc4"})
+    assert f"{tmp_path}/runs/qwen3_r2_muon_lr2.8e-3_mhc4" in res.stdout
 
 
 def test_version_diff(tmp_path):

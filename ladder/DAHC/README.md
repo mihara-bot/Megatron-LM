@@ -196,6 +196,24 @@ difference, and the speed table. It also writes `logs/dahc/{endpoints,curves}.cs
 **5. Extend**: resubmit the same chains with `UPTO=50`, later `UPTO=100`. The stable runs continue
 where they stopped (same run directories, same data order) and the missing branches are added.
 
+**6. Benchmarks**: HF export + lm-eval on vLLM, the ladder's usual path (`ladder/EVAL.md`). Pre-Norm
+exports as a plain Llama / Qwen3. mHC / DA-mHC export as LadderMHCForCausalLM with their model code
+(`ladder/export/hf_mhc`), which vLLM runs on its Transformers backend. Each arm and its baseline is one
+export job (the decayed TPP20 / TPP50 checkpoints) followed by one eval job:
+
+```bash
+IDLE=1 RUNGS=dahc bash ladder/eval/run_eval.sh          # Llama3: r2-plain + mhc4 / da_front / mhc3
+IDLE=1 RUNGS=dahc-qwen3 bash ladder/eval/run_eval.sh    # Qwen3 at LR 2.8e-3
+python ladder/DAHC/report.py --bench logs/pretrain_evals/summary.jsonl --configs llama3_r2      # --lr 2.8e-3 for Qwen3
+```
+
+- Branches that have not finished are skipped, and finished exports and evals are not redone, so
+  resubmit as runs finish.
+- `IDLE=1` runs the jobs on the preemptible idle QoS while the training chains hold the 32-GPU cap.
+- The default task set `small` has 12 zero-shot log-likelihood tasks.
+- The report prints the average and per-task scores per arm and tag with Δ vs Pre-Norm (positive =
+  better), and writes `logs/dahc/bench.csv`.
+
 ## Reading the results
 
 - **mHC-4 vs Pre-Norm** first: if mHC-4 does not beat Pre-Norm at this scale, the DA question is moot
@@ -205,5 +223,8 @@ where they stopped (same run directories, same data order) and the missing branc
 - **Position effect**: front / middle / back / spread at equal budget. Spread also has 5–7× more width
   changes, and the transitions are fixed maps, so a spread loss can come from the transitions rather
   than from the placement.
+- **Benchmarks are noisier than validation loss.** On the 12 small tasks at this scale, single-task
+  differences of 1–2 points are within run-to-run noise. Read the average, and trust benchmark gaps
+  only where they agree with the validation loss.
 - **One seed, LR tuned for Pre-Norm only.** Do not interpret differences of a few 1e-3 without a seed
   rerun of the arms involved. mHC may also prefer a different LR.

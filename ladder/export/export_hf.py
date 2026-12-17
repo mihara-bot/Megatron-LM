@@ -12,7 +12,10 @@ Launch through ladder/export/export_hf.sh (one GPU, TP = PP = 1). Steps:
      thresholds. The comparison runs in bf16 on two different kernel stacks (TE vs PyTorch), so it
      catches mapping and argument errors; exactness of the mapping is tests/unit_tests/models/
      test_gpt_token_margin.py::test_hf_export_matches_megatron (fp32)
-The result loads in transformers / vLLM as a plain model, no remote code.
+The result loads in transformers / vLLM as a plain model, no remote code. mHC / DA-mHC checkpoints
+(--enable-mhc-connections, ladder/configs/hc.sh) export as LadderMHCForCausalLM with its code next to
+the weights (ladder/export/hf_mhc): transformers loads it with trust_remote_code=True and vLLM with
+model_impl="transformers"; tests/unit_tests/models/test_hf_export_mhc.py checks it against Megatron.
 """
 
 import importlib.metadata
@@ -29,7 +32,15 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import torch
 import torch.nn.functional as F
 
-from hf_mapping import DenseSpec, hf_config, megatron_to_hf, save_safetensors, spec_dict
+from hf_mapping import (
+    DenseSpec,
+    hf_config,
+    is_hyper_connection,
+    megatron_to_hf,
+    save_safetensors,
+    spec_dict,
+    write_remote_code,
+)
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.utils import unwrap_model
 from megatron.inference.utils import get_model_builder, inference_config_from_args
@@ -80,8 +91,16 @@ def dense_spec(model, args) -> DenseSpec:
         problems.append(f"position embedding {args.position_embedding_type} x {args.rotary_percent}")
     if getattr(args, "use_rope_scaling", False):
         problems.append("Llama-3.1 RoPE scaling")
+    mhc_widths = None
+    if c.enable_mhc_connections:
+        if c.mhc_norm_eps_inside_sqrt:
+            problems.append("mhc_norm_eps_inside_sqrt")
+        mhc_widths = tuple(layer.num_residual_streams for layer in model.decoder.layers)
+        block = model.decoder
+        if (block.mhc_input_residual_streams, block.mhc_output_residual_streams) != (mhc_widths[0], mhc_widths[-1]):
+            problems.append("mHC block entry / exit widths differ from the first / last layer's")
     if problems:
-        raise SystemExit("export_hf.py maps plain dense Llama / Qwen3 only: " + ", ".join(problems))
+        raise SystemExit("export_hf.py maps dense Llama / Qwen3 (with or without mHC) only: " + ", ".join(problems))
     return DenseSpec(
         num_layers=c.num_layers,
         hidden_size=c.hidden_size,
@@ -97,6 +116,9 @@ def dense_spec(model, args) -> DenseSpec:
         head_mode=c.lm_head_feature_norm,
         head_scale=c.lm_head_feature_norm_scale if c.lm_head_feature_norm == "hfn" else None,
         tie_word_embeddings=bool(model.share_embeddings_and_output_weights),
+        mhc_widths=mhc_widths,
+        mhc_sinkhorn_iterations=c.mhc_sinkhorn_iterations,
+        mhc_maps_in_fp32=bool(c.mhc_keep_mappings_in_fp32),
     )
 
 
@@ -124,7 +146,7 @@ def copy_tokenizer(src, out_dir, tokenizer) -> list:
 
 
 @torch.no_grad()
-def compare_logits(megatron_model, out_dir, vocab, args) -> dict:
+def compare_logits(megatron_model, out_dir, vocab, args, remote_code=False) -> dict:
     """Megatron (with its own head) vs the exported HF model on the same random tokens."""
     from transformers import AutoModelForCausalLM
 
@@ -134,7 +156,9 @@ def compare_logits(megatron_model, out_dir, vocab, args) -> dict:
     position_ids = torch.arange(tokens.shape[1], device=tokens.device).expand_as(tokens)
     meg = torch.cat([megatron_model(t[None], p[None], None).float() for t, p in zip(tokens, position_ids)])
 
-    hf = AutoModelForCausalLM.from_pretrained(out_dir, torch_dtype=torch.bfloat16).cuda().eval()
+    hf = AutoModelForCausalLM.from_pretrained(
+        out_dir, torch_dtype=torch.bfloat16, trust_remote_code=remote_code
+    ).cuda().eval()
     ref = torch.cat([hf(input_ids=t[None]).logits.float() for t in tokens])
     del hf
     ref = ref[..., : meg.shape[-1]]
@@ -187,7 +211,11 @@ def main():
     print(f"> loaded {checkpoint.load} iteration {iteration}: {spec}", flush=True)
 
     state = {k: v.detach().to("cpu", copy=True) for k, v in gpt.state_dict().items() if torch.is_tensor(v)}
-    tensors = {k: v.to(torch.bfloat16) for k, v in megatron_to_hf(state, spec).items()}
+    # Hyper-connection parameters stay FP32, as Megatron keeps them (keep_in_fp32).
+    tensors = {
+        k: v.to(torch.float32 if is_hyper_connection(k) else torch.bfloat16)
+        for k, v in megatron_to_hf(state, spec).items()
+    }
 
     from transformers import AutoTokenizer
 
@@ -203,6 +231,7 @@ def main():
     with open(os.path.join(out, "generation_config.json"), "w") as f:
         json.dump({"bos_token_id": tokenizer.bos_token_id, "eos_token_id": tokenizer.eos_token_id}, f, indent=2)
     tokenizer_files = copy_tokenizer(args.tokenizer_model, out, tokenizer)
+    remote_code = write_remote_code(out) if spec.mhc_widths is not None else []
 
     meta = {
         "source_checkpoint": checkpoint.load,
@@ -228,6 +257,8 @@ def main():
                     "training run's are in its cmd_*.sh. The margin is training-only.",
         },
         "tokenizer_files": tokenizer_files,
+        # mHC / DA-mHC: LadderMHCForCausalLM, loaded with trust_remote_code=True (vLLM: model_impl="transformers").
+        "remote_code": remote_code,
         "tokenizer_source": args.tokenizer_model,
         # ladder/sft/eval/eval_vllm.py compares these with the vLLM environment's (setup_vllm_env.sh pins them to
         # this environment's), so SFT data, export and eval tokenize with the same library versions.
@@ -236,7 +267,7 @@ def main():
                           "by default. Evaluate every run with the same convention.",
     }
     if args.hf_validate_seqs > 0:
-        check = compare_logits(wrapped, out, spec.vocab_size, args)
+        check = compare_logits(wrapped, out, spec.vocab_size, args, remote_code=bool(remote_code))
         meta["validation"] = check
         print(f"> Megatron vs HF logits: {json.dumps(check)}", flush=True)
     with open(os.path.join(out, "export_meta.json"), "w") as f:

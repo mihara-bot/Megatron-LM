@@ -11,6 +11,8 @@
 #   CKPT       Megatron checkpoint directory (the one holding latest_checkpointed_iteration.txt)
 #   TOKENIZER  HF tokenizer directory (the launchers' default for the family is not applied here)
 # Optional:
+#   RESID, MHC_FUSED   the residual of the run (ladder/configs/hc.sh: prenorm, mhc4, da_front, ...); an mHC /
+#              DA-mHC run exports as LadderMHCForCausalLM with its model code (ladder/export/hf_mhc).
 #   HEAD, MARGIN_D, MARGIN_REVERSE, HEAD_SCALE, SFN_WEIGHT   as for training (ladder/configs/head.sh).
 #              The head must match the checkpoint: load_checkpoint refuses another one. MARGIN_D only
 #              goes into export_meta.json (the margin is training-only).
@@ -31,6 +33,7 @@ if [ "${DRY_RUN:-0}" != 1 ]; then source ladder/env/cuda_env.sh; fi
 : "${TOKENIZER:?set TOKENIZER to the HF tokenizer directory}"
 source "ladder/configs/${CONFIG}.sh"
 source ladder/configs/head.sh
+source ladder/configs/hc.sh
 
 CKPT=$(python3 -m ladder.polaris_archive --map "${CKPT%/}")
 if [ "${DRY_RUN:-0}" != 1 ]; then python3 -m ladder.polaris_archive "$CKPT"; fi
@@ -49,6 +52,7 @@ OUT=${OUT:-$(dirname "$(dirname "$CKPT")")/hf/$(basename "$CKPT")_iter${ITER_TAG
 ARGS=(
     "${MODEL_ARGS[@]}"
     ${HEAD_ARGS[@]+"${HEAD_ARGS[@]}"}
+    ${HC_ARGS[@]+"${HC_ARGS[@]}"}
     "${CKPT_ARGS[@]}"
     --ckpt-format torch_dist
     --tokenizer-type HuggingFaceTokenizer
@@ -63,7 +67,7 @@ ARGS=(
     --hf-validate-len "${VALIDATE_LEN:-512}"
 )
 
-echo "== export $CKPT (iteration $ITER_TAG, LM head ${HEAD_ARGS[*]:-plain}) -> $OUT"
+echo "== export $CKPT (iteration $ITER_TAG, LM head ${HEAD_ARGS[*]:-plain}, residual ${RESID:-prenorm}) -> $OUT"
 if [ "${DRY_RUN:-0}" = 1 ]; then
     printf '%q ' ladder/export/export_hf.py "${ARGS[@]}"; echo
     exit 0

@@ -8,7 +8,8 @@
 #
 # Which run: $OUT_ROOT/runs/<CONFIG>_<OPT>_lr<LR><HEAD_TAG>, named as ladder/train.sh names it:
 #   CONFIG, OPT (default muon, as ladder/sft), LR, HEAD / MARGIN_D / MARGIN_REVERSE / HEAD_SCALE / SFN_WEIGHT
-#   (ladder/configs/head.sh; the run's own head, which load_checkpoint checks), RUN (overrides the name)
+#   (ladder/configs/head.sh; the run's own head, which load_checkpoint checks), RESID (ladder/configs/hc.sh; an mHC /
+#   DA-mHC run exports as LadderMHCForCausalLM with remote code), RUN (overrides the name)
 # Which checkpoints:
 #   TAGS    checkpoint directories under <run>/ckpt (default: every one present, e.g. main tpp20 tpp50)
 #   ITERS   final (default) | all | space-separated iterations
@@ -31,9 +32,10 @@ cd "$REPO"
 : "${CONFIG:?set CONFIG, e.g. CONFIG=llama3_r1}" "${LR:?set LR, the peak LR of the run (it names the run)}"
 source "ladder/configs/${CONFIG}.sh"
 source ladder/configs/head.sh
+source ladder/configs/hc.sh
 OPT=${OPT:-muon}
 OUT_ROOT=${OUT_ROOT:-/fast/users/zhuangxinlin/ckpts}
-RUN=${RUN:-${CONFIG}_${OPT}_lr${LR}${HEAD_TAG}}
+RUN=${RUN:-${CONFIG}_${OPT}_lr${LR}${HEAD_TAG}${HC_TAG}}
 RUN_DIR=$(python3 -m ladder.polaris_archive --map "$OUT_ROOT/runs/$RUN")
 if [ "${DRY_RUN:-0}" != 1 ]; then python3 -m ladder.polaris_archive "$RUN_DIR"; fi
 ITERS=${ITERS:-final}
@@ -66,7 +68,7 @@ if [ -z "$TAGS" ]; then
     echo "no checkpoint directories in $RUN_DIR/ckpt (wrong CONFIG / OPT / LR / HEAD? see RUN)" >&2
     [ "${DRY_RUN:-0}" = 1 ] || exit 1
 fi
-echo "== export $RUN: tags [$TAGS], ITERS=$ITERS, LM head ${HEAD_ARGS[*]:-plain}"
+echo "== export $RUN: tags [$TAGS], ITERS=$ITERS, LM head ${HEAD_ARGS[*]:-plain}, residual ${RESID:-prenorm}"
 
 export_ok() {   # export_ok <hf dir>: exported, and its Megatron vs HF logits check passed (or was skipped)
     [ -f "$1/export_meta.json" ] && python3 -c '
@@ -117,8 +119,8 @@ for tag in $TAGS; do
             echo "$tag iteration $it: $hf already exported (FORCE=1 redoes it)"; continue
         fi
         cmd=(env HEAD="$HEAD" MARGIN_D="$MARGIN_D" MARGIN_REVERSE="$MARGIN_REVERSE" HEAD_SCALE="$HEAD_SCALE"
-             SFN_WEIGHT="$SFN_WEIGHT" CONFIG="$CONFIG" CKPT="$ckpt" ITER="$it" OUT="$hf" TOKENIZER="$tok"
-             bash ladder/export/export_hf.sh)
+             SFN_WEIGHT="$SFN_WEIGHT" RESID="${RESID:-}" MHC_FUSED="${MHC_FUSED:-}" CONFIG="$CONFIG" CKPT="$ckpt"
+             ITER="$it" OUT="$hf" TOKENIZER="$tok" bash ladder/export/export_hf.sh)
         echo "+ ${cmd[*]}"
         if [ "${DRY_RUN:-0}" = 1 ]; then continue; fi
         if ! "${cmd[@]}"; then

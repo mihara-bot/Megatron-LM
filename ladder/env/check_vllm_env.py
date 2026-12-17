@@ -9,7 +9,8 @@ matching, visible only as sympy_equivalence = 0 in summary.json); eval_vllm.py a
 --gpu: CUDA, a bf16 matmul, and with --tokenizer (a tiny random Llama built with that tokenizer) or --model a
 short vLLM generation with eval_vllm.py's engine settings, greedy and sampled.
 --lm-eval: lm-eval (ladder/eval/lm_eval.sh) is installed in this venv (an editable install points at the clone), its
-vLLM backend imports, and transformers / tokenizers are still the versions the setup pinned (requirements.lock).
+vLLM and Hugging Face backends import (the latter needs accelerate), and transformers / tokenizers are still the
+versions the setup pinned (requirements.lock).
 Last line: "vLLM env OK" or the failures; exit status 1 on failure.
 """
 
@@ -92,6 +93,10 @@ def lm_eval_pkg():
                            f"-c {os.path.join(sys.prefix, 'requirements.lock')}")
     importlib.import_module("lm_eval.models.vllm_causallms")
     lock = os.path.join(sys.prefix, "requirements.lock")
+    if importlib.util.find_spec("accelerate") is None:
+        raise RuntimeError(f"accelerate not installed (lm-eval's Hugging Face backend imports it): (cd /tmp && uv pip "
+                           f"install --python {sys.executable} accelerate -c {lock}); see ladder/env/setup_vllm_env.sh")
+    importlib.import_module("lm_eval.models.huggingface")
     moved = []
     if os.path.isfile(lock):
         pins = dict(line.strip().lower().split("==", 1) for line in open(lock) if "==" in line)
@@ -102,7 +107,8 @@ def lm_eval_pkg():
         raise RuntimeError("installing lm-eval moved pinned packages (reinstall with -c requirements.lock): "
                            + "; ".join(moved))
     spec = importlib.util.find_spec("lm_eval")
-    return f"lm_eval {version('lm_eval')} from {os.path.dirname(os.path.dirname(spec.origin))}, vllm backend imports"
+    return (f"lm_eval {version('lm_eval')} from {os.path.dirname(os.path.dirname(spec.origin))}, vllm and hf backends "
+            f"import (accelerate {version('accelerate')})")
 
 
 def gpu():
