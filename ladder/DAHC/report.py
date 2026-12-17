@@ -25,7 +25,7 @@ Writes <out-dir>/endpoints.csv and <out-dir>/curves.csv.
 mHC / DA-mHC export with their model code, ladder/EVAL.md): per config and checkpoint tag, the lm-eval average and
 each task's score (acc_norm, else acc) of every arm and their difference to Pre-Norm (positive = better). Only rows of
 the chosen task set without LIMIT count; a checkpoint evaluated twice keeps its latest row. Writes
-<out-dir>/bench.csv.
+<out-dir>/bench.csv. With --task-set extra6, report individual scores in bench_extra6.csv instead.
 """
 import json
 import argparse
@@ -156,6 +156,7 @@ def bench_rows(path, configs, opt, lr, task_set):
 
 def bench_report(args):
     configs = args.configs.split(",")
+    extra6 = args.task_set == "extra6"
     rows = bench_rows(args.bench, configs, args.opt, args.lr, args.task_set)
     if not rows:
         sys.exit(f"no rows of {configs} + {args.opt} at LR {args.lr} in {args.bench}")
@@ -167,37 +168,44 @@ def bench_report(args):
             continue
         resids = sorted({r for r, _ in sel}, key=lambda r: (ORDER.index(r) if r in ORDER else len(ORDER), r))
         tags = sorted({t for _, t in sel}, key=lambda t: (t == "main", int(t[3:]) if t.startswith("tpp") else 0))
-        tasks = next(iter(sel.values()))["tasks"]
+        columns = {task: f"score/{task}" for task in next(iter(sel.values()))["tasks"]}
+        if extra6:
+            del columns["record"]
+            columns.update(record_em="record/em", record_f1="record/f1")
         print(f"\n## {config} + {args.opt}, LR {args.lr:g}: lm-eval ({args.task_set})")
-        print("\nAverage score over the tasks (Δ = arm − Pre-Norm, positive = better):\n")
-        print("| arm | " + " | ".join(f"{t} | Δ PN" for t in tags) + " |")
-        print("|" + "---|" * (1 + 2 * len(tags)))
-        for resid in resids:
-            cells = []
-            for t in tags:
-                v = (sel.get((resid, t)) or {}).get("avg_score")
-                pn = (sel.get(("prenorm", t)) or {}).get("avg_score")
-                cells += [fmt(v), fmt(v - pn if v is not None and pn is not None else None, sign=True)]
-            print(f"| {resid} | " + " | ".join(cells) + " |")
+        if not extra6:
+            print("\nAverage score over the tasks (Δ = arm − Pre-Norm, positive = better):\n")
+            print("| arm | " + " | ".join(f"{t} | Δ PN" for t in tags) + " |")
+            print("|" + "---|" * (1 + 2 * len(tags)))
+            for resid in resids:
+                cells = []
+                for t in tags:
+                    v = (sel.get((resid, t)) or {}).get("avg_score")
+                    pn = (sel.get(("prenorm", t)) or {}).get("avg_score")
+                    cells += [fmt(v), fmt(v - pn if v is not None and pn is not None else None, sign=True)]
+                print(f"| {resid} | " + " | ".join(cells) + " |")
         for t in tags:
             print(f"\nPer task at {t}:\n")
-            print("| arm | " + " | ".join(tasks) + " |")
-            print("|" + "---|" * (1 + len(tasks)))
+            print("| arm | " + " | ".join(columns) + " |")
+            print("|" + "---|" * (1 + len(columns)))
             for resid in resids:
                 row = sel.get((resid, t))
                 if row is None:
                     continue
-                print(f"| {resid} | " + " | ".join(fmt(row.get(f"score/{k}"), 3) for k in tasks) + " |")
-                out.append({"config": config, "arm": resid, "tag": t, "iteration": row.get("iteration"),
-                            "avg_score": row.get("avg_score"),
-                            **{k: row.get(f"score/{k}") for k in tasks}})
+                values = {name: row.get(key) for name, key in columns.items()}
+                print(f"| {resid} | " + " | ".join(fmt(v, 3) for v in values.values()) + " |")
+                result = {"config": config, "arm": resid, "tag": t, "iteration": row.get("iteration")}
+                if not extra6:
+                    result["avg_score"] = row.get("avg_score")
+                out.append({**result, **values})
     if out:
         fields = list(dict.fromkeys(k for r in out for k in r))
-        with open(os.path.join(args.out_dir, "bench.csv"), "w", newline="") as fh:
+        path = os.path.join(args.out_dir, "bench_extra6.csv" if extra6 else "bench.csv")
+        with open(path, "w", newline="") as fh:
             w = csv.DictWriter(fh, fieldnames=fields)
             w.writeheader()
             w.writerows(out)
-        print(f"\nwrote {args.out_dir}/bench.csv")
+        print(f"\nwrote {path}")
 
 
 def main():

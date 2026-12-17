@@ -21,7 +21,7 @@ collect: the newest results_<date>.json lm-eval wrote in <eval dir> -> <eval dir
 --summary file (repeatable; default <eval dir>/../summary.jsonl): model, run / tag / iteration (ladder exports), LM head, settings,
 every metric as "<task>/<metric>" (the ",none" filter suffix dropped), "score/<task>" for each requested task
 (acc_norm, else acc, else exact_match, else the first metric) and "avg_score": the mean of the requested tasks'
-scores that are accuracies.
+scores that are accuracies. The extra6 preset reports individual metrics only.
 """
 
 import argparse
@@ -168,21 +168,31 @@ def collect(model_dir: str, out_dir: str, tasks: List[str], summaries: Optional[
         raise SystemExit(f"no results_*.json in {out_dir} (lm-eval failed?)")
     with open(files[-1]) as f:
         res = json.load(f)
-    with open(os.path.join(out_dir, "results.json"), "w") as f:
-        json.dump(res, f, indent=2)
     metrics = flatten_metrics(res.get("results", {}))
     for name, entry in (res.get("groups") or {}).items():   # older lm-eval keeps group scores apart
         metrics.update({k: v for k, v in flatten_metrics({name: entry}).items() if k not in metrics})
     scores: Dict[str, float] = {}
     score_metric: Dict[str, str] = {}
     missing = []
-    for task in tasks:
-        got = task_score(metrics, task)
-        if got is None:
-            missing.append(task)
-            continue
-        score_metric[task], scores[task] = got
-    accuracies = [v for t, v in scores.items() if score_metric[t].split(",")[0] in ACCURACY_METRICS]
+    if extra.get("task_set") == "extra6":
+        # Both MMLU formats use the same questions. Keep separate scores and skip the aggregate.
+        score_metric = {task: "em" if task == "record" else "acc" for task in tasks}
+        required = [f"{task}/{metric}" for task, metric in score_metric.items()] + ["record/f1"]
+        absent = [key for key in required if key not in metrics]
+        if absent:
+            raise SystemExit(f"Missing extra6 metrics in {files[-1]}: {', '.join(absent)}")
+        scores = {task: metrics[f"{task}/{metric}"] for task, metric in score_metric.items()}
+        accuracies = []
+    else:
+        for task in tasks:
+            got = task_score(metrics, task)
+            if got is None:
+                missing.append(task)
+                continue
+            score_metric[task], scores[task] = got
+        accuracies = [v for t, v in scores.items() if score_metric[t].split(",")[0] in ACCURACY_METRICS]
+    with open(os.path.join(out_dir, "results.json"), "w") as f:
+        json.dump(res, f, indent=2)
     meta = read_json(os.path.join(model_dir, "export_meta.json")) or {}
     run, tag, iteration = name_tag_iter(model_dir)
     head = meta.get("lm_head") or {}
@@ -252,6 +262,11 @@ def main(argv=None) -> None:
                  "limit": None if args.limit in (None, "") else float(args.limit), "tokens": args.tokens}
         row = collect(args.model, args.out, [t for t in args.tasks.split(",") if t], args.summary, extra)
         scores = {k[len("score/"):]: round(v, 4) for k, v in row.items() if k.startswith("score/")}
+        if args.task_set == "extra6":
+            scores["record/em"] = scores.pop("record")
+            scores["record/f1"] = round(row["record/f1"], 4)
+            print(f"[lm_eval] {row['name']}: {scores}")
+            return
         avg = row["avg_score"]
         print(f"[lm_eval] {row['name']}: avg_score {avg if avg is None else round(avg, 4)} over "
               f"{row['avg_score_tasks']} tasks; {scores}")

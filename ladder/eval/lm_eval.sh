@@ -11,10 +11,11 @@
 #   MODEL        one or more HF directories, space-separated; globs are expanded when the job runs, so a pattern
 #                such as ".../hf/*_iter*" picks up every export present by then (in version order)
 # Optional:
-#   TASK_SET     task preset (ladder/eval/task_sets.sh), each one adding to the previous; their data: ladder/eval/
+#   TASK_SET     task preset (ladder/eval/task_sets.sh). For the data see ladder/eval/
 #                download_datasets.sh, checked by ladder/eval/check_datasets.sh:
 #                  small (default)  hellaswag arc_easy arc_challenge piqa winogrande openbookqa sciq boolq
 #                                   lambada_openai copa social_iqa commonsense_qa   (log-likelihood, 0-shot)
+#                  extra6           mmlu_continuation mmlu race record multirc truthfulqa_mc2 (separate from small)
 #                  core      + mmlu race wikitext xstorycloze_en truthfulqa_mc2 mmlu_continuation logiqa ceval-valid
 #                              cmmlu   (log-likelihood; each task at its default shots, 0 for most)
 #                  extended  + agieval_en agieval_cn leaderboard_mmlu_pro leaderboard_bbh leaderboard_gpqa

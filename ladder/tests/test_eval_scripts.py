@@ -26,6 +26,7 @@ SCRUB = ("HEAD", "MARGIN_D", "MARGIN_REVERSE", "HEAD_SCALE", "SFN_WEIGHT", "CONF
          "MHC_RECOMPUTE", "GPUS", "CUDA_VISIBLE_DEVICES", "EVAL_GPUS")
 SMALL = ("hellaswag,arc_easy,arc_challenge,piqa,winogrande,openbookqa,sciq,boolq,lambada_openai,copa,social_iqa,"
          "commonsense_qa")
+EXTRA6 = "mmlu_continuation,mmlu,race,record,multirc,truthfulqa_mc2"
 RUN = "llama3_r1_muon_lr2.8e-3_hfn_d0.02"
 
 
@@ -200,6 +201,32 @@ def test_lm_eval_export_convention_and_layout(tmp_path):
     assert cmd[cmd.index("--output_path") + 1].endswith("/tpp50_iter17500_arc_easy_humaneval_limit200/results.json")
 
 
+def test_extra6_plans_and_cache(tmp_path):
+    env = {"TASK_SET": "extra6", "EVAL_DATA_DIR": tmp_path}
+    check = run_script("ladder/eval/check_datasets.sh", env)
+    assert check.returncode == 0 and f"--tasks {EXTRA6} " in check.stdout
+    plan = run_script("ladder/eval/download_datasets.sh", {**env, "HFD": __file__})
+    assert plan.returncode == 0, plan.stderr
+    assert {line.split("]")[0][5:] for line in plan.stdout.splitlines() if line.startswith(">>> [")} == {
+        "cais/mmlu", "EleutherAI/race", "aps/super_glue", "truthfulqa/truthful_qa"}
+    model = make_export(tmp_path / RUN / "hf" / "tpp20_iter7000")
+    root = tmp_path / "evals"
+    done = root / RUN / model.name
+    done.mkdir(parents=True)
+    (done / "results.json").write_text("{}")
+    env.update(MODEL=model, EVAL_ROOT=root)
+    plan = run_script("ladder/eval/lm_eval.sh", env)
+    assert plan.returncode == 0, plan.stderr
+    cmd = model_args(plus_lines(plan.stdout)[0])[1]
+    assert cmd[cmd.index("--tasks") + 1] == EXTRA6
+    extra = root / RUN / f"{model.name}_extra6"
+    assert cmd[cmd.index("--output_path") + 1] == str(extra / "results.json")
+    extra.mkdir()
+    (extra / "results.json").write_text("{}")
+    assert "results.json exists, skipped" in run_script("ladder/eval/lm_eval.sh", env).stdout
+    assert not set(SMALL.split(",")) & set(EXTRA6.split(","))
+
+
 def test_lm_eval_reference_model_and_overrides(tmp_path):
     ref = tmp_path / "models" / "Qwen3-0.6B-Base"
     ref.mkdir(parents=True)
@@ -364,6 +391,39 @@ def test_collect(tmp_path):
     assert row["hellaswag/acc"] == 0.4
     with pytest.raises(SystemExit):
         util.main(["collect", "--model", str(exp), "--out", str(tmp_path), "--tasks", "hellaswag"])
+
+
+def test_extra6_collection_and_report(tmp_path):
+    run = "llama3_r2_muon_lr2e-3_mhc4"
+    model = make_export(tmp_path / run / "hf" / "tpp20_iter11000", iteration=11000)
+    summary = tmp_path / "summary.jsonl"
+    summary.write_text(json.dumps(dict(run=run, tag="tpp20", iteration=11000, task_set="small",
+                                       tasks=["piqa"], avg_score=0.7, **{"score/piqa": 0.7})) + "\n")
+    results = {"results": {"record": {"sample_len": 10000, "f1,none": 0.45, "em,none": 0.42},
+                           "race": {"acc,none": 0.3}, "multirc": {"acc,none": 0.5},
+                           "truthfulqa_mc2": {"acc,none": 0.48}},
+               "groups": {"mmlu": {"acc,none": 0.25}, "mmlu_continuation": {"acc,none": 0.32}}}
+    raw = tmp_path / "results_2026-12-17.json"
+    raw.write_text(json.dumps(results))
+    args = (str(model), str(tmp_path), EXTRA6.split(","), [str(summary)], {"task_set": "extra6"})
+    row = util.collect(*args)
+    assert row["score/record"] == 0.42 and row["score_metric"]["record"] == "em"
+    assert row["avg_score"] is None and row["avg_score_tasks"] == 0
+    for preset in ("small", "extra6"):
+        subprocess.run([sys.executable, "ladder/DAHC/report.py", "--bench", str(summary), "--task-set", preset,
+                        "--out-dir", str(tmp_path)], cwd=REPO, check=True)
+    assert "avg_score,piqa" in (tmp_path / "bench.csv").read_text()
+    header, values = (tmp_path / "bench_extra6.csv").read_text().splitlines()
+    columns = dict(zip(header.split(","), values.split(",")))
+    assert "avg_score" not in columns and "piqa" not in columns
+    assert columns["mmlu"] == "0.25" and columns["mmlu_continuation"] == "0.32"
+    assert columns["record_em"] == "0.42" and columns["record_f1"] == "0.45"
+    del results["groups"]["mmlu"]
+    raw.write_text(json.dumps(results))
+    (tmp_path / "results.json").unlink()
+    with pytest.raises(SystemExit, match="mmlu/acc"):
+        util.collect(*args)
+    assert not (tmp_path / "results.json").exists() and len(summary.read_text().splitlines()) == 2
 
 
 FAKE_VLLM_PYTHON = """#!/bin/bash

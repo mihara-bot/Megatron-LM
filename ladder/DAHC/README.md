@@ -214,6 +214,20 @@ python ladder/DAHC/report.py --bench logs/pretrain_evals/summary.jsonl --configs
 - The report prints the average and per-task scores per arm and tag with Δ vs Pre-Norm (positive =
   better), and writes `logs/dahc/bench.csv`.
 
+For the six additional benchmarks, use the same final checkpoints and a separate task set.
+The following commands select Pre-Norm, mHC-3 and mHC-4 on Llama3-R2. Add `r2-da_front` to
+`CHAINS` when its checkpoints are ready. Use `DRY_RUN=1` to preview the submissions.
+
+```bash
+IDLE=1 RUNGS=dahc CHAINS="r2-plain r2-mhc3 r2-mhc4" TAGS="tpp20 tpp50" TASK_SET=extra6 bash ladder/eval/run_eval.sh
+python ladder/DAHC/report.py --bench logs/pretrain_evals/summary.jsonl --configs llama3_r2 --task-set extra6
+```
+
+The export job reuses verified exports. The evaluation skips completed `_extra6` directories.
+`logs/dahc/bench_extra6.csv` lists MMLU-Continuation, MMLU, RACE-High, MultiRC, TruthfulQA MC2
+and both ReCoRD metrics (EM and F1). Keep the original `small` average for comparisons across runs.
+Use the default `TASK_SET=small` separately for any missing 12-task results.
+
 ## Reading the results
 
 - **mHC-4 vs Pre-Norm** first: if mHC-4 does not beat Pre-Norm at this scale, the DA question is moot

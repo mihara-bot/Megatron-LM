@@ -90,6 +90,13 @@ MODEL="$OUT_ROOT/runs/llama3_r1_muon_lr2.8e-3_hfn_d0.02/hf/*_iter*" VLLM_PYTHON=
 - hellaswag, arc_easy, arc_challenge, piqa, winogrande, openbookqa
 - sciq, boolq, lambada_openai, copa, social_iqa, commonsense_qa
 
+`TASK_SET=extra6` adds a separate evaluation for checkpoints with or without existing `small` results.
+It runs MMLU-Continuation, MMLU, RACE-High, ReCoRD, MultiRC and TruthfulQA MC2.
+The two MMLU formats score the same questions. Compare their accuracies separately.
+ReCoRD reports exact match and F1. The other five tasks report accuracy.
+The preset writes to `<name>_extra6/` and leaves `avg_score` null so the original 12-task mean stays comparable.
+Both `download_datasets.sh` and `check_datasets.sh` accept `TASK_SET=extra6`.
+
 `core`, `extended` and `all` are compass-merge's presets. Each one adds to the previous: mmlu, race, wikitext, ... in
 `core`; generation tasks in `extended` and `all`. `TASKS=a,b` overrides the preset, `NUM_FEWSHOT` sets the shots for
 every task, and `LIMIT` caps each task, for smoke tests.
@@ -115,7 +122,7 @@ the checkpoints. For a model at `<run dir>/hf/<name>`:
   run, for comparisons across runs) with:
   - run, tag and iteration, LM head and margin;
   - `score/<task>` (acc_norm, else acc);
-  - `avg_score` over the requested tasks;
+  - `avg_score` over accuracy metrics, omitted from the `extra6` report;
   - every `<task>/<metric>`.
 
 A non-default TASK_SET / TASKS / NUM_FEWSHOT / LIMIT / TOKENS adds a suffix to the output directory, so a subset

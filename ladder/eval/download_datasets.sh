@@ -1,6 +1,6 @@
 #!/bin/bash
 # Downloads, with hfd.sh, the Hugging Face datasets of the lm-eval task sets of ladder/eval/lm_eval.sh (TASK_SET
-# small, core, extended, all), plus the code_eval metric of humaneval / mbpp, so the evaluation runs on nodes that
+# small, extra6, core, extended, all), plus the code_eval metric of humaneval / mbpp, so the evaluation runs on nodes that
 # cannot reach the Hub. Moved from compass-merge (launchers/download_lm_eval_datasets.sh); a login node is enough:
 #
 #   bash ladder/eval/download_datasets.sh                  # every set
@@ -24,7 +24,7 @@
 # The repo lists below follow one lm-eval version; ladder/eval/check_datasets.sh checks them against the installed one
 # (it loads every task offline) and prints the EVAL_DATASETS="..." call for anything missing or unfinished.
 #
-# Repos by the task set that first needs them (TASK_SET downloads its own and those of the sets before it):
+# extra6 uses just four repos shared with small and core. The other presets are cumulative.
 #   small     Rowan/hellaswag allenai/ai2_arc baber/piqa allenai/winogrande allenai/openbookqa allenai/sciq
 #             aps/super_glue (boolq, copa) EleutherAI/lambada_openai tau/commonsense_qa, and for social_iqa both
 #             allenai/social_i_qa and lighteval/siqa (which one a task reads depends on the lm-eval version)
@@ -69,10 +69,11 @@ EXTENDED_DATASETS="$AGIEVAL TIGER-Lab/MMLU-Pro SaylorTwift/bbh Idavidrein/gpqa T
 ALL_DATASETS="EleutherAI/hendrycks_math EleutherAI/drop openai/openai_humaneval google-research-datasets/mbpp"
 case "$TASK_SET" in
     small)    SET_DATASETS="$SMALL_DATASETS"; SET_METRICS="" ;;
+    extra6)   SET_DATASETS="cais/mmlu EleutherAI/race aps/super_glue truthfulqa/truthful_qa"; SET_METRICS="" ;;
     core)     SET_DATASETS="$SMALL_DATASETS $CORE_DATASETS"; SET_METRICS="" ;;
     extended) SET_DATASETS="$SMALL_DATASETS $CORE_DATASETS $EXTENDED_DATASETS"; SET_METRICS="" ;;
     all)      SET_DATASETS="$SMALL_DATASETS $CORE_DATASETS $EXTENDED_DATASETS $ALL_DATASETS"; SET_METRICS=code_eval ;;
-    *) echo "TASK_SET must be small, core, extended or all, got $TASK_SET" >&2; exit 1 ;;
+    *) echo "TASK_SET must be small, extra6, core, extended or all, got $TASK_SET" >&2; exit 1 ;;
 esac
 EVAL_DATASETS=${EVAL_DATASETS:-$SET_DATASETS}
 EVAL_METRICS=${EVAL_METRICS-$SET_METRICS}
