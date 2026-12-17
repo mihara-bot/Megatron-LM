@@ -1,5 +1,6 @@
 #!/bin/bash
-# HF export + lm-eval (vLLM) of pretraining runs (ladder/EVAL.md). Per run, two 1-GPU jobs, afterok between them:
+# HF export + lm-eval (vLLM) of pretraining runs (ladder/EVAL.md). Per run, two jobs, afterok between them (export on
+# 1 GPU; eval on EVAL_GPUS, default 2, one model per GPU in parallel):
 #   export  Megatron env: ladder/eval/export.sh -> <run>/hf/<tag>_iter<N> for each checkpoint directory whose run
 #           has finished its decay (main at TPP_MAX, tpp20, tpp50, ...; unfinished ones are skipped)
 #   eval    vLLM env: ladder/eval/lm_eval.sh on every export of the run -> logs/pretrain_evals/<run>/<tag>_iter<N>/
@@ -28,6 +29,10 @@ export OPT=${OPT:-muon}
 IDLE=${IDLE:-0}
 SBATCH_1GPU=(sbatch --parsable -A polaris -p polaris -N 1 --ntasks-per-node=1 --gpus-per-node=1
              --cpus-per-task=16 --mem=128G -o logs/%x-%j.out --open-mode=append)
+# The eval job: lm_eval.sh evaluates one model per GPU in parallel (a run's TPP20 / TPP50 exports at once on 2).
+EVAL_GPUS=${EVAL_GPUS:-2}
+SBATCH_EVAL=(sbatch --parsable -A polaris -p polaris -N 1 --ntasks-per-node=1 --gpus-per-node="$EVAL_GPUS"
+             --cpus-per-task=$((16 * EVAL_GPUS)) --mem=$((128 * EVAL_GPUS))G -o logs/%x-%j.out --open-mode=append)
 JOB_VARS=(CONFIG OPT LR HEAD MARGIN_D MARGIN_REVERSE HEAD_SCALE SFN_WEIGHT RESID RUN TAGS ITERS MODEL TASK_SET TASKS)
 
 submit() {   # submit <sbatch command>: its job id; with DRY_RUN=1 print it instead, and use the job name as the id
@@ -96,7 +101,7 @@ eval_chain() (
     esac
     case ",$steps," in *,eval,*)
         export MODEL=$models
-        eval_job=$(submit "${SBATCH_1GPU[@]}" $(qos eval) -J "lm-eval-$name" -t 06:00:00 \
+        eval_job=$(submit "${SBATCH_EVAL[@]}" $(qos eval) -J "lm-eval-$name" -t 06:00:00 \
             ${export_job:+--dependency=afterok:$export_job} --wrap 'srun --ntasks=1 ht-run bash ladder/eval/lm_eval.sh') ;;
     esac
     echo "== $name: $run_dir$( [ "$idle" = 0 ] || echo " (idle QoS: $idle)" )"

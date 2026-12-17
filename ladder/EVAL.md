@@ -9,7 +9,7 @@ export runs in the Megatron environment, the eval in the vLLM one.
 | datasets (once) | `ladder/eval/download_datasets.sh`, then `check_datasets.sh` | any python3 / vLLM | 0 | `$EVAL_DATA_DIR/<org>/<name>` |
 | lm-eval install (once) | `pip install -e` (below) | vLLM | 0 | lm_eval in the vLLM venv |
 | export | `ladder/eval/export.sh` | Megatron | 1 | `<run>/hf/<tag>_iter<N>` |
-| eval | `ladder/eval/lm_eval.sh` | vLLM | 1 | `logs/pretrain_evals/<run>/<tag>_iter<N>/results.json`, `summary.jsonl` |
+| eval | `ladder/eval/lm_eval.sh` | vLLM | 1 per model in parallel (`run_eval.sh`: 2) | `logs/pretrain_evals/<run>/<tag>_iter<N>/results.json`, `summary.jsonl` |
 | both, per run | `ladder/eval/run_eval.sh` | (submits) | | export job, then eval job with afterok |
 
 ## 1. Once per cluster
@@ -70,7 +70,13 @@ CONFIG=llama3_r1 OPT=muon LR=2.8e-3 HEAD=hfn MARGIN_D=0.02 \
 - **LR trajectories:** `ITERS=all` exports every kept checkpoint. These are mid-schedule, not decayed.
 - **Tokenizer:** the training run's own, read from its command.
 
-## 3. Eval (vLLM env, 1 GPU)
+## 3. Eval (vLLM env, one GPU per model)
+
+With several GPUs, `lm_eval.sh` evaluates the models in parallel, one per GPU (`GPUS`, default the job's
+`CUDA_VISIBLE_DEVICES`). Each model's run is unchanged, so the results are the same as on one GPU. Each model's
+output then goes only to its log, and the summaries are written in model order after all have finished.
+`run_eval.sh` gives the eval job `EVAL_GPUS` (default 2) GPUs, so a run's TPP20 and TPP50 exports evaluate at once:
+two Llama3-R2 exports, 12 small tasks, took 183 s on 2 GPUs against about 350 s on one (2026-12-17).
 
 ```bash
 MODEL="$OUT_ROOT/runs/llama3_r1_muon_lr2.8e-3_hfn_d0.02/hf/*_iter*" VLLM_PYTHON=/fast/users/zhuangxinlin/envs/vllm/bin/python \

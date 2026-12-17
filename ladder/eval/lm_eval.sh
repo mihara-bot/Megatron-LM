@@ -1,7 +1,8 @@
 #!/bin/bash
 # lm-evaluation-harness, vLLM backend, on Hugging Face model directories: the exports of ladder/eval/export.sh (or
-# ladder/sft/export.sh), or any HF causal LM as a reference. One GPU, the vLLM environment
-# (ladder/env/setup_vllm_env.sh) with lm-eval installed in it (ladder/EVAL.md):
+# ladder/sft/export.sh), or any HF causal LM as a reference. The vLLM environment (ladder/env/setup_vllm_env.sh) with
+# lm-eval installed in it (ladder/EVAL.md). One lm-eval process per GPU of the job: with several GPUs the models are
+# evaluated in parallel, one per GPU (each model's run is the same as on one GPU, so the results do not change):
 #   MODEL="$OUT_ROOT/runs/<run>/hf/*_iter*" VLLM_PYTHON=<vllm env>/bin/python \
 #     sbatch -J lm-eval -A polaris -p polaris -N 1 --ntasks-per-node=1 --gpus-per-node=1 --cpus-per-task=16 \
 #     --mem=128G -t 04:00:00 -o logs/%x-%j.out --wrap 'srun --ntasks=1 ht-run bash ladder/eval/lm_eval.sh'
@@ -39,6 +40,7 @@
 #   ALLOW_HF_MISMATCH=1   warn instead of failing when the vLLM environment's transformers / tokenizers differ from
 #                the versions in the model's export_meta.json
 #   FORCE=1      re-evaluate a model whose results.json exists; DRY_RUN=1 print the commands only
+#   GPUS         the GPUs to use, comma-separated (default: CUDA_VISIBLE_DEVICES, else every GPU nvidia-smi lists)
 # Output: <eval dir>/results_<date>.json (lm-eval), results.json (copy of the latest), lm_eval_<stamp>.log,
 # samples_*.jsonl (LOG_SAMPLES=1); one line per model in <eval dir>/../summary.jsonl (per run) and in
 # <EVAL_ROOT>/summary.jsonl (every run): "score/<task>", "avg_score", every "<task>/<metric>", run / tag / iteration /
@@ -140,8 +142,25 @@ fi
 echo "== tasks ($TASK_SET_NAME): $TASKS"
 echo "== results: ${EVAL_DIR:-$EVAL_ROOT/<run>/<name>$SUFFIX}"
 
+# One lm-eval process per GPU. CUDA_VISIBLE_DEVICES may hold GPU UUIDs (Polaris' ht-run); run_isolated.sh turns a
+# single UUID into the index vLLM needs.
+if [ -n "${GPUS:-}" ]; then
+    IFS=, read -r -a GPU_LIST <<< "$GPUS"
+elif [ -n "${CUDA_VISIBLE_DEVICES:-}" ]; then
+    IFS=, read -r -a GPU_LIST <<< "$CUDA_VISIBLE_DEVICES"
+elif [ "${DRY_RUN:-0}" != 1 ] && command -v nvidia-smi >/dev/null; then
+    mapfile -t GPU_LIST < <(nvidia-smi --query-gpu=index --format=csv,noheader)
+else
+    GPU_LIST=(0)
+fi
+GPU_LIST=(${GPU_LIST[@]// /})
+
 FAILED=()
 STAMP=$(date +%Y%m%d-%H%M%S)
+J_MODEL=()      # models to evaluate, with their output directory, lm-eval --model_args and token convention
+J_OUT=()
+J_MARGS=()
+J_CONV=()
 for m in ${MODELS[@]+"${MODELS[@]}"}; do
     out=${EVAL_DIR:-$(eval_dir "$m")}
     if [ -f "$out/results.json" ] && [ "${FORCE:-0}" != 1 ]; then
@@ -161,23 +180,59 @@ for m in ${MODELS[@]+"${MODELS[@]}"}; do
          --output_path "$out/results.json" "${LM_EVAL_FLAGS[@]}")
     echo "+ (tokens: $CONVENTION) ${cmd[*]}"
     if [ "${DRY_RUN:-0}" = 1 ]; then continue; fi
+    J_MODEL+=("$m"); J_OUT+=("$out"); J_MARGS+=("$margs"); J_CONV+=("$CONVENTION")
+done
+
+run_model() {   # run_model <model> <out> <model args> <gpu> <tee>: preflight + lm-eval on one GPU; 0 on success
+    local m=$1 out=$2 margs=$3 log=$2/lm_eval_${STAMP}.log cmd
+    export CUDA_VISIBLE_DEVICES=$4
+    cmd=("$VLLM_PYTHON" -m lm_eval run --model vllm --model_args "$margs" --tasks "$TASKS"
+         --output_path "$out/results.json" "${LM_EVAL_FLAGS[@]}")
     mkdir -p "$out"
     rm -f "$out/results.json"
-    if ! bash ladder/sft/eval/run_isolated.sh "$VLLM_PYTHON" ladder/eval/lm_eval_util.py preflight "$m" \
-            ${PREFLIGHT_FLAGS[@]+"${PREFLIGHT_FLAGS[@]}"}; then
-        FAILED+=("$m"); continue
-    fi
+    bash ladder/sft/eval/run_isolated.sh "$VLLM_PYTHON" ladder/eval/lm_eval_util.py preflight "$m" \
+        ${PREFLIGHT_FLAGS[@]+"${PREFLIGHT_FLAGS[@]}"} || return 1
     # Without the Megatron shell's PYTHONPATH / torch libraries; from EVAL_DATA_DIR, where load_dataset("<org>/<name>")
     # finds the local copy (a path relative to the working directory). PYTHONSAFEPATH keeps that directory off
     # sys.path, so a dataset directory such as openai/ cannot shadow a package.
-    if ! (cd "$RUN_FROM" && PYTHONSAFEPATH=1 bash "$REPO/ladder/sft/eval/run_isolated.sh" "${cmd[@]}") 2>&1 \
-            | tee "$out/lm_eval_${STAMP}.log"; then
+    if [ "$5" = 1 ]; then
+        (cd "$RUN_FROM" && PYTHONSAFEPATH=1 bash "$REPO/ladder/sft/eval/run_isolated.sh" "${cmd[@]}") 2>&1 | tee "$log"
+    else   # several models at once: each one's output only in its own log
+        (cd "$RUN_FROM" && PYTHONSAFEPATH=1 bash "$REPO/ladder/sft/eval/run_isolated.sh" "${cmd[@]}") > "$log" 2>&1
+    fi
+}
+
+NG=${#GPU_LIST[@]}
+STATUS=$(mktemp -d)
+trap 'rm -rf "$STATUS"' EXIT
+if [ "${#J_MODEL[@]}" -gt 0 ]; then echo "== ${#J_MODEL[@]} model(s) on $NG GPU(s): ${GPU_LIST[*]}"; fi
+declare -a SLOT_PID=()
+for i in ${!J_MODEL[@]}; do
+    slot=$((i % NG))
+    if [ "$NG" -eq 1 ]; then
+        # Called as a condition, so set -e does not end the script when a model fails.
+        if run_model "${J_MODEL[$i]}" "${J_OUT[$i]}" "${J_MARGS[$i]}" "${GPU_LIST[0]}" 1; then rc=0; else rc=1; fi
+        echo "$rc" > "$STATUS/$i"
+        continue
+    fi
+    if [ -n "${SLOT_PID[$slot]:-}" ]; then wait "${SLOT_PID[$slot]}" || true; fi   # this GPU's previous model
+    echo "== GPU ${GPU_LIST[$slot]}: ${J_MODEL[$i]} (log ${J_OUT[$i]}/lm_eval_${STAMP}.log)"
+    ( if run_model "${J_MODEL[$i]}" "${J_OUT[$i]}" "${J_MARGS[$i]}" "${GPU_LIST[$slot]}" 0; then rc=0; else rc=1; fi
+      echo "$rc" > "$STATUS/$i" ) &
+    SLOT_PID[$slot]=$!
+done
+wait
+# Summaries one model at a time, in model order, after every lm-eval has finished.
+for i in ${!J_MODEL[@]}; do
+    m=${J_MODEL[$i]} out=${J_OUT[$i]}
+    if [ "$(cat "$STATUS/$i" 2>/dev/null)" != 0 ]; then
         echo "$m: lm-eval failed (log: $out/lm_eval_${STAMP}.log)" >&2
         FAILED+=("$m"); continue
     fi
     if ! python3 ladder/eval/lm_eval_util.py collect --model "$m" --out "$out" --tasks "$TASKS" \
             --summary "$(dirname "$out")/summary.jsonl" --summary "$EVAL_ROOT/summary.jsonl" \
-            --task-set "$TASK_SET_NAME" --num-fewshot "${NUM_FEWSHOT:-}" --limit "${LIMIT:-}" --tokens "$CONVENTION"; then
+            --task-set "$TASK_SET_NAME" --num-fewshot "${NUM_FEWSHOT:-}" --limit "${LIMIT:-}" \
+            --tokens "${J_CONV[$i]}"; then
         FAILED+=("$m")
     fi
 done

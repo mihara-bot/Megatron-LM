@@ -23,7 +23,7 @@ SCRUB = ("HEAD", "MARGIN_D", "MARGIN_REVERSE", "HEAD_SCALE", "SFN_WEIGHT", "CONF
          "TOKENIZER", "OUT_ROOT", "FORCE", "ALLOW_UNFINISHED", "MODEL", "TASK_SET", "TASKS", "NUM_FEWSHOT", "LIMIT",
          "TOKENS", "EVAL_DIR", "EVAL_ROOT", "EVAL_DATA_DIR", "VLLM_PYTHON", "LOG_SAMPLES", "MODEL_ARGS", "ALLOW_HF_MISMATCH",
          "CHAINS", "RUNGS", "IDLE", "STEPS", "MODE", "TPP", "STOP_TPP", "DRY_RUN", "RESID", "MHC_FUSED",
-         "MHC_RECOMPUTE")
+         "MHC_RECOMPUTE", "GPUS", "CUDA_VISIBLE_DEVICES", "EVAL_GPUS")
 SMALL = ("hellaswag,arc_easy,arc_challenge,piqa,winogrande,openbookqa,sciq,boolq,lambada_openai,copa,social_iqa,"
          "commonsense_qa")
 RUN = "llama3_r1_muon_lr2.8e-3_hfn_d0.02"
@@ -364,6 +364,58 @@ def test_collect(tmp_path):
     assert row["hellaswag/acc"] == 0.4
     with pytest.raises(SystemExit):
         util.main(["collect", "--model", str(exp), "--out", str(tmp_path), "--tasks", "hellaswag"])
+
+
+FAKE_VLLM_PYTHON = """#!/bin/bash
+# Stands in for the vLLM env's python: preflight passes; `-m lm_eval run` writes a results file (fails for a model whose
+# path contains "bad") and records which GPU it was given.
+case " $* " in *" preflight "*) echo preflight ok; exit 0 ;; esac
+model=$(printf '%s\\n' "$@" | sed -n 's/^pretrained=\\([^,]*\\).*/\\1/p')
+prev=""
+for a in "$@"; do [ "$prev" = --output_path ] && out=$(dirname "$a"); prev=$a; done
+echo "$(basename "$model") $CUDA_VISIBLE_DEVICES" >> "$GPU_LOG"
+sleep 1
+case "$model" in *bad*) echo "lm-eval crashed"; exit 1 ;; esac
+cp "$RESULTS_FILE" "$out/results_2026-12-17T10-00-00.json"
+"""
+
+
+def test_lm_eval_one_model_per_gpu(tmp_path):
+    hf = tmp_path / "runs" / RUN / "hf"
+    for name in ("tpp20_iter7000", "tpp50_iter17500", "main_bad_iter35000"):
+        make_export(hf / name)
+    fake = tmp_path / "python"
+    fake.write_text(FAKE_VLLM_PYTHON)
+    fake.chmod(0o755)
+    (tmp_path / "results.json").write_text(json.dumps(RESULTS))
+    evals = tmp_path / "evals"
+    res = run_script("ladder/eval/lm_eval.sh", {
+        "MODEL": f"{hf}/*_iter*", "VLLM_PYTHON": fake, "EVAL_ROOT": evals, "EVAL_DATA_DIR": tmp_path / "nope",
+        "TASKS": "hellaswag,winogrande", "CUDA_VISIBLE_DEVICES": "3,5", "GPU_LOG": tmp_path / "gpus.log",
+        "RESULTS_FILE": tmp_path / "results.json"}, dry=False)
+    assert res.returncode == 1 and "main_bad_iter35000: lm-eval failed" in res.stderr   # one failure, the rest done
+    assert "== 3 model(s) on 2 GPU(s): 3 5" in res.stdout
+    gpus = dict(line.split() for line in (tmp_path / "gpus.log").read_text().splitlines())
+    # version order main, tpp20, tpp50 -> GPUs 3, 5, 3 (round-robin)
+    assert gpus == {"main_bad_iter35000": "3", "tpp20_iter7000": "5", "tpp50_iter17500": "3"}
+    rows = [json.loads(l) for l in (evals / "summary.jsonl").read_text().splitlines()]
+    assert [r["name"] for r in rows] == ["tpp20_iter7000", "tpp50_iter17500"]   # in model order, after all finished
+    assert "crashed" in (evals / RUN / "main_bad_iter35000_hellaswag_winogrande").glob("lm_eval_*.log").__next__().read_text()
+    # one GPU: as before, the output is also on stdout
+    res = run_script("ladder/eval/lm_eval.sh", {
+        "MODEL": f"{hf}/tpp20_iter7000", "VLLM_PYTHON": fake, "EVAL_ROOT": evals, "FORCE": "1",
+        "EVAL_DATA_DIR": tmp_path / "nope", "TASKS": "hellaswag,winogrande", "GPUS": "7",
+        "GPU_LOG": tmp_path / "gpus1.log", "RESULTS_FILE": tmp_path / "results.json"}, dry=False)
+    assert res.returncode == 0, res.stderr
+    assert (tmp_path / "gpus1.log").read_text().split() == ["tpp20_iter7000", "7"]
+
+
+def test_run_eval_eval_job_gpus(tmp_path):
+    res = run_script("ladder/eval/run_eval.sh", {"OUT_ROOT": tmp_path, "CHAINS": "r2-plain"})
+    export, ev = plus_lines(res.stderr)
+    assert "--gpus-per-node=1 " in export and "--gpus-per-node=2 " in ev and "--cpus-per-task=32 " in ev
+    res = run_script("ladder/eval/run_eval.sh", {"OUT_ROOT": tmp_path, "CHAINS": "r2-plain", "EVAL_GPUS": "4"})
+    assert "--gpus-per-node=4 " in plus_lines(res.stderr)[1]
 
 
 # ---- run_eval.sh -----------------------------------------------------------------------------------
