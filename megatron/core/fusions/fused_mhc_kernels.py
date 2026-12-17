@@ -188,26 +188,38 @@ if _TRITON_AVAILABLE:
     )
     @triton.jit
     def _triton_sinkhorn_fwd_kernel(
-        inp_ptr, out_ptr, M_init_ptr, N_batch, eps, HC: tl.constexpr, NUM_ITERS: tl.constexpr
+        inp_ptr,
+        out_ptr,
+        M_init_ptr,
+        N_batch,
+        eps,
+        HC: tl.constexpr,
+        NUM_ITERS: tl.constexpr,
+        HC_P2: tl.constexpr,
     ):
-        """Grid: (N_batch,). Each program handles one [HC, HC] matrix."""
+        """Grid: (N_batch,). Each program handles one [HC, HC] matrix.
+
+        The tile is [HC_P2, HC_P2] (HC_P2 = next power of two); padded entries stay 0.
+        """
         pid = tl.program_id(0)
         if pid >= N_batch:
             return
 
         base = pid * HC * HC
-        offs_r = tl.arange(0, HC)
-        offs_c = tl.arange(0, HC)
+        offs_r = tl.arange(0, HC_P2)
+        offs_c = tl.arange(0, HC_P2)
+        valid = (offs_r < HC)[:, None] & (offs_c < HC)[None, :]
         mat_ptrs = base + offs_r[:, None] * HC + offs_c[None, :]
 
-        logits = tl.load(inp_ptr + mat_ptrs).to(tl.float32)
+        logits = tl.load(inp_ptr + mat_ptrs, mask=valid, other=0.0).to(tl.float32)
+        logits = tl.where(valid, logits, -1e30)   # finite: padded rows must not give NaN
         row_max = tl.max(logits, axis=1)
         # Subtract row_max before exp to keep the exponent numerically stable.
-        M = tl.exp2((logits - row_max[:, None]) * TLOG2E)
-        tl.store(M_init_ptr + mat_ptrs, M.to(M_init_ptr.dtype.element_ty))
+        M = tl.where(valid, tl.exp2((logits - row_max[:, None]) * TLOG2E), 0.0)
+        tl.store(M_init_ptr + mat_ptrs, M.to(M_init_ptr.dtype.element_ty), mask=valid)
 
         row_sum = tl.sum(M, axis=1)
-        M = M / row_sum[:, None] + eps
+        M = tl.where(valid, M / row_sum[:, None] + eps, 0.0)
         col_sum = tl.sum(M, axis=0)
         M = M / (col_sum[None, :] + eps)
         for _ in range(NUM_ITERS - 1):
@@ -216,7 +228,7 @@ if _TRITON_AVAILABLE:
             col_sum = tl.sum(M, axis=0)
             M = M / (col_sum[None, :] + eps)
 
-        tl.store(out_ptr + mat_ptrs, M.to(out_ptr.dtype.element_ty))
+        tl.store(out_ptr + mat_ptrs, M.to(out_ptr.dtype.element_ty), mask=valid)
 
     @triton.autotune(
         configs=[triton.Config({}, num_warps=nw) for nw in (1, 2, 4, 8)], key=["HC", "NUM_ITERS"]
@@ -233,36 +245,42 @@ if _TRITON_AVAILABLE:
         eps,
         HC: tl.constexpr,
         NUM_ITERS: tl.constexpr,
+        HC_P2: tl.constexpr,
     ):
-        """Grid: (N_batch,). Each program handles one [HC, HC] backward."""
+        """Grid: (N_batch,). Each program handles one [HC, HC] backward.
+
+        Tiles and the scratch layout use HC_P2 (next power of two); padded entries stay 0.
+        """
         pid = tl.program_id(0)
         if pid >= N_batch:
             return
 
         base = pid * HC * HC
-        M_ws_base = pid * 2 * NUM_ITERS * HC * HC
+        M_ws_base = pid * 2 * NUM_ITERS * HC_P2 * HC_P2
         v_ws_base = pid * NUM_ITERS
-        offs_r = tl.arange(0, HC)
-        offs_c = tl.arange(0, HC)
+        offs_r = tl.arange(0, HC_P2)
+        offs_c = tl.arange(0, HC_P2)
+        valid = (offs_r < HC)[:, None] & (offs_c < HC)[None, :]
         mat_ptrs = base + offs_r[:, None] * HC + offs_c[None, :]
+        ws_tile = offs_r[:, None] * HC_P2 + offs_c[None, :]
 
-        M = tl.load(M_init_ptr + mat_ptrs).to(tl.float32)
+        M = tl.load(M_init_ptr + mat_ptrs, mask=valid, other=0.0).to(tl.float32)
         for t in range(NUM_ITERS):
-            ws_off = M_ws_base + (2 * t) * HC * HC
-            tl.store(ws_M_ptr + ws_off + offs_r[:, None] * HC + offs_c[None, :], M)
+            ws_off = M_ws_base + (2 * t) * HC_P2 * HC_P2
+            tl.store(ws_M_ptr + ws_off + ws_tile, M)
 
             row_sum = tl.sum(M, axis=1)
-            tl.store(ws_rs_ptr + (v_ws_base + t) * HC + offs_r, row_sum)
+            tl.store(ws_rs_ptr + (v_ws_base + t) * HC_P2 + offs_r, row_sum)
             if t == 0:
-                M = M / row_sum[:, None] + eps
+                M = tl.where(valid, M / row_sum[:, None] + eps, 0.0)
             else:
                 M = M / (row_sum[:, None] + eps)
 
-            ws_off = M_ws_base + (2 * t + 1) * HC * HC
-            tl.store(ws_M_ptr + ws_off + offs_r[:, None] * HC + offs_c[None, :], M)
+            ws_off = M_ws_base + (2 * t + 1) * HC_P2 * HC_P2
+            tl.store(ws_M_ptr + ws_off + ws_tile, M)
 
             col_sum = tl.sum(M, axis=0)
-            tl.store(ws_cs_ptr + (v_ws_base + t) * HC + offs_c, col_sum)
+            tl.store(ws_cs_ptr + (v_ws_base + t) * HC_P2 + offs_c, col_sum)
             M = M / (col_sum[None, :] + eps)
 
         # The reverse pass can read scratch written by another warp after layout
@@ -271,37 +289,32 @@ if _TRITON_AVAILABLE:
 
         # M is the final forward output. It is the right value for the first VJP
         # through the last column-normalization step.
-        grad = tl.load(grad_out_ptr + mat_ptrs).to(tl.float32)
+        grad = tl.load(grad_out_ptr + mat_ptrs, mask=valid, other=0.0).to(tl.float32)
         for t_rev in range(NUM_ITERS):
             t = NUM_ITERS - 1 - t_rev
 
-            col_s = tl.load(ws_cs_ptr + (v_ws_base + t) * HC + offs_c).to(tl.float32)
+            col_s = tl.load(ws_cs_ptr + (v_ws_base + t) * HC_P2 + offs_c).to(tl.float32)
             grad = grad / (col_s[None, :] + eps)
             col_corr = tl.sum(grad * M, axis=0)
-            grad = grad - col_corr[None, :]
-            M = tl.load(
-                ws_M_ptr
-                + M_ws_base
-                + (2 * t + 1) * HC * HC
-                + offs_r[:, None] * HC
-                + offs_c[None, :]
-            ).to(tl.float32)
+            grad = tl.where(valid, grad - col_corr[None, :], 0.0)
+            M = tl.load(ws_M_ptr + M_ws_base + (2 * t + 1) * HC_P2 * HC_P2 + ws_tile).to(
+                tl.float32
+            )
 
-            row_s = tl.load(ws_rs_ptr + (v_ws_base + t) * HC + offs_r).to(tl.float32)
+            row_s = tl.load(ws_rs_ptr + (v_ws_base + t) * HC_P2 + offs_r).to(tl.float32)
             if t == 0:
-                grad = grad / row_s[:, None]
+                # Padded rows have row_s = 0; keep them 0 instead of 0 / 0.
+                grad = tl.where(valid, grad / row_s[:, None], 0.0)
                 row_corr = tl.sum(grad * (M - eps), axis=1)
             else:
                 grad = grad / (row_s[:, None] + eps)
                 row_corr = tl.sum(grad * M, axis=1)
-            grad = grad - row_corr[:, None]
-            M = tl.load(
-                ws_M_ptr + M_ws_base + (2 * t) * HC * HC + offs_r[:, None] * HC + offs_c[None, :]
-            ).to(tl.float32)
+            grad = tl.where(valid, grad - row_corr[:, None], 0.0)
+            M = tl.load(ws_M_ptr + M_ws_base + (2 * t) * HC_P2 * HC_P2 + ws_tile).to(tl.float32)
 
-        M_init = tl.load(M_init_ptr + mat_ptrs).to(tl.float32)
+        M_init = tl.load(M_init_ptr + mat_ptrs, mask=valid, other=0.0).to(tl.float32)
         grad = grad * M_init
-        tl.store(grad_inp_ptr + mat_ptrs, grad.to(grad_inp_ptr.dtype.element_ty))
+        tl.store(grad_inp_ptr + mat_ptrs, grad.to(grad_inp_ptr.dtype.element_ty), mask=valid)
 
     def _triton_sinkhorn_fwd(
         input_logits: Tensor, num_iterations: int, eps: float = 1e-6
@@ -313,7 +326,9 @@ if _TRITON_AVAILABLE:
         out = torch.empty(N_batch, hc, hc, dtype=input_logits.dtype, device=dev)
         M_init = torch.empty(N_batch, hc, hc, dtype=input_logits.dtype, device=dev)
         inp = input_logits.contiguous().view(N_batch, hc, hc)
-        _triton_sinkhorn_fwd_kernel[(N_batch,)](inp, out, M_init, N_batch, eps, hc, num_iterations)
+        _triton_sinkhorn_fwd_kernel[(N_batch,)](
+            inp, out, M_init, N_batch, eps, hc, num_iterations, triton.next_power_of_2(hc)
+        )
         return out.view(original_shape), M_init.view(original_shape)
 
     def _triton_sinkhorn_bwd(
@@ -326,11 +341,14 @@ if _TRITON_AVAILABLE:
         grad_input = torch.empty(N_batch, hc, hc, dtype=grad_output.dtype, device=dev)
         go = grad_output.contiguous().view(N_batch, hc, hc)
         mi = M_init.contiguous().view(N_batch, hc, hc)
-        ws_M = torch.empty(N_batch * 2 * num_iterations * hc * hc, dtype=torch.float32, device=dev)
-        ws_rs = torch.empty(N_batch * num_iterations * hc, dtype=torch.float32, device=dev)
-        ws_cs = torch.empty(N_batch * num_iterations * hc, dtype=torch.float32, device=dev)
+        hc_p2 = triton.next_power_of_2(hc)
+        ws_M = torch.empty(
+            N_batch * 2 * num_iterations * hc_p2 * hc_p2, dtype=torch.float32, device=dev
+        )
+        ws_rs = torch.empty(N_batch * num_iterations * hc_p2, dtype=torch.float32, device=dev)
+        ws_cs = torch.empty(N_batch * num_iterations * hc_p2, dtype=torch.float32, device=dev)
         _triton_sinkhorn_bwd_kernel[(N_batch,)](
-            go, mi, grad_input, ws_M, ws_rs, ws_cs, N_batch, eps, hc, num_iterations
+            go, mi, grad_input, ws_M, ws_rs, ws_cs, N_batch, eps, hc, num_iterations, hc_p2
         )
         return grad_input.view(original_shape)
 
@@ -643,16 +661,21 @@ if _TRITON_AVAILABLE:
         stride_hr_i,
         stride_hr_j,
         HAS_BIAS: tl.constexpr,
+        N_P2: tl.constexpr,
+        NN_P2: tl.constexpr,
         BLOCK_C: tl.constexpr,
         BLOCK_S: tl.constexpr,
     ):
-        """g_hp = sum_c go*(x+bias), g_hr = orig @ go.T."""
+        """g_hp = sum_c go*(x+bias), g_hr = orig @ go.T.
+
+        The accumulators are padded to N_P2 / NN_P2 (powers of two) for any N.
+        """
         pid_s = tl.program_id(0)
         offs_s = pid_s * BLOCK_S + tl.arange(0, BLOCK_S)
         mask_s = offs_s < sb
 
-        g_hp_acc = tl.zeros((BLOCK_S, N), dtype=tl.float32)
-        g_hr_acc = tl.zeros((BLOCK_S, N * N), dtype=tl.float32)
+        g_hp_acc = tl.zeros((BLOCK_S, N_P2), dtype=tl.float32)
+        g_hr_acc = tl.zeros((BLOCK_S, NN_P2), dtype=tl.float32)
 
         for c_start in range(0, C, BLOCK_C):
             offs_c = c_start + tl.arange(0, BLOCK_C)
@@ -674,9 +697,9 @@ if _TRITON_AVAILABLE:
                 ).to(tl.float32)
                 dot_hp = tl.sum(go_i * x_tile, axis=1)
                 g_hp_acc += tl.where(
-                    tl.arange(0, N)[None, :] == i,
+                    tl.arange(0, N_P2)[None, :] == i,
                     dot_hp[:, None],
-                    tl.zeros((BLOCK_S, N), dtype=tl.float32),
+                    tl.zeros((BLOCK_S, N_P2), dtype=tl.float32),
                 )
                 for j in tl.static_range(N):
                     orig_j = tl.load(
@@ -689,20 +712,20 @@ if _TRITON_AVAILABLE:
                     ).to(tl.float32)
                     dot_hr = tl.sum(go_i * orig_j, axis=1)
                     g_hr_acc += tl.where(
-                        tl.arange(0, N * N)[None, :] == j * N + i,
+                        tl.arange(0, NN_P2)[None, :] == j * N + i,
                         dot_hr[:, None],
-                        tl.zeros((BLOCK_S, N * N), dtype=tl.float32),
+                        tl.zeros((BLOCK_S, NN_P2), dtype=tl.float32),
                     )
 
-        offs_n = tl.arange(0, N)
+        offs_n = tl.arange(0, N_P2)
         tl.store(
             g_hp_ptr + offs_s[:, None] * N + offs_n[None, :],
             g_hp_acc.to(g_hp_ptr.dtype.element_ty),
-            mask=mask_s[:, None],
+            mask=mask_s[:, None] & (offs_n < N)[None, :],
         )
 
         # N is expected to stay small for mHC, so this simple extraction is acceptable.
-        nn_offs = tl.arange(0, N * N)
+        nn_offs = tl.arange(0, NN_P2)
         for i in tl.static_range(N):
             for j in tl.static_range(N):
                 col_mask = (nn_offs == (i * N + j)).to(tl.float32)
@@ -778,6 +801,8 @@ if _TRITON_AVAILABLE:
             g_hr.stride(1),
             g_hr.stride(2),
             HAS_BIAS=(bias is not None),
+            N_P2=triton.next_power_of_2(n),
+            NN_P2=triton.next_power_of_2(n * n),
         )
 
         g_bias = g_x.sum(dim=0).to(dtype=bias.dtype) if bias is not None else None
@@ -2684,6 +2709,9 @@ def _get_triton_h_post_bda_bwd(backend: MHCBackend = "auto"):
     return _TRITON_IMPLS["h_post_bda_bwd"]
 
 
+# Compiled: eagerly this is a broadcast multiply plus a materialized [s, b, n, C] product
+# for the sum, the largest mHC cost on GPUs without the cuTile backward (e.g. Hopper).
+@torch.compile
 def _torch_h_aggregate_bwd(grad_output: Tensor, x: Tensor, h_pre: Tensor) -> Tuple[Tensor, Tensor]:
     grad_output_expanded = grad_output.unsqueeze(2)
     grad_x = grad_output_expanded * h_pre.unsqueeze(-1)

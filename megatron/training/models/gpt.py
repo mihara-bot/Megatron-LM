@@ -34,6 +34,7 @@ from megatron.core.transformer.enums import AttnBackend
 from megatron.core.transformer.heterogeneous.heterogeneous_config import (
     HeterogeneousTransformerConfig,
 )
+from megatron.core.transformer.hyper_connection_transformer_layer import with_hyper_connections
 from megatron.core.transformer.module import Float16Module, MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_block import TransformerBlockSubmodules
@@ -104,17 +105,27 @@ def default_layer_spec(config: "GPTModelConfig", vp_stage: int) -> ModuleSpec:
     elif transformer_cfg.experimental_attention_variant is not None:
         return get_transformer_block_with_experimental_attention_variant_spec(config=transformer_cfg, vp_stage=vp_stage)
     elif transformer_cfg.num_moe_experts is not None:
-        return get_gpt_decoder_block_spec(
+        return _maybe_with_hyper_connections(
             transformer_cfg,
-            use_transformer_engine=use_te,
-            normalization=transformer_cfg.normalization,
-            qk_l2_norm=transformer_cfg.qk_l2_norm,
-            vp_stage=vp_stage,
+            get_gpt_decoder_block_spec(
+                transformer_cfg,
+                use_transformer_engine=use_te,
+                normalization=transformer_cfg.normalization,
+                qk_l2_norm=transformer_cfg.qk_l2_norm,
+                vp_stage=vp_stage,
+            ),
         )
     elif isinstance(transformer_cfg, HeterogeneousTransformerConfig):
         return get_gpt_heterogeneous_layer_spec(transformer_cfg, use_te)
     else:
-        return _te_or_local_layer_spec(config, vp_stage)
+        return _maybe_with_hyper_connections(transformer_cfg, _te_or_local_layer_spec(config, vp_stage))
+
+
+def _maybe_with_hyper_connections(transformer_cfg, spec):
+    """The standard GPT specs have no mHC wiring; add it when mHC is enabled."""
+    if transformer_cfg.enable_mhc_connections:
+        return with_hyper_connections(spec)
+    return spec
 
 def _te_or_local_layer_spec(config: "GPTModelConfig", vp_stage: int) -> ModuleSpec:
     """Need to be able to call just these branches for mtp transformer layer spec."""

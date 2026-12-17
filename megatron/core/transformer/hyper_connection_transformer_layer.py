@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import warnings
 from typing import Optional
 
@@ -22,7 +23,7 @@ from megatron.core.transformer.residual_connection import (
     ResidualConnectionState,
 )
 from megatron.core.transformer.residual_recompute import ResidualStreamRecomputeContext
-from megatron.core.transformer.spec_utils import build_module
+from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer, TransformerLayerSubmodules
 from megatron.core.transformer.transformer_layer_mixins import (
@@ -303,3 +304,30 @@ class HyperConnectionTransformerLayer(
         return super()._pre_mlp_layernorm_and_residual(
             hidden_states, mhc_recompute_manager=context.manager if context is not None else None
         )
+
+
+def with_hyper_connections(spec):
+    """Return a copy of a standard GPT layer spec (or decoder block spec) with mHC layers.
+
+    Swaps TransformerLayer for HyperConnectionTransformerLayer and puts an mHC module around
+    self-attention and the MLP, the wiring the experimental-attention builder uses. The
+    standard GPT specs do not do this themselves, so ``enable_mhc_connections`` needs it.
+    """
+    from megatron.core.transformer.hyper_connection import HyperConnectionModule
+    from megatron.core.transformer.transformer_block import TransformerBlockSubmodules
+
+    if isinstance(spec, TransformerBlockSubmodules):
+        return dataclasses.replace(
+            spec, layer_specs=[with_hyper_connections(s) for s in spec.layer_specs]
+        )
+    if not isinstance(spec, ModuleSpec) or spec.module not in (
+        TransformerLayer,
+        HyperConnectionTransformerLayer,
+    ):
+        raise ValueError(f"enable_mhc_connections cannot wrap the layer spec {spec!r}")
+    submodules = dataclasses.replace(
+        spec.submodules,
+        self_attention_hyper_connection=HyperConnectionModule,
+        mlp_hyper_connection=HyperConnectionModule,
+    )
+    return dataclasses.replace(spec, module=HyperConnectionTransformerLayer, submodules=submodules)

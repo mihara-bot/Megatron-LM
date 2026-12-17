@@ -868,14 +868,17 @@ def test_fit_leaves_out_rung_variants(tmp_path):
 # ---- residual connection: Pre-Norm / mHC / DA-mHC (ladder/configs/hc.sh) --------------------------
 HC_CASES = [
     ({}, [], ""),
-    ({"RESID": "mhc4"}, ["--enable-mhc-connections", "--mhc-num-residual-streams", "4"], "_mhc4"),
-    ({"RESID": "mhc3"}, ["--enable-mhc-connections", "--mhc-num-residual-streams", "3"], "_mhc3"),
+    ({"RESID": "mhc4"},
+     ["--enable-mhc-connections", "--mhc-num-residual-streams", "4", "--use-fused-mhc"], "_mhc4"),
+    ({"RESID": "mhc3", "MHC_FUSED": "0"},
+     ["--enable-mhc-connections", "--mhc-num-residual-streams", "3"], "_mhc3"),
     ({"RESID": "da_middle"},
-     ["--enable-mhc-connections", "--mhc-num-residual-streams", "4", "--mhc-depth-layout", "middle"],
+     ["--enable-mhc-connections", "--mhc-num-residual-streams", "4", "--mhc-depth-layout", "middle",
+      "--use-fused-mhc"],
      "_da_middle"),
     ({"RESID": "da_spread", "MHC_RECOMPUTE": "1"},
      ["--enable-mhc-connections", "--mhc-num-residual-streams", "4", "--mhc-depth-layout", "spread",
-      "--recompute-granularity", "selective", "--recompute-modules", "mhc"],
+      "--recompute-granularity", "selective", "--recompute-modules", "mhc", "--use-fused-mhc"],
      "_da_spread"),
 ]
 HC_FLAGS = ("--enable-mhc-connections", "--mhc-num-residual-streams", "--mhc-depth-layout",
@@ -918,6 +921,7 @@ def test_train_resid_args_and_run_name(tmp_path, config, env, flags, tag):
     {"RESID": "mhc"},
     {"MHC_RECOMPUTE": "1"},                     # recompute without mHC
     {"RESID": "mhc4", "MHC_FUSED": "2"},
+    {"MHC_FUSED": "1"},                         # fused without mHC
 ])
 def test_train_rejects_bad_resid(tmp_path, env):
     res = train_run("llama3_r2", tmp_path, **env)
@@ -952,6 +956,17 @@ def test_dahc_chain_never_touches_the_baseline(tmp_path):
     assert [(t, it) for _, _, t, it in runs] == expect
     names = {os.path.basename(r) for r, *_ in runs}
     assert names == {f"qwen3_r2_muon_lr2e-3_{a}" for a in arms}
+
+
+def test_dahc_chain_qwen3_uses_mbs4_with_fused_mhc(tmp_path):
+    res = _chain_dry_run(tmp_path, "ladder/chains/dahc_r2.sh", FAMILY="qwen3", UPTO="20", ARMS="mhc4")
+    assert res.returncode == 0, res.stderr
+    cmds = [shlex.split(l) for l in res.stdout.splitlines() if l.startswith("pretrain_gpt.py")]
+    assert len(cmds) == 2 and all(arg(c, "--micro-batch-size") == 4 for c in cmds)
+    assert all("--use-fused-mhc" in c for c in cmds)
+    res = _chain_dry_run(tmp_path, "ladder/chains/dahc_r2.sh", FAMILY="llama3", UPTO="20", ARMS="mhc4")
+    cmds = [shlex.split(l) for l in res.stdout.splitlines() if l.startswith("pretrain_gpt.py")]
+    assert all(arg(c, "--micro-batch-size") == 8 for c in cmds)
 
 
 def test_dahc_smoke_chain_uses_fresh_run_dirs(tmp_path):

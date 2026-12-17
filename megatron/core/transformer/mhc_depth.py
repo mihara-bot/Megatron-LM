@@ -96,3 +96,16 @@ def resize_streams(x: torch.Tensor, source: int, target: int) -> torch.Tensor:
         kept, last = streams[..., :target, :], streams[..., target:, :]
         return torch.lerp(kept, last, 1.0 / source).flatten(-2)
     raise ValueError(f"Unsupported DA-mHC transition {source} -> {target}")
+
+
+def specialize_compiled_widths() -> None:
+    """Compile the mHC helpers once per stream width instead of with dynamic shapes.
+
+    The module-level ``torch.compile`` helpers of mHC see two widths under a non-uniform
+    layout. Dynamo's default then marks the stream dimension dynamic and switches to generic
+    kernels for every layer, which cost a DA-mHC model more time than its narrower layers
+    save. Static specialization compiles each helper once per width (two graphs) instead.
+    """
+    import torch._dynamo
+
+    torch._dynamo.config.automatic_dynamic_shapes = False

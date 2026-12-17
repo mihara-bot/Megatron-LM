@@ -27,7 +27,7 @@ from megatron.core.tensor_observation import observe_layer_residuals
 from megatron.core.transformer.cuda_graphs import annotate_first_last_layer
 from megatron.core.transformer.enums import InferenceCudaGraphScope, LayerType
 from megatron.core.transformer.hyper_connection import HyperConnectionModule
-from megatron.core.transformer.mhc_depth import mhc_stream_width
+from megatron.core.transformer.mhc_depth import mhc_stream_width, specialize_compiled_widths
 from megatron.core.transformer.module import GraphableMegatronModule, MegatronModule
 from megatron.core.transformer.residual_recompute import build_residual_stream_recompute_plan
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
@@ -330,6 +330,8 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
         # mhc_depth_layout (DA-mHC), which the config limits to a single pipeline stage.
         self.mhc_input_residual_streams = mhc_stream_width(config, 1)
         self.mhc_output_residual_streams = mhc_stream_width(config)
+        if config.enable_mhc_connections and config.mhc_depth_layout != "uniform":
+            specialize_compiled_widths()
         self.mhc_recompute_enabled = (
             config.enable_mhc_connections
             and config.recompute_granularity == 'selective'
@@ -838,6 +840,11 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
             non_homogeneous_layers = True
 
         if self.config.heterogeneous_block_specs:
+            non_homogeneous_layers = True
+
+        # DA-mHC: the mHC parameter shapes vary with the layer's stream width, so the layers
+        # cannot share one stacked key.
+        if self.config.enable_mhc_connections and self.config.mhc_depth_layout != "uniform":
             non_homogeneous_layers = True
 
         singleton_local_shards = (metadata or {}).get('singleton_local_shards', False)

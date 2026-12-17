@@ -140,18 +140,37 @@ class TestConfig:
 
 def _hc_spec():
     from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec
+    from megatron.core.transformer.hyper_connection_transformer_layer import (
+        with_hyper_connections,
+    )
+
+    return with_hyper_connections(get_gpt_layer_local_spec())
+
+
+def test_with_hyper_connections_wires_standard_specs():
+    from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec
     from megatron.core.transformer.hyper_connection import HyperConnectionModule
     from megatron.core.transformer.hyper_connection_transformer_layer import (
         HyperConnectionTransformerLayer,
+        with_hyper_connections,
     )
+    from megatron.core.transformer.identity_op import IdentityOp
+    from megatron.core.transformer.transformer_block import TransformerBlockSubmodules
+    from megatron.core.transformer.transformer_layer import TransformerLayer
 
-    spec = get_gpt_layer_local_spec()
-    submodules = dataclasses.replace(
-        spec.submodules,
-        self_attention_hyper_connection=HyperConnectionModule,
-        mlp_hyper_connection=HyperConnectionModule,
-    )
-    return dataclasses.replace(spec, module=HyperConnectionTransformerLayer, submodules=submodules)
+    plain = get_gpt_layer_local_spec()
+    wrapped = with_hyper_connections(plain)
+    assert wrapped.module is HyperConnectionTransformerLayer
+    assert wrapped.submodules.self_attention_hyper_connection is HyperConnectionModule
+    assert wrapped.submodules.mlp_hyper_connection is HyperConnectionModule
+    assert wrapped.submodules.self_attention is plain.submodules.self_attention
+    # The input spec is not modified (specs can be shared).
+    assert plain.module is TransformerLayer
+    assert plain.submodules.mlp_hyper_connection is IdentityOp
+    block = with_hyper_connections(TransformerBlockSubmodules(layer_specs=[plain, plain]))
+    assert [s.module for s in block.layer_specs] == [HyperConnectionTransformerLayer] * 2
+    with pytest.raises(ValueError):
+        with_hyper_connections(dataclasses.replace(plain, module=torch.nn.Linear))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
@@ -174,7 +193,7 @@ class TestDepthAwareBlock:
     @pytest.mark.parametrize(
         "layout,widths",
         [
-            ("front", [4, 3, 3, 3, 3, 3, 3, 3]),
+            ("front", [4, 4, 3, 3, 3, 3, 3, 3]),
             ("middle", [3, 3, 3, 3, 4, 4, 3, 3]),
             ("back", [3, 3, 3, 3, 3, 3, 4, 4]),
             ("spread", [3, 4, 3, 3, 3, 4, 3, 3]),
@@ -229,9 +248,111 @@ class TestDepthAwareBlock:
             ref = block.final_layernorm(HyperConnectionModule.output_contract(h, widths[-1]))
             torch.testing.assert_close(out.detach(), ref, rtol=1e-4, atol=1e-4)
 
+    @pytest.mark.parametrize("layout", ["uniform", "back"])
+    def test_sharded_state_dict(self, layout):
+        """DA-mHC layers have their own keys; uniform mHC keeps the stacked layout."""
+        block = self._block(num_layers=4, mhc_depth_layout=layout)
+        sd = block.sharded_state_dict(prefix="decoder.")
+        bias = {
+            k: v for k, v in sd.items() if k.endswith("self_attention_hyper_connection.bias")
+        }
+        if layout == "uniform":
+            assert {v.key for v in bias.values()} == {
+                "decoder.layers.self_attention_hyper_connection.bias"
+            }
+            assert {v.global_shape for v in bias.values()} == {(4, 24)}
+        else:
+            assert sorted((v.key, v.global_shape) for v in bias.values()) == [
+                (f"decoder.layers.{i}.self_attention_hyper_connection.bias", (w * w + 2 * w,))
+                for i, w in enumerate([3, 3, 3, 4])
+            ]
+
+    def test_fused_block_matches_native(self):
+        """A DA-mHC block (widths 3 and 4) gives the same loss and grads with use_fused_mhc."""
+        from megatron.core.fusions import fused_mhc_kernels as fk
+
+        if not fk.is_triton_available():
+            pytest.skip("needs Triton")
+        s, b = 8, 2
+        torch.manual_seed(0)
+        x0 = torch.randn(s, b, 64, device="cuda")
+        mask = torch.ones((1, 1, s, s), dtype=torch.bool, device="cuda")
+        results = []
+        for fused in (False, True):
+            from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+
+            torch.manual_seed(123)   # CPU init (use_cpu_initialization): same weights both times
+            model_parallel_cuda_manual_seed(123)
+            block = self._block(num_layers=4, mhc_depth_layout="middle", use_fused_mhc=fused)
+            block.train()
+            x = x0.clone().requires_grad_()
+            out = block(hidden_states=x, attention_mask=mask)
+            out.square().mean().backward()
+            results.append((out.detach(), x.grad.detach()))
+        torch.testing.assert_close(results[1][0], results[0][0], rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(results[1][1], results[0][1], rtol=1e-2, atol=1e-3)
+
     def test_uniform_layout_unchanged(self):
         block = self._block(num_layers=4, mhc_num_residual_streams=3)
         assert [layer.num_residual_streams for layer in block.layers] == [3] * 4
         assert all(
             layer.input_residual_streams == layer.num_residual_streams for layer in block.layers
         )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("n", [3, 4])
+def test_fused_ops_match_native_for_any_width(n):
+    """The fused (Triton) path must run, and agree with native, for non-power-of-two widths."""
+    from megatron.core.fusions import fused_mhc_kernels as fk
+    from megatron.core.transformer.hyper_connection import (
+        native_h_aggregate,
+        native_h_post_bda,
+        native_sinkhorn,
+    )
+
+    if not fk.is_triton_available():
+        pytest.skip("needs Triton")
+    torch.manual_seed(n)
+    s, b, C = 16, 2, 96
+    dev = "cuda"
+
+    def leaf(*shape, dtype=torch.bfloat16):
+        return torch.randn(*shape, device=dev, dtype=dtype).requires_grad_()
+
+    def grads(fn, args):
+        args = [a.detach().clone().requires_grad_() for a in args]
+        out = fn(*args)
+        out.float().square().sum().backward()
+        return out.detach().float(), [a.grad.float() for a in args]
+
+    # Sinkhorn (fp32 logits, as mHC computes them).
+    logits = leaf(s, b, n, n, dtype=torch.float32)
+    ref = grads(lambda t: native_sinkhorn(t, 20, 1e-6), [logits])
+    got = grads(lambda t: fk.fused_sinkhorn(t, 20, 1e-6, backend="triton"), [logits])
+    torch.testing.assert_close(got[0], ref[0], rtol=1e-4, atol=1e-5)
+    torch.testing.assert_close(got[1][0], ref[1][0], rtol=1e-3, atol=1e-4)
+
+    # Aggregate.
+    x, h_pre = leaf(s, b, n, C), leaf(s, b, n)
+    ref = grads(native_h_aggregate, [x, h_pre])
+    got = grads(lambda a, h: fk.fused_h_aggregate(a, h, backend="triton"), [x, h_pre])
+    torch.testing.assert_close(got[0], ref[0], rtol=2e-2, atol=2e-2)
+    for g, r in zip(got[1], ref[1]):
+        _assert_rel_close(g, r)
+
+    # H_res^T residual + H_post (x + bias).
+    h_res, res, h_post, y = leaf(s, b, n, n), leaf(s, b, n, C), leaf(s, b, n), leaf(s, b, C)
+    ref = grads(lambda *a: native_h_post_bda(*a, None), [h_res, res, h_post, y])
+    got = grads(
+        lambda *a: fk.fused_h_post_bda(*a, None, backend="triton"), [h_res, res, h_post, y]
+    )
+    torch.testing.assert_close(got[0], ref[0], rtol=2e-2, atol=2e-2)
+    for g, r in zip(got[1], ref[1]):
+        _assert_rel_close(g, r)
+
+
+def _assert_rel_close(got, ref, tol=1e-2):
+    """Norm-relative check: the bf16 references round sums over C to bf16 themselves."""
+    err = (got - ref).norm() / ref.norm().clamp_min(1e-12)
+    assert err < tol, f"relative error {err:.3e} >= {tol}"
