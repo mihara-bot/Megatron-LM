@@ -958,15 +958,15 @@ def test_dahc_chain_never_touches_the_baseline(tmp_path):
     assert names == {f"qwen3_r2_muon_lr2e-3_{a}" for a in arms}
 
 
-def test_dahc_chain_qwen3_uses_mbs4_with_fused_mhc(tmp_path):
-    res = _chain_dry_run(tmp_path, "ladder/chains/dahc_r2.sh", FAMILY="qwen3", UPTO="20", ARMS="mhc4")
-    assert res.returncode == 0, res.stderr
-    cmds = [shlex.split(l) for l in res.stdout.splitlines() if l.startswith("pretrain_gpt.py")]
-    assert len(cmds) == 2 and all(arg(c, "--micro-batch-size") == 4 for c in cmds)
-    assert all("--use-fused-mhc" in c for c in cmds)
-    res = _chain_dry_run(tmp_path, "ladder/chains/dahc_r2.sh", FAMILY="llama3", UPTO="20", ARMS="mhc4")
-    cmds = [shlex.split(l) for l in res.stdout.splitlines() if l.startswith("pretrain_gpt.py")]
-    assert all(arg(c, "--micro-batch-size") == 8 for c in cmds)
+def test_dahc_chain_uses_config_mbs_with_fused_mhc(tmp_path):
+    for family in ("qwen3", "llama3"):
+        res = _chain_dry_run(
+            tmp_path, "ladder/chains/dahc_r2.sh", FAMILY=family, UPTO="20", ARMS="mhc4"
+        )
+        assert res.returncode == 0, res.stderr
+        cmds = [shlex.split(l) for l in res.stdout.splitlines() if l.startswith("pretrain_gpt.py")]
+        assert len(cmds) == 2 and all(arg(c, "--micro-batch-size") == 8 for c in cmds)
+        assert all("--use-fused-mhc" in c for c in cmds)
 
 
 def test_dahc_smoke_chain_uses_fresh_run_dirs(tmp_path):

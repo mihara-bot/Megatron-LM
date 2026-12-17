@@ -97,6 +97,26 @@ class TestResize:
         assert torch.equal(widened[:, :3], x3.unflatten(-1, (3, C)))
         torch.testing.assert_close(widened[:, 3], x3.unflatten(-1, (3, C)).mean(1))
 
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+    @pytest.mark.parametrize("source,target", [(3, 4), (4, 3)])
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_compiled_matches_eager(self, source, target, dtype):
+        """The compiled resize used on GPU gives the eager values and gradients."""
+        from megatron.core.transformer.mhc_depth import compiled_resize_streams
+
+        torch.manual_seed(0)
+        x = torch.randn(16, 2, source * 96, device="cuda", dtype=dtype)
+        g = torch.randn(16, 2, target * 96, device="cuda", dtype=dtype)
+        results = []
+        for fn in (resize_streams, compiled_resize_streams):
+            xi = x.clone().requires_grad_()
+            y = fn(xi, source, target)
+            y.backward(g)
+            results.append((y.detach().float(), xi.grad.float()))
+        tol = dict(rtol=1e-5, atol=1e-6) if dtype == torch.float32 else dict(rtol=1e-2, atol=1e-2)
+        torch.testing.assert_close(results[1][0], results[0][0], **tol)
+        torch.testing.assert_close(results[1][1], results[0][1], **tol)
+
     def test_identity_and_errors(self):
         x = torch.randn(2, 12)
         assert resize_streams(x, 4, 4) is x
@@ -267,12 +287,15 @@ class TestDepthAwareBlock:
                 for i, w in enumerate([3, 3, 3, 4])
             ]
 
-    def test_fused_block_matches_native(self):
-        """A DA-mHC block (widths 3 and 4) gives the same loss and grads with use_fused_mhc."""
+    @pytest.mark.parametrize("fused_read", ["1", "0"])
+    def test_fused_block_matches_native(self, fused_read, monkeypatch):
+        """A DA-mHC block (widths 3 and 4) gives the same loss and grads with use_fused_mhc,
+        with the Triton fused read (Hopper default) and with the separate fused ops."""
         from megatron.core.fusions import fused_mhc_kernels as fk
 
         if not fk.is_triton_available():
             pytest.skip("needs Triton")
+        monkeypatch.setenv("MHC_FUSED_READ", fused_read)
         s, b = 8, 2
         torch.manual_seed(0)
         x0 = torch.randn(s, b, 64, device="cuda")
@@ -284,6 +307,13 @@ class TestDepthAwareBlock:
             torch.manual_seed(123)   # CPU init (use_cpu_initialization): same weights both times
             model_parallel_cuda_manual_seed(123)
             block = self._block(num_layers=4, mhc_depth_layout="middle", use_fused_mhc=fused)
+            if fused:
+                expect = fused_read == "1" and not fk.is_cutile_available()
+                assert all(
+                    (hc._read_fused_op is not None) == expect
+                    for layer in block.layers
+                    for hc in (layer.self_attention_hyper_connection, layer.mlp_hyper_connection)
+                )
             block.train()
             x = x0.clone().requires_grad_()
             out = block(hidden_states=x, attention_mask=mask)

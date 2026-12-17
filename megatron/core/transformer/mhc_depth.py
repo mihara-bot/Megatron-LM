@@ -98,6 +98,13 @@ def resize_streams(x: torch.Tensor, source: int, target: int) -> torch.Tensor:
     raise ValueError(f"Unsupported DA-mHC transition {source} -> {target}")
 
 
+@torch.compile
+def compiled_resize_streams(x: torch.Tensor, source: int, target: int) -> torch.Tensor:
+    """``resize_streams`` as one fused kernel each way (eagerly, widening alone makes an FP32
+    copy of the streams and several passes, forward and backward, at every transition)."""
+    return resize_streams(x, source, target)
+
+
 def specialize_compiled_widths() -> None:
     """Compile the mHC helpers once per stream width instead of with dynamic shapes.
 

@@ -334,13 +334,36 @@ class HyperConnectionModule(MegatronModule):
             self._h_aggregate_op = partial(fused_h_aggregate, backend=backend)
             self._h_post_bda_op = partial(fused_h_post_bda, backend=backend)
             self._proj_rms_compute_h_op = partial(fused_proj_rms_compute_h, backend=backend)
+            self._read_fused_op = self._select_fused_read(backend)
         else:
             self._sinkhorn_op = native_sinkhorn
             self._h_aggregate_op = native_h_aggregate
             self._h_post_bda_op = native_h_post_bda
             self._proj_rms_compute_h_op = None
+            self._read_fused_op = None
 
         self._init_weights()
+
+    @staticmethod
+    def _select_fused_read(backend: str) -> Optional[Callable[..., Tuple[Tensor, ...]]]:
+        """The Triton fused read (mappings + aggregate in one op), where it applies.
+
+        Used when the projection would otherwise fall back to torch (no cuTile, e.g. Hopper)
+        and Triton is allowed; ``MHC_FUSED_READ=0`` turns it off.
+        """
+        from megatron.core.fusions.fused_mhc_kernels import (
+            _backend_uses_cutile,
+            _backend_uses_triton,
+        )
+        from megatron.core.fusions.fused_mhc_read import fused_mhc_read, fused_mhc_read_enabled
+
+        if (
+            fused_mhc_read_enabled()
+            and _backend_uses_triton(backend)
+            and not _backend_uses_cutile(backend)
+        ):
+            return fused_mhc_read
+        return None
 
     def _init_weights(self) -> None:
         """Initialize weights for stable training."""
@@ -647,6 +670,9 @@ class HyperConnectionModule(MegatronModule):
             h_post: [s, b, n] - expansion weights
             residual: [s, b, n*C] - residual view for fused_h_res_h_post_bda
         """
+        if self.fuses_read_residual(hidden_states):
+            return self._forward_read_fused(hidden_states)
+
         # Split into 3 views to avoid extra grad accumulations in backward
         hs_for_mappings, hs_for_aggregate, hs_for_residual = BroadcastTensorFused.apply(
             hidden_states, self._fused_add_3_op
@@ -660,6 +686,56 @@ class HyperConnectionModule(MegatronModule):
             aggregated = self.aggregate(hs_for_aggregate, h_pre)
 
         return aggregated, h_res, h_post, hs_for_residual
+
+    def fuses_read_residual(
+        self, hidden_states: Tensor, checkpoint_fn: Callable[..., Tensor] | None = None
+    ) -> bool:
+        """Whether reading ``hidden_states`` runs the Triton fused read.
+
+        Its returned residual is an alias of the input whose gradient is summed inside the
+        read's backward, so callers should pass that residual to the write rather than the
+        input itself (which would add a second consumer and an n-stream gradient sum).
+        """
+        if self._read_fused_op is None or checkpoint_fn is not None:
+            return False
+        from megatron.core.fusions.fused_mhc_read import fused_mhc_read_supported
+
+        return fused_mhc_read_supported(hidden_states)
+
+    def _forward_read_fused(
+        self, hidden_states: Tensor
+    ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Mappings and aggregate in one Triton op; same outputs as ``_forward_normal``.
+
+        The op returns the residual as an alias of its input and sums the gradients of the
+        mapping, aggregate and residual branches inside its backward, so no
+        ``BroadcastTensorFused`` split is needed.
+        """
+        s, b, nC = hidden_states.shape
+        n = self.n
+        with torch.cuda.nvtx.range("HyperConnection::fused_read"):
+            aggregated, h_post, h_res_logits, residual = self._read_fused_op(
+                hidden_states.reshape(s * b, nC),
+                self.mapping_proj.weight,
+                self.alpha_pre,
+                self.alpha_post,
+                self.alpha_res,
+                self.bias,
+                n,
+                self.norm_eps,
+                self.compute_h_eps,
+            )
+        h_res = self._sinkhorn_op(
+            h_res_logits.view(s, b, n, n), self.sinkhorn_iterations, self.sinkhorn_eps
+        )
+        # Fused mHC rejects mhc_keep_mappings_in_fp32, so the maps take the activation dtype.
+        dtype = hidden_states.dtype
+        return (
+            aggregated.view(s, b, self.hidden_size),
+            h_res.to(dtype),
+            h_post.view(s, b, n).to(dtype),
+            residual.view(s, b, nC),
+        )
 
     def _forward_with_checkpoint(
         self,
@@ -1003,8 +1079,13 @@ class HyperConnectionResidualConnection(ResidualConnection):
     ) -> tuple[Tensor, ResidualConnectionState]:
         """Share owner invocation and state packing without choosing a replay policy."""
 
-        if self.use_input_residual:
+        owner = execution_context.owner
+        if self.use_input_residual and not (
+            isinstance(owner, HyperConnectionModule)
+            and owner.fuses_read_residual(hidden_states, checkpoint_fn)
+        ):
             # Preserve the dedicated Transformer's residual path and three-output owner hooks.
+            # The fused read instead returns a residual alias whose gradient its backward sums.
             residual = hidden_states
             branch_input, h_res, h_post = apply_module(execution_context.owner)(
                 hidden_states, checkpoint_fn=checkpoint_fn

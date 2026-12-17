@@ -14,9 +14,8 @@
 # ARMS overrides the arm list, e.g. ARMS="mhc4 da_middle".
 # DAHC_LR overrides the LR (chain.sbatch clears LR from the submitting shell), e.g. DAHC_LR=2.8e-3.
 export CONFIG=${FAMILY:?set FAMILY=llama3 or qwen3}_r2 OPT=muon LR=${DAHC_LR:-2e-3}
-# The fused mHC path (MHC_FUSED=1, ladder/configs/hc.sh) runs out of memory for qwen3_r2 at MBS 8
-# (151680-vocab logits on top of the 4-stream activations); MBS 4 keeps the global batch and costs ~3%.
-if [ "$FAMILY" = qwen3 ]; then export MBS=${MBS:-4}; fi
+# Both families run at their config's MBS (8): with the Triton fused mHC read (2026-12-17) Qwen3-R2 mHC-4
+# peaks at ~93 GB. MBS=4 still works (same global batch) if an arm runs out of memory.
 UPTO=${UPTO:-20}
 ARMS=${ARMS:-mhc4 mhc3 da_front da_middle da_back da_spread}
 case "$UPTO" in 20|50|100) ;; *) echo "UPTO must be 20, 50 or 100" >&2; exit 1 ;; esac

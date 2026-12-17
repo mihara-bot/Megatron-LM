@@ -2635,6 +2635,15 @@ def _mhc_backend_status(backend: MHCBackend = "auto") -> Tuple[str, bool]:
     h_post_bda_fwd = _select_triton_cutile_native(_get_triton_h_post_bda_fwd(backend), backend)
     h_post_bda_bwd = _select_triton_cutile_native(_get_triton_h_post_bda_bwd(backend), backend)
     proj_rms_compute_h = "cutile" if _backend_uses_cutile(backend) else "native"
+    from megatron.core.fusions.fused_mhc_read import fused_mhc_read_enabled
+
+    # HyperConnectionModule replaces the torch projection and aggregate with one Triton op.
+    read_fused = (
+        proj_rms_compute_h == "native"
+        and fused_mhc_read_enabled()
+        and _backend_uses_triton(backend)
+    )
+    read = "triton-fused" if read_fused else "separate"
     selected = (
         sinkhorn,
         h_aggregate_fwd,
@@ -2648,7 +2657,8 @@ def _mhc_backend_status(backend: MHCBackend = "auto") -> Tuple[str, bool]:
         f"sinkhorn={sinkhorn}; "
         f"h_aggregate=fwd:{h_aggregate_fwd},bwd:{h_aggregate_bwd}; "
         f"h_post_bda=fwd:{h_post_bda_fwd},bwd:{h_post_bda_bwd}; "
-        f"proj_rms_compute_h={proj_rms_compute_h}"
+        f"proj_rms_compute_h={proj_rms_compute_h}; "
+        f"read={read}"
     )
     return message, all(backend == "native" for backend in selected)
 

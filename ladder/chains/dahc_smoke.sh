@@ -11,7 +11,6 @@
 # If an arm runs out of memory, rerun it with MHC_RECOMPUTE=1 (or MBS=4; the global batch is unchanged).
 export CONFIG=${FAMILY:?set FAMILY=llama3 or qwen3}_r2 OPT=muon LR=2e-3
 export EXTRA_ARGS="--exit-interval 60"
-if [ "$FAMILY" = qwen3 ]; then export MBS=${MBS:-4}; fi   # as in ladder/chains/dahc_r2.sh
 k=0
 for resid in prenorm mhc4 mhc3 da_front da_middle da_back da_spread; do
     k=$((k + 1))

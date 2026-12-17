@@ -16,7 +16,11 @@ from megatron.core.transformer.hyper_connection import (
     HyperConnectionResidualConnection,
 )
 from megatron.core.transformer.identity_op import IdentityOp
-from megatron.core.transformer.mhc_depth import mhc_stream_width, resize_streams
+from megatron.core.transformer.mhc_depth import (
+    compiled_resize_streams,
+    mhc_stream_width,
+    resize_streams,
+)
 from megatron.core.transformer.residual_connection import (
     ResidualBranchOutput,
     ResidualConnection,
@@ -197,7 +201,8 @@ class HyperConnectionTransformerLayer(
     def _forward_attention(self, hidden_states, /, *args, **kwargs):
         """Change the residual width once, before this layer's first read (DA-mHC)."""
         if self.input_residual_streams != self.num_residual_streams:
-            hidden_states = resize_streams(
+            resize = compiled_resize_streams if hidden_states.is_cuda else resize_streams
+            hidden_states = resize(
                 hidden_states, self.input_residual_streams, self.num_residual_streams
             )
         return super()._forward_attention(hidden_states, *args, **kwargs)

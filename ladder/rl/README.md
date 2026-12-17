@@ -1,5 +1,10 @@
 # Countdown GRPO on the ladder
 
+The [Zero-RL experiment report](report/zero_rl.md) covers the pretraining margin
+experiments on GSM8K and Countdown, their results, and recommended next steps.
+Earlier snapshots and supporting data are available for
+[Countdown](report/2026-12-17/report.md) and [GSM8K](report/2026-12-13/report.md).
+
 ## Countdown Zero-RL from R2 SFN pretraining
 
 `python -m ladder.rl.run_zero_countdown --reverse` previews the three

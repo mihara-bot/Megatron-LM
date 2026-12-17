@@ -61,67 +61,77 @@ The mHC FLOPs are not in Megatron's TFLOP/s and MFU log figures; compare speed b
 
 ## Speed and memory (2026-12-17)
 
-Measured on 1 node with 4 H200 (GBS unchanged, so 8 / 16 micro-batches per step). Values are steady
+Measured on 1 node with 4 H200 (GBS unchanged, so 8 micro-batches per step at MBS 8). Values are steady
 ms/iter at iterations 30–40 and peak `max allocated`. Megatron's MFU excludes the mHC FLOPs, so compare
 by ms/iter. Pre-Norm Llama3-R2 runs at MFU 44%.
 
-| Llama3-R2, MBS 8 | native | fused, upstream | fused, this branch | memory (fused) |
+| Llama3-R2, MBS 8 | native | fused, upstream | fused, this branch | memory (this branch) |
 |---|---|---|---|---|
 | prenorm | 2488 (1.00) | | | 58 GB |
-| mhc4 | 5648 (2.27) | 3735 (1.50) | 3517 (1.41) | 100 GB |
-| mhc3 | 5190 (2.09) | fails (n=3) | 3278 (1.32) | 90 GB |
-| da_middle | 5987 (2.41) | fails (n=3) | 3359 (1.35) | 93 GB |
-| da_spread | 5479 (2.20, static compile) | fails (n=3) | 3461 (1.39) | 93 GB |
-| mhc4 + `MHC_RECOMPUTE=1` | 6460 (2.60) | | | 59 GB (native) |
+| mhc4 | 5648 (2.27) | 3735 (1.50) | 3045 (1.22) | 74 GB |
+| mhc3 | 5190 (2.09) | fails (n=3) | ~2930 (1.18) | 71 GB |
+| da_middle | 5987 (2.41) | fails (n=3) | 2943 (1.18) | |
+| da_spread | 5479 (2.20) | fails (n=3) | 2967 (1.19) | 72 GB |
 
-| Qwen3-R2 | ms/iter | memory |
+| Qwen3-R2, MBS 8 | ms/iter | memory |
 |---|---|---|
-| prenorm, MBS 8 / MBS 4 | 3299 / 3384 | 75 / 41 GB |
-| mhc4 native, MBS 8 | 6427 (1.95) | 93 GB |
-| mhc4 fused, MBS 8 | out of memory | |
-| mhc4 fused, MBS 4 | 4630 (1.37 vs MBS 4) | 64 GB |
-| da_middle fused, MBS 4 | 4452 (1.32) | 60 GB |
+| prenorm | 3299 (1.00) | 75 GB |
+| mhc4 native | 6427 (1.95) | 93 GB |
+| mhc4 fused, upstream | out of memory | |
+| mhc4 fused, this branch | 3928 (1.19) | 93 GB |
+| da_spread fused, this branch | 3841 (1.16) | 90 GB |
 
-Hence `MHC_FUSED=1` is the default for mHC arms, and `ladder/chains/dahc_r2.sh` runs the Qwen3 arms at
-MBS 4.
+`MHC_FUSED=1` is the default for mHC arms, and both families train at MBS 8.
 
-This branch changes four things relative to upstream's fused mHC:
+### What this branch changes in fused mHC
 
-- **Aggregate backward.** On GPUs without cuTile (Hopper), upstream's aggregate backward was eager
-  PyTorch: a broadcast multiply plus a materialized `[s, b, n, C]` product, ~350 ms/iter. It is now
-  compiled.
+- **Triton fused read** (`megatron/core/fusions/fused_mhc_read.py`), used by `HyperConnectionModule`
+  when the cuTile projection is unavailable (Hopper). On Hopper, upstream ran the read as a
+  torch.compile projection on an FP32 copy of the n-stream input, then a separate aggregate, then a
+  three-way sum of the stream gradients. The new op does the following:
+  - forward: a projection + RMS + gates kernel and an aggregate kernel. Backward keeps the bf16 input
+    itself, not an FP32 copy: 87 instead of 728 MiB per read for Llama3 mHC-4.
+  - backward: a row kernel (gate gradients, per-row coefficients, bias/alpha partial sums) and a
+    column kernel. The column kernel writes the whole stream gradient in one pass: projection, RMS,
+    aggregate and residual terms, summed in FP32. It also writes split-K partials of dW, so dW is
+    deterministic.
+  - residual alias: the read returns the residual as an alias of its input, and the residual
+    adapter passes it to the write. The residual gradient then joins the column kernel rather than
+    an autograd sum over n streams.
+  - precision: all dots accumulate in FP32. For bf16 activations the projection splits W into three
+    bf16 parts (relative error 2e-5 vs FP64). dx uses one TF32 dot, below its bf16 rounding; dW
+    splits dproj into TF32 high/low parts (3e-6). FP32 activations use 3xTF32.
+  - `MHC_FUSED_READ=0` falls back to the upstream path.
+  - one read, Llama3 mHC-4 (n=4, C=1280, 32k tokens): forward 0.73 → 0.26 ms, forward+backward
+    2.61 → 1.33 ms. The block sizes come from sweeps on H200.
+- **DA-mHC transitions** are compiled (`compiled_resize_streams`). Eager widening made an FP32 copy of
+  the streams and several passes, forward and backward, and cost ~145 ms/iter for da_spread (10
+  transitions). DA-mHC now costs the same as mHC-3.
+- **Aggregate backward** (upstream path): eager on Hopper, ~350 ms/iter, now compiled.
 - **Non-power-of-two widths.** The Triton Sinkhorn and H_post BDA backward kernels used
-  `tl.arange(0, n)` and `tl.arange(0, n²)`, so n=3 failed to compile. They now pad the stream dimension
-  to the next power of two with masks, and n=3 is about 500 ms/iter faster than with a torch fallback.
-- **Two widths under torch.compile.** With a non-uniform layout, torch.compile sees two widths and
-  switches the mHC helpers to dynamic-shape kernels, about +600 ms/iter. They are now compiled once per
-  width (`specialize_compiled_widths`).
-- **Checkpoints.** DA-mHC layers are saved as non-homogeneous layers, because their mHC parameter shapes
-  differ.
+  `tl.arange(0, n)`; they now pad to the next power of two with masks, so n=3 runs fused.
+- **Two widths under torch.compile.** Under a non-uniform layout the mHC helpers would switch to
+  dynamic-shape kernels (+600 ms/iter). They are compiled once per width (`specialize_compiled_widths`).
+- **Checkpoints.** DA-mHC layers are saved as non-homogeneous layers (their mHC parameter shapes
+  differ).
 
-### Where the remaining mHC time goes, and the next kernel
+### Where the remaining time goes
 
-Torch-profiler attribution of fused mHC-4, Llama3-R2, extra over Pre-Norm per iteration (before the
-aggregate fix):
+GPU kernel time of one profiled iteration, Llama3-R2 mHC-3 minus Pre-Norm: +418 ms.
 
-| part | ms/iter | what it is |
+| part | ms/iter | note |
 |---|---|---|
-| mapping projection | ~555 | `fused_proj_rms_compute_h` has no Hopper kernel (its cuTile kernel needs sm_100). The torch fallback casts the n-stream input to FP32, runs FFMA GEMMs with 24 output columns, keeps the FP32 copy for backward (+26 GB at MBS 8: the reason Qwen3 needs MBS 4) |
-| aggregate backward | ~350 → ~140 | compiled now; a Triton kernel would remove most of the rest |
-| BroadcastTensorFused backward | ~200 | sums the three n-stream gradients (mapping, aggregate, residual) in a separate pass |
-| H_post BDA fwd + bwd (Triton) | ~190 | close to the memory-bandwidth floor |
-| Sinkhorn | ~30 | |
+| read, column backward kernel | 151 | ~1.7 TB/s; the main remaining inefficiency (H200 copies at 4.2 TB/s) |
+| read, rows / projection / aggregate | 30 / 25 / 25 | at 3.2–3.9 TB/s |
+| write (H_post BDA fwd + bwd, upstream Triton) | 146 | near bandwidth |
+| Sinkhorn fwd + bwd | 40 | |
+| casts, copies, small ops | ~20 | |
 
-The bandwidth floor of a fused mHC read path is about 0.3–0.35 s/iter for this model: about 105 KB per
-token per sublayer over 262k tokens × 40 sublayers. The plan is one Triton kernel pair for the whole read
-step, modeled on compass-mcore's Triton iHC kernels (`fused_ihc_kernels.py`: `_ihc_map_fwd_kernel`,
-`_ihc_map_bwd_rows_kernel`, `_ihc_map_bwd_cols_kernel`), with mHC's n²+2n outputs and Sinkhorn:
-- **Forward**: one pass over the bf16 input computes the projection (TF32 dot with FP32 accumulation)
-  and the sum of squares, the gates, Sinkhorn in registers, and the aggregate. No FP32 copy is kept.
-- **Backward**: one pass computes dx = g_residual + h_pre ⊗ g_aggregate + projection backward. That
-  replaces the three-way gradient sum. dW comes from split-K partials (deterministic, no atomics).
-
-Expected result: mHC-4 at about 1.15–1.2× Pre-Norm instead of 1.41×, and the Qwen3 arms back at MBS 8.
+Next steps, in order of payoff:
+- Fuse each write with the next read. They stream the same n-stream tensor back to back, so fusing
+  saves one write plus one read of it per sublayer.
+- Bring the column kernel to bandwidth (~80 ms/iter).
+- Sinkhorn backward (~30 ms/iter).
 
 ## Runbook (Polaris)
 
@@ -148,8 +158,9 @@ python ladder/DAHC/report.py --logs 'logs/*dahcsmoke*.out' --speed      # ms/ite
 ```
 
 Check three things:
-- **Memory.** Pre-Norm Llama3-R2 peaks at about 57 GB at MBS 8. If an arm runs out of memory, set
-  `MHC_RECOMPUTE=1` for it (or `MBS=4`; the global batch is unchanged).
+- **Memory.** Pre-Norm Llama3-R2 peaks at about 57 GB at MBS 8, fused mHC-4 at 74 GB (Qwen3-R2: 93 GB).
+  If an arm runs out of memory, set `MBS=4` for it (the global batch is unchanged) or
+  `MHC_RECOMPUTE=1`.
 - **Data-order parity** (checked for Llama3 on 2026-12-17: iterations 10–40 match to 1e-5–3e-4). The `prenorm` smoke step must reproduce the baseline's first train losses (same
   init seed and data). Compare `lm loss` at iterations 10–60 with the first job log of
   `llama3_r2_muon_lr2e-3` / `qwen3_r2_muon_lr2e-3`. The Llama3 baseline read the data under
