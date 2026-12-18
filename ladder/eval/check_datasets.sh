@@ -21,7 +21,8 @@ source ladder/eval/task_sets.sh            # -> TASKS, TASK_SET_NAME
 VLLM_PYTHON=${VLLM_PYTHON:-python}
 EVAL_DATA_DIR=${EVAL_DATA_DIR:-/fast/users/zhuangxinlin/data/lm_eval_hf}
 
-cmd=("$VLLM_PYTHON" "$REPO/ladder/eval/check_datasets.py" --tasks "$TASKS" --data-dir "$EVAL_DATA_DIR")
+cmd=("$VLLM_PYTHON" "$REPO/ladder/eval/check_datasets.py" --tasks "$TASKS" --data-dir "$EVAL_DATA_DIR"
+     --include-path "$REPO/ladder/eval/tasks")
 echo "== check $TASK_SET_NAME tasks in $EVAL_DATA_DIR"
 echo "+ ${cmd[*]}"
 if [ "${DRY_RUN:-0}" = 1 ]; then exit 0; fi

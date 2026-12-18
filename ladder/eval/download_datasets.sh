@@ -1,6 +1,6 @@
 #!/bin/bash
 # Downloads, with hfd.sh, the Hugging Face datasets of the lm-eval task sets of ladder/eval/lm_eval.sh (TASK_SET
-# small, extra6, core, extended, all), plus the code_eval metric of humaneval / mbpp, so the evaluation runs on nodes that
+# small, extra6, probe, core, extended, all), plus the code_eval metric of humaneval / mbpp, so the evaluation runs on nodes that
 # cannot reach the Hub. Moved from compass-merge (launchers/download_lm_eval_datasets.sh); a login node is enough:
 #
 #   bash ladder/eval/download_datasets.sh                  # every set
@@ -35,6 +35,8 @@
 #             mandarjoshi/trivia_qa google-research-datasets/nq_open openai/gsm8k
 #   all       EleutherAI/hendrycks_math EleutherAI/drop openai/openai_humaneval google-research-datasets/mbpp,
 #             and the code_eval metric (EVAL_METRICS)
+# probe is its own list: tau/commonsense_qa cais/mmlu openai/gsm8k HuggingFaceH4/MATH-500 openai/openai_humaneval
+#   google-research-datasets/mbpp juletxara/xstory_cloze cimec/lambada hazyresearch/based-squad mandarjoshi/trivia_qa
 #
 # Overrides (defaults in parentheses):
 #   TASK_SET (all), EVAL_DATA_DIR (/fast/users/zhuangxinlin/data/lm_eval_hf), HFD (hfd.sh next to this repo)
@@ -67,13 +69,15 @@ SMALL_DATASETS="Rowan/hellaswag allenai/ai2_arc baber/piqa allenai/winogrande al
 CORE_DATASETS="cais/mmlu EleutherAI/race EleutherAI/wikitext_document_level juletxara/xstory_cloze truthfulqa/truthful_qa EleutherAI/logiqa ceval/ceval-exam haonan-li/cmmlu"
 EXTENDED_DATASETS="$AGIEVAL TIGER-Lab/MMLU-Pro SaylorTwift/bbh Idavidrein/gpqa TAUR-Lab/MuSR mandarjoshi/trivia_qa google-research-datasets/nq_open openai/gsm8k"
 ALL_DATASETS="EleutherAI/hendrycks_math EleutherAI/drop openai/openai_humaneval google-research-datasets/mbpp"
+PROBE_DATASETS="tau/commonsense_qa cais/mmlu openai/gsm8k HuggingFaceH4/MATH-500 openai/openai_humaneval google-research-datasets/mbpp juletxara/xstory_cloze cimec/lambada hazyresearch/based-squad mandarjoshi/trivia_qa"
 case "$TASK_SET" in
     small)    SET_DATASETS="$SMALL_DATASETS"; SET_METRICS="" ;;
     extra6)   SET_DATASETS="cais/mmlu EleutherAI/race aps/super_glue truthfulqa/truthful_qa"; SET_METRICS="" ;;
+    probe)    SET_DATASETS="$PROBE_DATASETS"; SET_METRICS="" ;;
     core)     SET_DATASETS="$SMALL_DATASETS $CORE_DATASETS"; SET_METRICS="" ;;
     extended) SET_DATASETS="$SMALL_DATASETS $CORE_DATASETS $EXTENDED_DATASETS"; SET_METRICS="" ;;
     all)      SET_DATASETS="$SMALL_DATASETS $CORE_DATASETS $EXTENDED_DATASETS $ALL_DATASETS"; SET_METRICS=code_eval ;;
-    *) echo "TASK_SET must be small, extra6, core, extended or all, got $TASK_SET" >&2; exit 1 ;;
+    *) echo "TASK_SET must be small, extra6, probe, core, extended or all, got $TASK_SET" >&2; exit 1 ;;
 esac
 EVAL_DATASETS=${EVAL_DATASETS:-$SET_DATASETS}
 EVAL_METRICS=${EVAL_METRICS-$SET_METRICS}

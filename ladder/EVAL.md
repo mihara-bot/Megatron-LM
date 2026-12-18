@@ -97,6 +97,39 @@ ReCoRD reports exact match and F1. The other five tasks report accuracy.
 The preset writes to `<name>_extra6/` and leaves `avg_score` null so the original 12-task mean stays comparable.
 Both `download_datasets.sh` and `check_datasets.sh` accept `TASK_SET=extra6`.
 
+`TASK_SET=probe` holds candidate tasks for 0.4-1B models, screened before any of them joins a default set
+(`ladder/eval/task_signal.py`, below). It writes to `<name>_probe/` and, like `extra6`, has no `avg_score`. It runs:
+
+- the ladder's own tasks in `ladder/eval/tasks/` (`lm_eval.sh` always passes `--include_path` for them), 0-shot:
+  - `ladder_csqa_cloze` and `ladder_mmlu_cloze`: CommonsenseQA and MMLU (all subjects in one task) scored on the
+    answer text. lm-eval's `commonsense_qa` and `mmlu` score the letters, which these models do not use (chance at
+    R2). Metrics are acc, acc_norm, `choice_nll` (the gold choice's per-byte share, as `data_mixing/bench_bpb.py`) and
+    gold bits per byte.
+  - `ladder_{gsm8k,math500,humaneval,mbpp}_bpb`: bits per byte of the reference solution given the problem. The
+    generated answers of these benchmarks are at 0 at this scale. `bits_per_byte` is pooled over documents, and
+    `bpb_mean`, the per-document mean, carries the standard error.
+- `xstorycloze_en`, `lambada_standard`, `squad_completion` and `triviaqa`.
+
+`TASK_SET=probe bash ladder/eval/download_datasets.sh` fetches its repos (MATH-500, cimec/lambada and
+hazyresearch/based-squad are new), and `TASK_SET=probe ... check_datasets.sh` builds every task, the ladder ones
+included.
+
+**Which tasks carry signal.** `ladder/eval/task_signal.py` reads `summary.jsonl` files and compares, per task metric,
+the runs matched by `--runs` between two tags (`--early tpp20 --late tpp50`). It reports z above chance, the
+training gain in standard errors, the spread between runs, rank agreement and the smallest difference two models
+must have to clear 2 SE. With `--seed-runs`, seed replicates such as `mix_r2_*_s<seed>` add seed SD and F (arm
+variance over seed variance). Each metric gets a verdict: keep, noisy, flat (no gain from TPP20 to TPP50) or random.
+Standard library only:
+
+```bash
+python3 ladder/eval/task_signal.py --summary logs/pretrain_evals/summary.jsonl \
+    --runs 'llama3_r2_muon_lr2e-3(_mhc3|_mhc4|_da_.*)?' --md logs/pretrain_evals/task_signal_r2.md
+```
+
+On the DA-mHC R2 small + extra6 results (2026-12-18), eight metrics are kept: hellaswag, arc_easy, arc_challenge,
+piqa, lambada_openai, record (em and f1) and mmlu_continuation. boolq, commonsense_qa and mmlu are at chance;
+the others do not move between TPP20 and TPP50.
+
 `core`, `extended` and `all` are compass-merge's presets. Each one adds to the previous: mmlu, race, wikitext, ... in
 `core`; generation tasks in `extended` and `all`. `TASKS=a,b` overrides the preset, `NUM_FEWSHOT` sets the shots for
 every task, and `LIMIT` caps each task, for smoke tests.

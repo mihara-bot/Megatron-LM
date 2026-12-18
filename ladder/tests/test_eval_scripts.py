@@ -620,3 +620,161 @@ def test_check_datasets_sh_plan(tmp_path):
     res = run_script("ladder/eval/check_datasets.sh", {"TASK_SET": "core", "EVAL_DATA_DIR": tmp_path})
     assert ",mmlu,race," in plus_lines(res.stdout)[0]
     assert run_script("ladder/eval/check_datasets.sh", {"EVAL_DATA_DIR": tmp_path / "x"}, dry=False).returncode == 1
+
+
+# ---- ladder tasks (ladder/eval/tasks) and task_signal.py -------------------------------------------------------
+PROBE_LADDER = ("ladder_csqa_cloze,ladder_mmlu_cloze,ladder_gsm8k_bpb,ladder_math500_bpb,ladder_humaneval_bpb,"
+                "ladder_mbpp_bpb")
+PROBE = PROBE_LADDER + ",xstorycloze_en,lambada_standard,squad_completion,triviaqa"
+import importlib.util  # noqa: E402
+
+import task_signal  # noqa: E402
+
+# ladder/eval/tasks/utils.py under its own name, so that no other "utils" module can be picked up instead
+_spec = importlib.util.spec_from_file_location("ladder_eval_tasks_utils",
+                                               REPO / "ladder" / "eval" / "tasks" / "utils.py")
+ladder_tasks = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(ladder_tasks)
+
+
+def test_ladder_task_yamls_match_utils_and_preset():
+    tasks_dir = REPO / "ladder" / "eval" / "tasks"
+    names = []
+    for y in sorted(tasks_dir.glob("*.yaml")):
+        text = y.read_text()
+        name = text.split("\ntask: ", 1)[1].split("\n", 1)[0]
+        assert y.stem == name
+        names.append(name)
+        assert 'target_delimiter: ""' in text and "process_results: !function utils." in text
+        for fn in [line.split("utils.", 1)[1] for line in text.splitlines() if "!function utils." in line]:
+            assert callable(getattr(ladder_tasks, fn)), (y.name, fn)
+        metrics = [line.split(": ", 1)[1] for line in text.splitlines() if line.startswith("  - metric: ")]
+        assert {"bits_per_byte", "bpb_mean"} <= set(metrics)
+        assert "aggregation: bits_per_byte" in text
+    assert sorted(names) == sorted(PROBE_LADDER.split(","))
+
+
+def test_ladder_task_requests():
+    csqa = {"question": " Where do you keep milk? ", "answerKey": "C",
+            "choices": {"label": ["A", "B", "C", "D", "E"], "text": ["car", "shoe", "fridge ", "sky", "pond"]}}
+    assert ladder_tasks.csqa_text(csqa) == "Question: Where do you keep milk?\nAnswer:"
+    assert ladder_tasks.csqa_choices(csqa)[2] == " fridge" and ladder_tasks.csqa_gold(csqa) == 2
+    mmlu = {"subject": "high_school_physics", "question": "q?", "choices": ["a", "b", "c", "d"], "answer": 3}
+    assert ladder_tasks.mmlu_text(mmlu).startswith("The following are questions (with answers) about high school "
+                                                   "physics.\n\nQuestion: q?\nAnswer:")
+    assert ladder_tasks.mmlu_choices(mmlu) == [" a", " b", " c", " d"] and ladder_tasks.mmlu_gold(mmlu) == 3
+    gsm = {"question": "How many?", "answer": "She has 48/2 = <<48/2=24>>24 left.\n#### 24"}
+    assert ladder_tasks.gsm8k_target(gsm) == " She has 48/2 = 24 left.\n#### 24"
+    he = {"prompt": 'def f(x):\n    """doc"""\n', "canonical_solution": "    return x\n"}
+    ctx, cont = ladder_tasks.humaneval_text(he), ladder_tasks.humaneval_target(he)
+    assert ctx + cont == 'def f(x):\n    """doc"""\n    return x' and not ctx[-1].isspace()
+    mbpp = {"text": "Add one.", "test_list": ["assert f(1) == 2", "assert f(2) == 3"],
+            "code": "def f(x):\r\n  return x + 1"}
+    ctx, cont = ladder_tasks.mbpp_text(mbpp), ladder_tasks.mbpp_target(mbpp)
+    assert ctx == '"""\nAdd one.\nassert f(1) == 2\n"""' and cont == "\ndef f(x):\n  return x + 1"
+    math_doc = {"problem": " 1+1? ", "solution": "It is $2$. "}
+    assert ladder_tasks.math_text(math_doc) == "Problem: 1+1?\nSolution:"
+    assert ladder_tasks.math_target(math_doc) == " It is $2$."
+
+
+def test_ladder_task_metrics():
+    import math
+    # Gold " abc" (3 characters without the delimiter, 4 bytes with it) against " d": the gold choice loses on the
+    # total log-likelihood (acc) and wins per character (acc_norm) and per byte (choice share).
+    out = ladder_tasks.mc_metrics([-2.5, -2.0], [" abc", " d"], 0)
+    assert out["acc"] == 0.0 and out["acc_norm"] == 1.0          # -2.5 < -2.0; -2.5 / 3 > -2.0 / 1
+    per_byte = [-2.5 / 4, -2.0 / 2]
+    share = math.exp(per_byte[0]) / sum(math.exp(x) for x in per_byte)
+    assert out["choice_nll"] == pytest.approx(-math.log(share))
+    assert out["bits_per_byte"] == (-2.5, 4) and out["bpb_mean"] == pytest.approx(2.5 / 4 / math.log(2))
+    process = ladder_tasks.process_gsm8k
+    res = process({"question": "q", "answer": "ab"}, [(-6.0, False)])
+    assert res["bits_per_byte"] == (-6.0, 3) and res["bpb_mean"] == pytest.approx(2 / math.log(2))
+    res = ladder_tasks.process_csqa({"answerKey": "B", "choices": {"label": ["A", "B"], "text": ["x", "yy"]}},
+                                    [(-5.0, False), (-1.0, True)])
+    assert res["acc"] == res["acc_norm"] == 1.0
+    assert ladder_tasks.first_max([1.0, 3.0, 3.0]) == 1
+
+
+def test_probe_preset_plans(tmp_path):
+    env = {"TASK_SET": "probe", "EVAL_DATA_DIR": tmp_path}
+    check = run_script("ladder/eval/check_datasets.sh", env)
+    assert check.returncode == 0 and f"--tasks {PROBE} " in check.stdout
+    assert f"--include-path {REPO}/ladder/eval/tasks" in check.stdout
+    plan = run_script("ladder/eval/download_datasets.sh", {**env, "HFD": __file__})
+    assert plan.returncode == 0, plan.stderr
+    repos = {line.split("]")[0][5:] for line in plan.stdout.splitlines() if line.startswith(">>> [")}
+    assert {"HuggingFaceH4/MATH-500", "openai/gsm8k", "openai/openai_humaneval", "google-research-datasets/mbpp",
+            "cais/mmlu", "tau/commonsense_qa", "cimec/lambada", "hazyresearch/based-squad"} <= repos
+    model = make_export(tmp_path / RUN / "hf" / "tpp50_iter17500")
+    plan = run_script("ladder/eval/lm_eval.sh", {**env, "MODEL": model, "EVAL_ROOT": tmp_path / "evals"})
+    assert plan.returncode == 0, plan.stderr
+    cmd = model_args(plus_lines(plan.stdout)[0])[1]
+    assert cmd[cmd.index("--tasks") + 1] == PROBE
+    assert cmd[cmd.index("--include_path") + 1] == f"{REPO}/ladder/eval/tasks"
+    assert cmd[cmd.index("--output_path") + 1] == f"{tmp_path}/evals/{RUN}/tpp50_iter17500_probe/results.json"
+
+
+def test_probe_collection(tmp_path):
+    model = make_export(tmp_path / RUN / "hf" / "tpp50_iter17500")
+    results = {"results": {"ladder_gsm8k_bpb": {"bits_per_byte,none": 0.9, "bpb_mean,none": 0.95,
+                                                "bpb_mean_stderr,none": 0.01},
+                           "ladder_csqa_cloze": {"acc,none": 0.4, "acc_norm,none": 0.45, "choice_nll,none": 1.3}}}
+    (tmp_path / "results_2026-12-18.json").write_text(json.dumps(results))
+    summary = tmp_path / "summary.jsonl"
+    row = util.collect(str(model), str(tmp_path), ["ladder_gsm8k_bpb", "ladder_csqa_cloze"], [str(summary)],
+                       {"task_set": "probe"})
+    assert row["avg_score"] is None and row["avg_score_tasks"] == 0
+    assert row["score_metric"] == {"ladder_gsm8k_bpb": "bits_per_byte", "ladder_csqa_cloze": "acc_norm"}
+    assert row["ladder_gsm8k_bpb/bpb_mean_stderr"] == 0.01
+
+
+def _signal_rows(path, runs_scores, seeds=()):
+    """Summary lines: runs_scores = {run: (early acc, late acc, early bpb, late bpb)}; seeds = [(run, acc)]."""
+    lines = []
+    for run, (ea, la, eb, lb) in runs_scores.items():
+        for tag, it, acc, bpb in (("tpp20", 100, ea, eb), ("tpp50", 250, la, lb)):
+            lines.append(dict(run=run, tag=tag, iteration=it, limit=None, tasks=["hellaswag", "ladder_gsm8k_bpb"],
+                              **{"hellaswag/acc_norm": acc, "hellaswag/acc_norm_stderr": 0.005,
+                                 "ladder_gsm8k_bpb/bits_per_byte": bpb, "ladder_gsm8k_bpb/bpb_mean_stderr": 0.002,
+                                 "hellaswag/sample_len": 10042, "score/hellaswag": acc, "mmlu_x/acc": 0.3}))
+    for run, acc in seeds:
+        lines.append(dict(run=run, tag="tpp50", iteration=250, limit=None, tasks=["hellaswag"],
+                          **{"hellaswag/acc_norm": acc}))
+    lines.append(dict(run="a", tag="tpp50", iteration=250, limit=200, tasks=["hellaswag"],
+                      **{"hellaswag/acc_norm": 0.99}))      # a LIMIT run: ignored
+    path.write_text("".join(json.dumps(x) + "\n" for x in lines))
+
+
+def test_task_signal(tmp_path):
+    summary = tmp_path / "summary.jsonl"
+    _signal_rows(summary, {"a": (0.48, 0.53, 1.00, 0.95), "a_mhc3": (0.49, 0.55, 0.99, 0.94),
+                           "b": (0.50, 0.50, 1.0, 1.0)},
+                 seeds=[("m_s1", 0.50), ("m_s2", 0.51), ("n_s1", 0.53), ("n_s2", 0.54)])
+    models = task_signal.read_models([str(summary)])
+    assert models[("a", "tpp50", 250)]["hellaswag/acc_norm"] == 0.53      # the LIMIT line did not override it
+    assert "hellaswag/sample_len" not in models[("a", "tpp50", 250)]
+    rows, runs = task_signal.analyse(models, "a(_mhc3)?", "tpp20", "tpp50", seed_re="[mn]_s[0-9]+")
+    assert runs == ["a", "a_mhc3"]
+    by = {(r["task"], r["metric"]): r for r in rows}
+    assert set(by) == {("hellaswag", "acc_norm"), ("ladder_gsm8k_bpb", "bits_per_byte")}
+    h = by[("hellaswag", "acc_norm")]
+    assert h["late"] == pytest.approx(54.0) and h["gain"] == pytest.approx(5.5)
+    assert h["z_chance"] == pytest.approx((0.54 - 0.25) / 0.005)
+    assert h["z_gain"] == pytest.approx(0.055 / (0.005 * (2 / 2) ** 0.5))
+    assert h["agree"] == 1.0 and h["arms"] == 2
+    assert h["seed_sd"] == pytest.approx(100 * 0.5 ** 0.5 * 0.01)       # each arm: two seeds 0.01 apart
+    assert h["F"] == pytest.approx(2 * 0.03 ** 2 / 2 / (0.5 * 0.01 ** 2))
+    b = by[("ladder_gsm8k_bpb", "bits_per_byte")]
+    assert b["gain"] == pytest.approx(0.05) and b["se"] == 0.002 and b["chance"] is None   # lower is better
+    assert b["verdict"] == "keep" and h["verdict"] == "keep"
+    rows, _ = task_signal.analyse(models, "b|a", "tpp20", "tpp50", min_z_gain=100)
+    assert {r["verdict"] for r in rows} == {"flat"}
+    rows, _ = task_signal.analyse(models, "a", "tpp20", "tpp50", min_z_chance=1e9)
+    assert {r["task"]: r["verdict"] for r in rows} == {"hellaswag": "random", "ladder_gsm8k_bpb": "keep"}
+    with pytest.raises(SystemExit, match="no run matching"):
+        task_signal.analyse(models, "zzz", "tpp20", "tpp50")
+    task_signal.main(["--summary", str(summary), "--runs", "a(_mhc3)?", "--csv", str(tmp_path / "s.csv"),
+                      "--md", str(tmp_path / "s.md")])
+    assert "| hellaswag | acc_norm |" in (tmp_path / "s.md").read_text()
+    assert (tmp_path / "s.csv").read_text().startswith("task,metric,")

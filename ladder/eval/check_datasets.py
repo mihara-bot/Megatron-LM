@@ -159,6 +159,7 @@ def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--tasks", required=True, help="comma-separated lm-eval tasks / groups / tags")
     p.add_argument("--data-dir", required=True, help="EVAL_DATA_DIR (download_datasets.sh)")
+    p.add_argument("--include-path", default=None, help="extra task directory, as lm-eval's --include_path")
     args = p.parse_args(argv)
     data_dir = os.path.abspath(args.data_dir)
     os.chdir(data_dir)   # load_dataset("<org>/<name>") takes the local directory at that relative path
@@ -188,7 +189,7 @@ def main(argv=None) -> int:
         lm_eval_version = "?"
     print(f"lm_eval {lm_eval_version} from {os.path.dirname(os.path.dirname(lm_eval.__file__))}; "
           f"data {data_dir}", flush=True)
-    tm = TaskManager()
+    tm = TaskManager(include_path=args.include_path) if args.include_path else TaskManager()
     index = getattr(tm, "task_index", None) or {}
     requested = [t for t in args.tasks.split(",") if t]
     missing: Dict[str, List[str]] = {}

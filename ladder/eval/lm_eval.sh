@@ -16,6 +16,8 @@
 #                  small (default)  hellaswag arc_easy arc_challenge piqa winogrande openbookqa sciq boolq
 #                                   lambada_openai copa social_iqa commonsense_qa   (log-likelihood, 0-shot)
 #                  extra6           mmlu_continuation mmlu race record multirc truthfulqa_mc2 (separate from small)
+#                  probe            the ladder tasks (ladder/eval/tasks) + xstorycloze_en lambada_standard
+#                                   squad_completion triviaqa: candidates for small models (ladder/eval/task_signal.py)
 #                  core      + mmlu race wikitext xstorycloze_en truthfulqa_mc2 mmlu_continuation logiqa ceval-valid
 #                              cmmlu   (log-likelihood; each task at its default shots, 0 for most)
 #                  extended  + agieval_en agieval_cn leaderboard_mmlu_pro leaderboard_bbh leaderboard_gpqa
@@ -75,7 +77,8 @@ if [ -n "${NUM_FEWSHOT:-}" ]; then SUFFIX+="_${NUM_FEWSHOT}shot"; fi
 if [ -n "${LIMIT:-}" ]; then SUFFIX+="_limit${LIMIT}"; fi
 if [ "$TOKENS" != auto ]; then SUFFIX+="_tok${TOKENS}"; fi
 
-LM_EVAL_FLAGS=(--batch_size "$BATCH_SIZE")
+# The ladder's own tasks (ladder/eval/tasks/*.yaml: ladder_csqa_cloze, ladder_gsm8k_bpb, ...) are always visible.
+LM_EVAL_FLAGS=(--batch_size "$BATCH_SIZE" --include_path "$REPO/ladder/eval/tasks")
 if [ -n "${NUM_FEWSHOT:-}" ]; then LM_EVAL_FLAGS+=(--num_fewshot "$NUM_FEWSHOT"); fi
 if [ -n "${LIMIT:-}" ]; then LM_EVAL_FLAGS+=(--limit "$LIMIT"); fi
 if [ "${LOG_SAMPLES:-0}" = 1 ]; then LM_EVAL_FLAGS+=(--log_samples); fi

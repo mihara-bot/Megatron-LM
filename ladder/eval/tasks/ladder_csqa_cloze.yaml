@@ -1,0 +1,30 @@
+# CommonsenseQA scored on the answer text (lm-eval's commonsense_qa scores the letters A-E). ladder/eval/tasks/utils.py
+task: ladder_csqa_cloze
+tag:
+  - ladder_cloze
+dataset_path: tau/commonsense_qa
+output_type: multiple_choice
+validation_split: validation
+doc_to_text: !function utils.csqa_text
+doc_to_choice: !function utils.csqa_choices
+doc_to_target: !function utils.csqa_gold
+target_delimiter: ""
+process_results: !function utils.process_csqa
+metric_list:
+  - metric: acc
+    aggregation: mean
+    higher_is_better: true
+  - metric: acc_norm
+    aggregation: mean
+    higher_is_better: true
+  - metric: choice_nll
+    aggregation: mean
+    higher_is_better: false
+  - metric: bits_per_byte
+    aggregation: bits_per_byte
+    higher_is_better: false
+  - metric: bpb_mean
+    aggregation: mean
+    higher_is_better: false
+metadata:
+  version: 1.0

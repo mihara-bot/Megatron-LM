@@ -20,8 +20,9 @@ ladder/env/setup_vllm_env.sh pins them, and a later `pip install -e` of lm-eval 
 collect: the newest results_<date>.json lm-eval wrote in <eval dir> -> <eval dir>/results.json, and one line in each
 --summary file (repeatable; default <eval dir>/../summary.jsonl): model, run / tag / iteration (ladder exports), LM head, settings,
 every metric as "<task>/<metric>" (the ",none" filter suffix dropped), "score/<task>" for each requested task
-(acc_norm, else acc, else exact_match, else the first metric) and "avg_score": the mean of the requested tasks'
-scores that are accuracies. The extra6 preset reports individual metrics only.
+(acc_norm, else acc, else exact_match, else pass@1, else bits_per_byte for ladder_* tasks, else the first metric)
+and "avg_score": the mean of the requested tasks' scores that are accuracies. The extra6 and probe presets report
+individual metrics only (avg_score null), so the small 12-task mean stays comparable.
 """
 
 import argparse
@@ -36,6 +37,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 HF_PACKAGES = ("transformers", "tokenizers")
 ACCURACY_METRICS = ("acc_norm", "acc", "exact_match")
+NO_AVERAGE_SETS = ("extra6", "probe")   # task sets reported per task, without avg_score
 
 
 def read_json(path: str) -> Optional[Dict[str, Any]]:
@@ -144,7 +146,9 @@ def flatten_metrics(results: Dict[str, Dict[str, Any]]) -> Dict[str, float]:
 def task_score(metrics: Dict[str, float], task: str) -> Optional[Tuple[str, float]]:
     """Prefer accuracy, exact match and pass@1 over auxiliary fields such as sample_len."""
     names = [k.split("/", 1)[1] for k in metrics if k.startswith(task + "/") and "_stderr" not in k]
-    for want in (*ACCURACY_METRICS, "pass@1", "pass_at_1"):
+    # the ladder's bits-per-byte tasks (ladder/eval/tasks) are scored by bits_per_byte, not by their first metric
+    extra = ("bits_per_byte",) if task.startswith("ladder_") else ()
+    for want in (*ACCURACY_METRICS, "pass@1", "pass_at_1", *extra):
         for name in names:
             if name == want or name.startswith(want + ","):
                 return name, metrics[f"{task}/{name}"]
@@ -191,6 +195,8 @@ def collect(model_dir: str, out_dir: str, tasks: List[str], summaries: Optional[
                 continue
             score_metric[task], scores[task] = got
         accuracies = [v for t, v in scores.items() if score_metric[t].split(",")[0] in ACCURACY_METRICS]
+        if extra.get("task_set") in NO_AVERAGE_SETS:
+            accuracies = []
     with open(os.path.join(out_dir, "results.json"), "w") as f:
         json.dump(res, f, indent=2)
     meta = read_json(os.path.join(model_dir, "export_meta.json")) or {}
@@ -265,6 +271,9 @@ def main(argv=None) -> None:
         if args.task_set == "extra6":
             scores["record/em"] = scores.pop("record")
             scores["record/f1"] = round(row["record/f1"], 4)
+            print(f"[lm_eval] {row['name']}: {scores}")
+            return
+        if args.task_set in NO_AVERAGE_SETS:
             print(f"[lm_eval] {row['name']}: {scores}")
             return
         avg = row["avg_score"]
