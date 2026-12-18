@@ -30,7 +30,7 @@ from megatron.core.transformer.residual_recompute import (
 )
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.typed_torch import apply_module
-from megatron.core.utils import nvtx_decorator
+from megatron.core.utils import ensure_params_ready, nvtx_decorator
 
 _MHC_SINKHORN_EPS = 1e-6
 _MHC_COMPUTE_H_EPS = 1e-6
@@ -649,6 +649,14 @@ class HyperConnectionModule(MegatronModule):
             h_post: [s, b, n] - expansion weights
             residual: [s, b, n*C] - residual view for fused_h_res_h_post_bda
         """
+        # mapping_proj only holds the projection weight: every read path takes
+        # mapping_proj.weight directly and never calls mapping_proj, so DDP's forward
+        # pre-hook on mapping_proj never runs. With overlap_param_gather that weight's
+        # all-gather would then only happen at the forced syncs (validation, checkpoint
+        # save), and every other step would read stale copies of the matrices owned by
+        # other ranks. alpha_* and bias are this module's own parameters: its pre-hook
+        # covers them.
+        ensure_params_ready((self.mapping_proj.weight,))
         if mhc_recompute_manager is not None or checkpoint_fn is not None:
             result = self._forward_with_checkpoint(
                 hidden_states, mhc_recompute_manager, checkpoint_fn=checkpoint_fn

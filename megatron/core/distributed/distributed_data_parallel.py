@@ -541,6 +541,7 @@ class DistributedDataParallel(_BaseDataParallel):
         # without use_distributed_optimizer.
         self.use_forward_hook = self.ddp_config.overlap_param_gather
         self.remove_forward_pre_hook_handles = {}
+        self._param_gather_publication_checked = False
         if self.use_forward_hook:
             self.enable_forward_pre_hook()
         self.overlap_param_gather_with_optimizer_step = False
@@ -737,8 +738,49 @@ class DistributedDataParallel(_BaseDataParallel):
         calls to complete. When overlap_grad_reduce is set to False, calls synchronous
         communication ops.
         """
+        self._check_param_gathers_published()
         for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
             bucket_group.finish_grad_sync(force_all_reduce=force_all_reduce)
+
+    def _check_param_gathers_published(self):
+        """Warn once if a bucket group's params were not all-gathered in this step's forward.
+
+        With overlap_param_gather, a bucket group is published by the forward pre-hook of a
+        module that owns one of its params, or by ``ensure_params_ready``. If every param of
+        the group is read without its owning module running (a weight taken from a
+        parameter-holder submodule, for instance), the group is only gathered at the forced
+        syncs (evaluation, checkpoint saves) and the other steps read stale copies of the
+        shards that other ranks own. Checked on the first step that runs with the pre-hooks
+        installed; finish_grad_sync() is where the dispatch flags are cleared for the next step.
+        """
+        if getattr(self, "_param_gather_publication_checked", False) or not getattr(
+            self, "remove_forward_pre_hook_handles", None
+        ):
+            return
+        self._param_gather_publication_checked = True
+        unpublished = [
+            bucket_group
+            for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups
+            if bucket_group.buckets and not bucket_group.param_gather_dispatched
+        ]
+        if not unpublished:
+            return
+        names = {param: name for name, param in self.module.named_parameters()}
+        listed = [
+            names.get(param, "<unnamed>")
+            for bucket_group in unpublished
+            for bucket in bucket_group.buckets
+            for param in bucket.params_list
+        ]
+        log_single_rank(
+            logger,
+            logging.WARNING,
+            f"{len(unpublished)} parameter bucket group(s) were not all-gathered during the "
+            f"forward pass ({len(listed)} params, e.g. {listed[:8]}). Their owning modules' "
+            "forward pre-hooks did not run, so with overlap_param_gather these params only "
+            "sync at evaluation / checkpointing. Call megatron.core.utils.ensure_params_ready "
+            "before reading them.",
+        )
 
     def free_overlap_buffers(self):
         """Free overlap param-gather GPU buffers across all bucket groups."""
