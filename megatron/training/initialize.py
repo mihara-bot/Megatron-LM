@@ -193,9 +193,11 @@ def initialize_megatron(
 
         # Random seeds for reproducibility; multimodal MiMo seeds per module in its builder.
         if not skip_random_seed:
-            print_rank_0("> setting random seeds to {} ...".format(cfg.rng.seed))
+            # init_seed changes the weight initialization only; the dataset shuffle keeps seed.
+            init_seed = cfg.rng.seed if cfg.rng.init_seed is None else cfg.rng.init_seed
+            print_rank_0("> setting random seeds to {} ...".format(init_seed))
             _set_random_seed(
-                cfg.rng.seed,
+                init_seed,
                 cfg.rng.data_parallel_random_init,
                 cfg.rng.te_rng_tracker,
                 cfg.rng.inference_rng_tracker,

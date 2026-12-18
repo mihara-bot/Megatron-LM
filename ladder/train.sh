@@ -39,12 +39,18 @@
 #                 LM head + token margin, see ladder/configs/head.sh (default: plain head)
 #   RESID, MHC_RECOMPUTE, MHC_FUSED
 #                 residual connection: Pre-Norm (default), mHC or DA-mHC, see ladder/configs/hc.sh
-#   LR, MBS, SEED, RUN (run directory name, default <CONFIG>_<OPT>_lr<LR><HEAD_TAG><HC_TAG>), WANDB_PROJECT, VENV
+#   LR, MBS, SEED, RUN (run directory name, default <CONFIG>_<OPT>_lr<LR><HEAD_TAG><HC_TAG><SEED_TAG>), WANDB_PROJECT, VENV
+#   INIT_SEED     weight-initialization seed (--init-seed); SEED keeps the data order, so the run pairs with the
+#                 one without INIT_SEED batch for batch (a seed-noise control). Run tag _is<INIT_SEED>
 #   PRETRAIN_DATA_CACHE  GPT shuffle indices (default $OUT_ROOT/data_cache)
 #   NNODES, NODE_RANK, MASTER_ADDR, MASTER_PORT, GPUS_PER_NODE   (set by the launchers)
 #   DRY_RUN=1     print the plan and the command, launch nothing
 #   EVAL_ONLY=1   validate the run's last checkpoint (--skip-train): no training, nothing saved. For a run
 #                 stopped during the validation after its last save (data_mixing/mix_sweep.sh uses it)
+#   EVAL_STEP     with EVAL_ONLY=1: validate this iteration's checkpoint instead of the last one
+#   MHC_PROBE_OUT with EVAL_ONLY=1 and an mHC RESID: run ladder/DAHC/mhc_probe.py, which records the mHC
+#                 mappings over the validation tokens into this directory (rank files; ladder/DAHC/blueprint.py
+#                 merges them). Uses the native mHC path (MHC_FUSED=0) and writes its command file there
 #   SKIP_TOKENIZER_CHECK=1   skip ladder/data/check_tokenizer.py (tokenizer vs config vs data)
 #   TORCH_ELASTIC_SHUTDOWN_TIMEOUT   seconds the ranks get to save after a SIGTERM (default 100)
 #   EXTRA_ARGS    appended to the Megatron arguments
@@ -61,7 +67,14 @@ source "ladder/configs/${CONFIG}.sh"
 OPT=${OPT:-adamw}
 source "ladder/configs/opt/${OPT}.sh"
 source ladder/configs/head.sh
+if [ -n "${MHC_PROBE_OUT:-}" ]; then MHC_FUSED=${MHC_FUSED:-0}; fi   # the fused read does not return H_pre
 source ladder/configs/hc.sh
+if [ -n "${MHC_PROBE_OUT:-}" ]; then
+    if [ "${EVAL_ONLY:-0}" != 1 ] || [ "$RESID" = prenorm ] || [ "$MHC_FUSED" != 0 ]; then
+        echo "MHC_PROBE_OUT needs EVAL_ONLY=1, an mHC RESID and MHC_FUSED=0" >&2; exit 1
+    fi
+    export MHC_PROBE_OUT
+fi
 if [ -n "${VALID_SETS:-}" ]; then
     if [ -n "${VALID_DATA:-}" ] || [ -n "${VALID_NAMES:-}" ]; then
         echo "set VALID_SETS or VALID_DATA/VALID_NAMES, not both" >&2; exit 1
@@ -93,7 +106,14 @@ fi
 
 MODE=${MODE:-stable}
 SEED=${SEED:-1234}
-RUN=${RUN:-${CONFIG}_${OPT}_lr${LR}${HEAD_TAG}${HC_TAG}}
+SEED_TAG=""
+SEED_ARGS=()
+if [ -n "${INIT_SEED:-}" ]; then
+    if ! [[ $INIT_SEED =~ ^[1-9][0-9]*$ ]]; then echo "INIT_SEED must be a positive integer, got $INIT_SEED" >&2; exit 1; fi
+    SEED_TAG="_is${INIT_SEED}"
+    SEED_ARGS=(--init-seed "$INIT_SEED")
+fi
+RUN=${RUN:-${CONFIG}_${OPT}_lr${LR}${HEAD_TAG}${HC_TAG}${SEED_TAG}}
 RUN_DIR=$(python3 -m ladder.polaris_archive --map "$OUT_ROOT/runs/$RUN")
 if [ -n "${FORK_CKPT:-}" ]; then FORK_CKPT=$(python3 -m ladder.polaris_archive --map "$FORK_CKPT"); fi
 if [ -n "${PILOT_PARENT:-}" ]; then PILOT_PARENT=$(python3 -m ladder.polaris_archive --map "$PILOT_PARENT"); fi
@@ -252,6 +272,12 @@ if [ "${EVAL_ONLY:-0}" = 1 ]; then   # the last checkpoint of this run (or branc
         echo "EVAL_ONLY=1: no checkpoint in $CKPT" >&2; exit 1
     fi
     LOAD_ARGS=(--load "$CKPT")
+    if [ -n "${EVAL_STEP:-}" ]; then
+        if [ ! -d "$CKPT/iter_$(printf %07d "$EVAL_STEP")" ] && [ "${DRY_RUN:-0}" != 1 ]; then
+            echo "EVAL_STEP=$EVAL_STEP: no checkpoint $CKPT/iter_$(printf %07d "$EVAL_STEP")" >&2; exit 1
+        fi
+        LOAD_ARGS+=(--ckpt-step "$EVAL_STEP")
+    fi
     SAVE_ARGS=(--skip-train)
 # Already at the target: Megatron would load it and train past it, so stop here.
 elif [ "$(latest_iter "$CKPT")" -ge "$TARGET" ]; then
@@ -276,6 +302,7 @@ DATA_ARGS=(
     --num-workers 4
     --no-create-attention-mask-in-dataloader
     --seed "$SEED"
+    ${SEED_ARGS[@]+"${SEED_ARGS[@]}"}
 )
 EVAL_ARGS=(--eval-interval "$EVAL_INTERVAL" --full-validation)
 if [ "${#VALID_LIST[@]}" -gt 1 ]; then
@@ -286,10 +313,18 @@ if [ "${#VALID_LIST[@]}" -gt 1 ]; then
     fi
 fi
 
+TB_DIR=$RUN_DIR/tb/$TAG
+CMD_DIR=$RUN_DIR
+if [ -n "${MHC_PROBE_OUT:-}" ]; then
+    # Keep the probed run's directory untouched: --skip-train writes no TensorBoard, but be explicit.
+    PRETRAIN=(-m ladder.DAHC.mhc_probe)
+    TB_DIR=$MHC_PROBE_OUT/tb
+    CMD_DIR=$MHC_PROBE_OUT
+fi
 LOG_ARGS=(
     --log-interval 10
     --log-throughput
-    --tensorboard-dir "$RUN_DIR/tb/$TAG"
+    --tensorboard-dir "$TB_DIR"
     --log-timers-to-tensorboard
     --log-validation-ppl-to-tensorboard
     --log-memory-to-tensorboard
@@ -326,6 +361,7 @@ if [ "$NODE_RANK" = 0 ]; then
     echo "== run $RUN_DIR, mode $MODE ($TAG), target iteration $TARGET, $NNODES x $GPUS_PER_NODE GPUs"
     if [ "${LOAD_ARGS[1]}" != "$CKPT" ]; then echo "   starts from ${LOAD_ARGS[*]}"; fi
     if [ -n "${PHASE_PLAN:-}" ]; then echo "   data mixture by phase: $PHASE_PLAN"; fi
+    if [ -n "${MHC_PROBE_OUT:-}" ]; then echo "   mHC probe of ${LOAD_ARGS[*]} -> $MHC_PROBE_OUT"; fi
 fi
 if [ "${DRY_RUN:-0}" = 1 ]; then
     printf '%q ' "${PRETRAIN[@]}" "${ARGS[@]}"; echo
@@ -341,9 +377,10 @@ if [ "$NODE_RANK" = 0 ] && [ "${SKIP_TOKENIZER_CHECK:-0}" != 1 ]; then
         "${TRAIN_PREFIXES[@]}" "${VALID_LIST[@]}"
 fi
 
-mkdir -p "$RUN_DIR/tb" "$RUN_DIR/ckpt" "$PRETRAIN_DATA_CACHE"
+if [ -n "${MHC_PROBE_OUT:-}" ]; then mkdir -p "$MHC_PROBE_OUT" "$PRETRAIN_DATA_CACHE"
+else mkdir -p "$RUN_DIR/tb" "$RUN_DIR/ckpt" "$PRETRAIN_DATA_CACHE"; fi
 if [ "$NODE_RANK" = 0 ]; then
-    printf '%q ' "${PRETRAIN[@]}" "${ARGS[@]}" > "$RUN_DIR/cmd_${TAG}_$(date +%Y%m%d-%H%M%S).sh"
+    printf '%q ' "${PRETRAIN[@]}" "${ARGS[@]}" > "$CMD_DIR/cmd_${TAG}_$(date +%Y%m%d-%H%M%S).sh"
 fi
 
 # Slurm sends SIGTERM to torchrun as well as to the ranks, and torchrun then gives the ranks this many

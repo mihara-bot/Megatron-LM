@@ -1473,6 +1473,32 @@ class TransformerConfig(ModelParallelConfig):
     mhc_num_residual_streams streams and the rest one fewer, with fixed mean-preserving width
     transitions; see megatron/core/transformer/mhc_depth.py for the exact layer sets."""
 
+    mhc_learned_transitions: bool = False
+    """DA-mHC: learn each width transition (mhc_depth.MHCStreamTransition) instead of the fixed
+    maps. The learned map keeps the stream mean and sends equal streams to equal streams; its action
+    on the stream differences is free up to spectral norm sqrt(target/source), starting at the fixed
+    map. Needs a non-uniform mhc_depth_layout."""
+
+    mhc_blueprint_path: Optional[str] = None
+    """Initialize the static mHC biases (H_pre, H_post, H_res) from a blueprint file: the
+    token-averaged mappings of a trained model with the same layer count and stream widths
+    (written by ladder/DAHC/blueprint.py). Only the initial bias values change; the mapping
+    projections keep their random initialization. See megatron/core/transformer/mhc_blueprint.py."""
+
+    mhc_blueprint_parts: Literal["all", "gates", "res"] = "all"
+    """Which biases the blueprint sets: all, gates (H_pre and H_post) or res (H_res only).
+    The others keep their zero initialization."""
+
+    mhc_blueprint_temperature: float = 1.0
+    """Scales all blueprint logits (H_res bias = temperature * log(mean H_res), gate biases =
+    temperature * logit(mean gate)); 1 reproduces the (clipped) means at init, smaller values soften
+    them towards the zero-bias start."""
+
+    mhc_blueprint_shuffle_seed: Optional[int] = None
+    """Control: give every sublayer the blueprint entry of another sublayer of the same kind and
+    width (a random cyclic permutation with this seed). Each entry keeps its gates and H_res
+    together, so only the assignment to depths changes."""
+
     mhc_sinkhorn_iterations: int = 20
     """Number of Sinkhorn-Knopp iterations for doubly stochastic projection."""
 
@@ -3551,6 +3577,20 @@ class TransformerConfig(ModelParallelConfig):
                 raise NotImplementedError(
                     "mhc_depth_layout does not support heterogeneous block specs."
                 )
+        if self.mhc_learned_transitions and self.mhc_depth_layout == "uniform":
+            raise ValueError("mhc_learned_transitions needs a non-uniform mhc_depth_layout.")
+        if self.mhc_blueprint_path is not None:
+            if not self.enable_mhc_connections:
+                raise ValueError("mhc_blueprint_path requires enable_mhc_connections=True.")
+            if self.mhc_blueprint_parts not in ("all", "gates", "res"):
+                raise ValueError(
+                    f"mhc_blueprint_parts must be all, gates or res, got {self.mhc_blueprint_parts!r}"
+                )
+            if not (math.isfinite(self.mhc_blueprint_temperature)
+                    and self.mhc_blueprint_temperature > 0):
+                raise ValueError("mhc_blueprint_temperature must be a positive number.")
+        elif self.mhc_blueprint_shuffle_seed is not None:
+            raise ValueError("mhc_blueprint_shuffle_seed needs mhc_blueprint_path.")
 
         buffer_size = self.fine_grained_offloading_buffer_size_gib
         if buffer_size != 0:

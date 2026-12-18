@@ -21,12 +21,19 @@ Layouts, for L layers (quarter q = L / 4), 0-based layer indices:
 Every layout widens exactly q layers, so all of them carry the same residual budget,
 L * (n - 1) + q stream-layers. They differ in where the extra stream sits and in how many
 width transitions they have (front / back 1, middle 2, spread 2G or 2G - 1).
+
+With ``mhc_learned_transitions`` each transition is a learned map instead (``MHCStreamTransition``):
+still mean-preserving and not raising the per-stream energy, but free to choose which stream
+differences survive a narrowing, which the fixed map cannot (it always folds the last stream).
 """
 
+import math
 from functools import lru_cache
 from typing import TYPE_CHECKING, Optional
 
 import torch
+
+from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 
 if TYPE_CHECKING:
     from megatron.core.transformer.transformer_config import TransformerConfig
@@ -103,6 +110,94 @@ def compiled_resize_streams(x: torch.Tensor, source: int, target: int) -> torch.
     """``resize_streams`` as one fused kernel each way (eagerly, widening alone makes an FP32
     copy of the streams and several passes, forward and backward, at every transition)."""
     return resize_streams(x, source, target)
+
+
+def fixed_transition_matrix(source: int, target: int) -> torch.Tensor:
+    """The (target x source) FP64 matrix of ``resize_streams``: x' = M x over the stream axis."""
+    if target == source + 1:
+        m = torch.zeros(target, source, dtype=torch.float64)
+        m[:source] = torch.eye(source, dtype=torch.float64)
+        m[source] = 1.0 / source
+        return m
+    if target == source - 1:
+        m = torch.eye(target, source, dtype=torch.float64) * (target / source)
+        m[:, target] = 1.0 / source
+        return m
+    raise ValueError(f"Unsupported DA-mHC transition {source} -> {target}")
+
+
+def difference_basis(n: int) -> torch.Tensor:
+    """An orthonormal (n x n-1) FP64 basis of the zero-sum stream directions (Helmert columns)."""
+    basis = torch.zeros(n, n - 1, dtype=torch.float64)
+    for k in range(1, n):
+        basis[:k, k - 1] = 1.0
+        basis[k, k - 1] = -float(k)
+        basis[:, k - 1] /= math.sqrt(k * (k + 1))
+    return basis
+
+
+def mix_streams(x: torch.Tensor, matrix: torch.Tensor) -> torch.Tensor:
+    """x' = M x over the stream axis of a residual [..., source*C], in FP32; M is (target x source)."""
+    target, source = matrix.shape
+    if x.shape[-1] % source:
+        raise ValueError(f"Residual width {x.shape[-1]} is not a multiple of {source} streams")
+    with torch.autocast(device_type=x.device.type, enabled=False):
+        streams = x.unflatten(-1, (source, -1)).float()
+        mixed = torch.einsum("ts,...sc->...tc", matrix.float(), streams)
+    return mixed.flatten(-2).to(x.dtype)
+
+
+compiled_mix_streams = torch.compile(mix_streams)
+
+
+class MHCStreamTransition(MegatronModule):
+    """A learned DA-mHC width transition (``mhc_learned_transitions``).
+
+    Write the source streams as their mean plus zero-sum differences, x = 1 mu + P_s d. Every map
+    that keeps the stream mean and sends equal streams to equal streams has the form
+
+        x' = 1 mu + P_t D d,    M = (1/s) 1 1^T + P_t D P_s^T,
+
+    with D a free (t-1) x (s-1) matrix (6 numbers for 4 <-> 3). For a narrowing this is every
+    choice of which difference directions survive; the fixed map is one point, D_0 = P_t^T M_0 P_s,
+    where the parameters start. The per-stream mean energy mu^2 + |d|^2 / s does not grow as long as
+    the spectral norm of D stays at most sqrt(t / s), the property the fixed maps have; D is scaled
+    back onto that ball when it leaves it. The parameters are one FP32 vector (no weight decay, and
+    not a matrix for Muon).
+    """
+
+    def __init__(self, config: "TransformerConfig", source: int, target: int):
+        super().__init__(config)
+        if abs(source - target) != 1:
+            raise ValueError(f"Unsupported DA-mHC transition {source} -> {target}")
+        self.source, self.target = source, target
+        self.max_gain = math.sqrt(target / source)
+        # Constants as plain FP64 attributes, not buffers: a bf16 model cast would round them.
+        self._basis_in = difference_basis(source)
+        self._basis_out = difference_basis(target)
+        d0 = self._basis_out.T @ fixed_transition_matrix(source, target) @ self._basis_in
+        self.weight = torch.nn.Parameter(d0.flatten().to(torch.float32))
+        mark_keep_in_fp32(self.weight)
+        if config.sequence_parallel:
+            setattr(self.weight, "sequence_parallel", True)
+
+    def difference_map(self) -> torch.Tensor:
+        """D after the spectral-norm bound, FP32 (target-1 x source-1)."""
+        d = self.weight.float().view(self.target - 1, self.source - 1)
+        gain = torch.linalg.matrix_norm(d, ord=2)
+        return d * torch.clamp(self.max_gain / gain.clamp_min(1e-12), max=1.0)
+
+    def matrix(self) -> torch.Tensor:
+        """The (target x source) FP32 stream map M."""
+        dev = self.weight.device
+        basis_in = self._basis_in.to(device=dev, dtype=torch.float32)
+        basis_out = self._basis_out.to(device=dev, dtype=torch.float32)
+        common = torch.full((self.target, self.source), 1.0 / self.source, device=dev)
+        return common + basis_out @ self.difference_map() @ basis_in.T
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        mix = compiled_mix_streams if hidden_states.is_cuda else mix_streams
+        return mix(hidden_states, self.matrix())
 
 
 def specialize_compiled_widths() -> None:

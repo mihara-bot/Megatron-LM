@@ -338,6 +338,14 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
             and 'mhc' in config.recompute_modules
         )
         self._build_layers()
+        if (
+            config.enable_mhc_connections
+            and config.mhc_blueprint_path is not None
+            and config.perform_initialization
+        ):
+            from megatron.core.transformer.mhc_blueprint import apply_mhc_blueprint
+
+            apply_mhc_blueprint(self.layers, config)
         self.num_layers_per_pipeline_rank = len(self.layers)
 
     def _build_layers(self):

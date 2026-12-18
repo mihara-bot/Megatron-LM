@@ -23,7 +23,7 @@
 #       CHAIN_RETRY_WAIT s (default 150); train.sh resumes from the latest checkpoint, and exits at once
 #       for a run that already reached its target. Returns 0 if the step succeeded.
 #       Log: $CHAIN_LOGS/<name>-<job id>.<k>.out, k = 0, 1, ... in the order the steps start. <name> is
-#       NAME=... if given, else <CONFIG>-<OPT>-lr<LR><HEAD_TAG><HC_TAG>-<main|tppN>, the job name sweep.sh gives
+#       NAME=... if given, else <CONFIG>-<OPT>-lr<LR><HEAD_TAG><HC_TAG>[_is<INIT_SEED>]-<main|tppN>, the job name sweep.sh gives
 #       the same run, so all logs of a run sort together (lr_fit.py reads the header, not the name).
 #   endpoint <run name>
 #       Validation loss at the end iteration of that run, read the way lr_fit.py reads it from
@@ -79,7 +79,7 @@ step_name() {   # step_name VAR=value ...: NAME, or the sweep.sh job name of the
         source ladder/configs/hc.sh                        # HC_TAG; exits on a bad residual setting
         tag=main
         if [ "${MODE:-stable}" = branch ]; then tag=tpp${TPP:?MODE=branch needs TPP}; fi
-        echo "${CONFIG}-${OPT:-adamw}-lr${LR}${HEAD_TAG}${HC_TAG}-${tag}"
+        echo "${CONFIG}-${OPT:-adamw}-lr${LR}${HEAD_TAG}${HC_TAG}${INIT_SEED:+_is$INIT_SEED}-${tag}"
     )
 }
 

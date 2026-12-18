@@ -242,3 +242,133 @@ Use the default `TASK_SET=small` separately for any missing 12-task results.
   only where they agree with the validation loss.
 - **One seed, LR tuned for Pre-Norm only.** Do not interpret differences of a few 1e-3 without a seed
   rerun of the arms involved. mHC may also prefer a different LR.
+
+## Blueprints and learned transitions (2026-12-18)
+
+Two changes to how DA-mHC starts and how it changes width, motivated by compass-merge's H_res analysis
+(`docs/hres_to_da_hc.md` there) and by geometric imprinting (initializing a model from a trained model's
+coordinate-free structure).
+
+**What the analysis says, in short.**
+- Trained H_res is a per-layer soft permutation: q ≈ 0.84, 23 different dominant permutations in 64 sublayers.
+  Replacing every H_res by its token mean costs only +0.048 nat/token, the cheapest of all replacements.
+  The permutations are fixed by mid-training, while the rest of the network keeps adapting to them.
+- At initialization (zero biases, gating factor 0.01) the streams are identical copies, the gates are symmetric
+  and H_res is uniform. With identical streams any doubly stochastic H_res is a no-op, forward and backward
+  (H g = g when the stream gradients are equal). The symmetry breaks only through the read/write gates, so
+  the gates matter at step 0 and H_res matters only after that.
+- The fixed 4→3 map always folds stream 4. In the frozen 8B model, keeping the right two difference directions
+  mattered far more than keeping the most energy (s38: read 0.002 vs PCA 0.062 nat/token), and front-segment
+  losses were not recovered later. The only width change of `da_front` is that narrowing.
+- The prior evidence against expecting much from an initialization: in the compass ladder, the early lead
+  shrank with the number of learned transports, and a start at the identity (orth-B1) led by only 3.5e-3 at 1k
+  and was caught at 5k. Block-iHC's lead was a fixed 50–100 steps. A blueprint is therefore a cheap
+  falsification test, not the main line.
+
+**Implementation.**
+- `megatron/core/transformer/mhc_blueprint.py` (`--mhc-blueprint-path`): sets each mHC module's static biases
+  so that its mappings start at a trained model's token means:
+  `b_pre = logit(E[H_pre] − eps)`, `b_post = logit(E[H_post]/2)` with the mean write weight kept at 1, and
+  `b_res = T·log E[H_res]` (T = 1 reproduces the mean matrix). Trained gates are often saturated (0.00 / 1.00
+  in the Llama3-R2 da_front probe), so gate probabilities are clipped to [0.01, 0.99] and the entries of the
+  mean H_res to at least 0.01 first: every initial logit stays within ±4.6 and trainable. `T` scales all of them.
+  - Gates and H_res of a sublayer always come from the same entry.
+  - The mapping projections keep their random init.
+  - `--mhc-blueprint-parts all|gates|res` and `--mhc-blueprint-temperature T`.
+  - `--mhc-blueprint-shuffle-seed` (control): moves every entry to another sublayer of the same kind and width.
+  - The blueprint needs the same layer count and widths; a mismatch is an error.
+- `mhc_depth.MHCStreamTransition` (`--mhc-learned-transitions`): each width change is a learned map
+  `M = (1/s) 1 1ᵀ + P_t D P_sᵀ`.
+  - It keeps the stream mean and sends equal streams to equal streams.
+  - `D` (6 numbers for 4↔3) acts on the zero-sum differences. It starts at the fixed map and is scaled back
+    to spectral norm ≤ √(t/s), so the per-stream energy never grows.
+  - The parameter is one FP32 vector (Adam, no weight decay). Its checkpoint key is
+    `decoder.layers.<i>.stream_transition.weight`.
+- `--init-seed` (RNGConfig): a weight-initialization seed. The data order stays on `--seed`, so the arm pairs
+  with the original batch for batch. This is the seed-noise control.
+- `ladder/DAHC/mhc_probe.py` + `blueprint.py`: an `EVAL_ONLY` validation pass records, per sublayer,
+  - the gate means and spreads,
+  - `E[H_res]` and its token spread,
+  - and the stream Gram matrix of the input.
+
+  `blueprint.py merge` turns the rank files into the blueprint JSON with diagnostics:
+  - q and the dominant permutation;
+  - the static vs dynamic part;
+  - the difference energy and its spectrum.
+
+  `blueprint.py report [--compare]` prints them, matching stream labels per width.
+- ladder variables (`ladder/configs/hc.sh`, `train.sh`): `MHC_TRANSITIONS=learned`, `MHC_BLUEPRINT` +
+  `MHC_BLUEPRINT_TAG` (+ `_PARTS`, `_T`, `_SHUFFLE`), `INIT_SEED`, and, for probes, `EVAL_ONLY=1 EVAL_STEP
+  MHC_PROBE_OUT`. Chains: `dahc_arm.sh` (one arm to TPP20), `dahc_probe.sh`, `dahc_short_teacher.sh`.
+
+**Arms** (`ladder/DAHC/submit_blueprint.sh`, Llama3-R2, stable 8800 + TPP20 branch 11000; each pairs with
+`llama3_r2_muon_lr2e-3_<RESID>`):
+
+| arm | run tag | question |
+|---|---|---|
+| a1 | `_da_front_bpdafront22k` | upper bound: blueprint of da_front at 22000 |
+| a0s | `_da_front_is4321` | seed noise with the same data order |
+| a4 | `_da_front_lt` | learned narrowing |
+| a2 | `_da_front_bpdafront22k-gates` | gates only: is breaking the symmetry enough? |
+| a1h | `_da_front_bpdafront22k-t0.5` | the same blueprint at temperature 0.5 (softer start) |
+| a2r | `_da_front_bpdafront22k-res` | H_res only (predicted: no effect) |
+| a3 | `_da_front_bpdafront22k-sh1` | depth-shuffled blueprint: does per-depth structure matter? |
+| a1s | `_da_front_bpdafront2k` | blueprint of a 2200-iteration teacher (the cheap version) |
+| m4, m3 | `_mhc4_bpmhc4-22k`, `_mhc3_bpmhc3-22k` | the same blueprint for the uniform arms (fair comparison) |
+| s4 | `_da_spread_lt` | learned transitions with 10 width changes |
+
+Decision rules:
+- **a1 vs a0s at 3k.** If a1 shows no lead beyond the a0s noise at 3k, stop the blueprint line.
+- **a1 at the TPP20 end.** A lead that is gone by the TPP20 end (11000) is a fixed head start; stop.
+- **Only a lead that survives TPP20** justifies a2/a3/a1s/m4/m3 and the Qwen3 replication.
+- **a4 is judged on its own,** with G = (L3 − L_DA)/(L3 − L4) against mhc3 / mhc4.
+
+Use validation loss to decide. Gradient participation and its centroid are diagnostics only: in the compass
+analysis they did not predict loss changes.
+
+**Smoke results (2026-12-18, da_front, blueprint of da_front at 22000, 150 iterations, warmup 500).**
+These ran before b8981ee15, with the mapping_proj param-gather bug, and the teacher was the buggy da_front
+run (since archived). Read them as plumbing checks only. The teacher findings below must be re-probed on the
+fixed reruns before they are used.
+- **Data order.** A plain da_front arm on 8 GPUs reproduces the original 16-GPU run to 2e-4 at iterations 10–60.
+- **Learned transition at init.** It gives the same losses as the fixed map.
+- **The teacher.** The probe of da_front at 22000:
+  - from layer 2 on, H_res is near-hard (q 0.9–0.99) with a small dynamic part;
+  - the gates are close to one-hot;
+  - layer 1's H_res is exactly uniform, because the streams are still identical there.
+- **A zero-bias model after 60 iterations** still has identical streams in its late layers, uniform H_res and
+  symmetric gates.
+- **Losses (lm loss at 60 / 150):**
+  - plain 6.521 / 5.642;
+  - full blueprint T=1: 7.039 / 5.636;
+  - T=0.5: 6.691 / 5.612;
+  - gates only: 6.689 / 5.596;
+  - H_res only: 6.520 / 5.639.
+
+  H_res alone changes nothing at the start, as predicted. The gate-carrying variants are slower at first,
+  then ahead by 150; T=1 is the slowest at first. One seed and early warmup, so these are only reasons to
+  run the arms, not results.
+
+**Runbook (Polaris).**
+
+```bash
+source /fast/users/zhuangxinlin/envs/megatron/bin/activate
+DRY_RUN=1 bash ladder/DAHC/submit_blueprint.sh      # preview
+bash ladder/DAHC/submit_blueprint.sh                # probes, short teacher and arms on polaris_idle
+# Teachers and baselines are the fixed reruns (same run names). Arms whose teacher checkpoint does not exist
+# yet are skipped, so submit in stages as the reruns reach stable iteration 22000:
+PROBE_SETS=teach ARMS="m4 m3" bash ladder/DAHC/submit_blueprint.sh                     # mhc4 / mhc3 at 22000
+PROBE_SETS="teach diag" ARMS="a1 a2 a1h a3 a2r" bash ladder/DAHC/submit_blueprint.sh   # da_front at 22000
+python -m ladder.DAHC.blueprint report /fast/users/zhuangxinlin/ckpts/dahc_probe/da_front/main_22000/blueprint.json
+python -m ladder.DAHC.blueprint report $ROOT/da_front/main_4400/blueprint.json --compare $ROOT/da_front/main_22000/blueprint.json
+```
+
+Probes run on one node with the native mHC path (a few minutes per checkpoint). They write only under
+`$OUT_ROOT/dahc_probe/<name>/`, never into the probed run. To probe a trained arm, pass its variables, e.g.
+`PROBES="a4/tpp20_11000:RESID=da_front,MHC_TRANSITIONS=learned,MODE=branch,TPP=20,EVAL_STEP=11000"`.
+The probe also stores the learned transition matrices.
+
+**Limits.**
+- The HF exporter does not know `stream_transition.weight` and refuses such checkpoints, so learned-transition
+  arms have no benchmark path yet. Blueprint arms export as before.
+- One seed per arm, apart from a0s.

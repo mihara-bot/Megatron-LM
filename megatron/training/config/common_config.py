@@ -1,6 +1,6 @@
 # Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Literal, Optional
 import os
 
 @dataclass(kw_only=True)
@@ -9,6 +9,11 @@ class RNGConfig:
 
     seed: int = 1234
     """Random seed used for python, numpy, pytorch, and cuda."""
+
+    init_seed: Optional[int] = None
+    """Seed for the python, numpy, pytorch and cuda generators (so the weight initialization)
+    instead of seed. The dataset shuffle keeps using seed, so two runs that differ only here read
+    the same batches. Default: seed."""
 
     te_rng_tracker: bool = False
     """Use Transformer Engine's RNG tracker. Authoritative over the model's derived copy."""
@@ -23,6 +28,8 @@ class RNGConfig:
         """Validate the seed before training runtime initialization."""
         if self.seed is None or self.seed <= 0:
             raise ValueError("Seed must be a positive integer.")
+        if self.init_seed is not None and self.init_seed <= 0:
+            raise ValueError("init_seed must be a positive integer.")
 
     def finalize_model_config(self, model_config: object) -> None:
         """Derive Core tracker settings from this run's RNG policy."""

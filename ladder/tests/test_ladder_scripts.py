@@ -23,7 +23,9 @@ REPO = Path(__file__).resolve().parents[2]
 CONFIGS = sorted(p.stem for f in ("llama3", "qwen3") for p in (REPO / "ladder/configs").glob(f"{f}_r*.sh"))
 FAKE_ENV = {"TRAIN_DATA": "x", "VALID_DATA": "x", "TOKENIZER": "x"}
 HEAD_VARS = ("HEAD", "MARGIN_D", "MARGIN_REVERSE", "HEAD_SCALE", "SFN_WEIGHT",
-             "RESID", "MHC_RECOMPUTE", "MHC_FUSED")   # head.sh and hc.sh; cleared unless a test sets them
+             "RESID", "MHC_RECOMPUTE", "MHC_FUSED", "MHC_TRANSITIONS", "MHC_BLUEPRINT", "MHC_BLUEPRINT_TAG",
+             "MHC_BLUEPRINT_PARTS", "MHC_BLUEPRINT_T", "MHC_BLUEPRINT_SHUFFLE", "INIT_SEED", "MHC_PROBE_OUT",
+             "EVAL_ONLY", "EVAL_STEP")   # head.sh, hc.sh, train.sh; cleared unless a test sets them
 VALID_TAG = "lm loss validation"   # what Megatron's torch SummaryWriter writes, spaces included
 
 
@@ -940,7 +942,8 @@ def _chain_dry_run(tmp_path, chain, **env):
     full = {**os.environ, "DRY_RUN": "1", "NNODES": "2", "CHAIN": chain, "OUT_ROOT": str(tmp_path),
             **FAKE_ENV, **env}
     for k in ("LR", "MODE", "TPP", "STOP_TPP", "RUN", "NAME", *HEAD_VARS):
-        full.pop(k, None)
+        if k not in env:
+            full.pop(k, None)
     return subprocess.run(["bash", "ladder/launch/chain.sbatch"], cwd=REPO, env=full, capture_output=True,
                           text=True)
 
@@ -975,3 +978,144 @@ def test_dahc_smoke_chain_uses_fresh_run_dirs(tmp_path):
     runs = [os.path.basename(r) for r in re.findall(r"== run (\S+),", res.stdout)]
     assert len(runs) == 7 and all(r.endswith("_dahcsmoke") for r in runs)
     assert res.stdout.count("--exit-interval 60") == 7
+
+
+# ---- DA-mHC blueprints, learned transitions, seed control, probes (ladder/DAHC/README.md) -------------
+BP_CASES = [
+    ({"RESID": "da_front", "MHC_TRANSITIONS": "learned"}, ["--mhc-learned-transitions"], "_da_front_lt"),
+    ({"RESID": "da_front", "MHC_BLUEPRINT": "/b/bp.json", "MHC_BLUEPRINT_TAG": "x22k"},
+     ["--mhc-blueprint-path", "/b/bp.json"], "_da_front_bpx22k"),
+    ({"RESID": "mhc4", "MHC_BLUEPRINT": "/b/bp.json", "MHC_BLUEPRINT_TAG": "m", "MHC_BLUEPRINT_PARTS": "gates",
+      "MHC_BLUEPRINT_T": "0.5", "MHC_BLUEPRINT_SHUFFLE": "3"},
+     ["--mhc-blueprint-path", "/b/bp.json", "--mhc-blueprint-parts", "gates", "--mhc-blueprint-temperature", "0.5",
+      "--mhc-blueprint-shuffle-seed", "3"], "_mhc4_bpm-gates-t0.5-sh3"),
+    ({"RESID": "da_spread", "MHC_TRANSITIONS": "learned", "MHC_BLUEPRINT": "/b/bp.json", "MHC_BLUEPRINT_TAG": "s",
+      "MHC_BLUEPRINT_PARTS": "res"},
+     ["--mhc-learned-transitions", "--mhc-blueprint-path", "/b/bp.json", "--mhc-blueprint-parts", "res"],
+     "_da_spread_lt_bps-res"),
+]
+BP_FLAGS = {"--mhc-learned-transitions": 0, "--mhc-blueprint-path": 1, "--mhc-blueprint-parts": 1,
+            "--mhc-blueprint-temperature": 1, "--mhc-blueprint-shuffle-seed": 1}
+
+
+@pytest.mark.parametrize("env,flags,tag", BP_CASES)
+def test_train_blueprint_and_transition_args(tmp_path, env, flags, tag):
+    cmd = train_cmd("llama3_r2", tmp_path, OPT="muon", LR="2e-3", **env)
+    got = []
+    for i, a in enumerate(cmd):
+        if a in BP_FLAGS:
+            got += cmd[i:i + 1 + BP_FLAGS[a]]
+    assert got == flags
+    run = f"llama3_r2_muon_lr2e-3{tag}"
+    assert arg(cmd, "--save", str) == str(tmp_path / "runs" / run / "ckpt" / "main")
+    # Same schedule, data and seed as the plain arm: only these flags and the run directory differ.
+    plain = train_cmd("llama3_r2", tmp_path, OPT="muon", LR="2e-3", RESID=env["RESID"])
+    strip = lambda c: [a for a in c if "llama3_r2_muon_lr2e-3" not in a and a not in flags]
+    assert strip(cmd) == strip(plain)
+
+
+@pytest.mark.parametrize("env", [
+    {"RESID": "mhc4", "MHC_TRANSITIONS": "learned"},          # no width change
+    {"RESID": "da_front", "MHC_TRANSITIONS": "maybe"},
+    {"RESID": "da_front", "MHC_BLUEPRINT": "/b.json"},         # no tag
+    {"RESID": "da_front", "MHC_BLUEPRINT": "/b.json", "MHC_BLUEPRINT_TAG": "a/b"},
+    {"RESID": "da_front", "MHC_BLUEPRINT": "/b.json", "MHC_BLUEPRINT_TAG": "a", "MHC_BLUEPRINT_PARTS": "pre"},
+    {"RESID": "da_front", "MHC_BLUEPRINT": "/b.json", "MHC_BLUEPRINT_TAG": "a", "MHC_BLUEPRINT_SHUFFLE": "x"},
+    {"RESID": "da_front", "MHC_BLUEPRINT_TAG": "a"},           # tag without blueprint
+    {"MHC_BLUEPRINT": "/b.json", "MHC_BLUEPRINT_TAG": "a"},    # Pre-Norm
+    {"RESID": "da_front", "INIT_SEED": "0"},
+    {"RESID": "da_front", "MHC_PROBE_OUT": "/p"},              # probe without EVAL_ONLY
+    {"RESID": "da_front", "MHC_PROBE_OUT": "/p", "EVAL_ONLY": "1", "MHC_FUSED": "1"},
+    {"MHC_PROBE_OUT": "/p", "EVAL_ONLY": "1"},                 # probe of Pre-Norm
+])
+def test_train_rejects_bad_blueprint_settings(tmp_path, env):
+    res = train_run("llama3_r2", tmp_path, OPT="muon", LR="2e-3", **env)
+    assert res.returncode != 0 and res.stderr.strip() and "pretrain_gpt.py" not in res.stdout
+
+
+def test_train_init_seed_keeps_the_data_seed(tmp_path):
+    base = train_cmd("llama3_r2", tmp_path, OPT="muon", LR="2e-3", RESID="da_front")
+    cmd = train_cmd("llama3_r2", tmp_path, OPT="muon", LR="2e-3", RESID="da_front", INIT_SEED="4321")
+    assert arg(cmd, "--seed") == arg(base, "--seed") == 1234 and arg(cmd, "--init-seed") == 4321
+    assert "--init-seed" not in base
+    assert arg(cmd, "--save", str).endswith("runs/llama3_r2_muon_lr2e-3_da_front_is4321/ckpt/main")
+
+
+def test_train_probe_mode(tmp_path):
+    out = tmp_path / "probe"
+    cmd = train_cmd("llama3_r2", tmp_path, OPT="muon", LR="2e-3", RESID="da_front", MODE="branch", TPP="20",
+                    EVAL_ONLY="1", EVAL_STEP="11000", MHC_PROBE_OUT=str(out))
+    assert cmd[:2] == ["-m", "ladder.DAHC.mhc_probe"]
+    assert "--use-fused-mhc" not in cmd and "--skip-train" in cmd
+    run = tmp_path / "runs" / "llama3_r2_muon_lr2e-3_da_front"
+    assert arg(cmd, "--load", str) == str(run / "ckpt" / "tpp20") and arg(cmd, "--ckpt-step") == 11000
+    assert arg(cmd, "--tensorboard-dir", str) == str(out / "tb")
+    # A plain EVAL_ONLY run keeps validating the last checkpoint with the normal entry point.
+    plain = train_cmd("llama3_r2", tmp_path, OPT="muon", LR="2e-3", RESID="da_front", EVAL_ONLY="1")
+    assert plain[0] == "pretrain_gpt.py" and "--ckpt-step" not in plain
+
+
+def test_dahc_arm_chain(tmp_path):
+    res = _chain_dry_run(tmp_path, "ladder/chains/dahc_arm.sh", NNODES="1", RESID="da_front",
+                         MHC_TRANSITIONS="learned", INIT_SEED="7")
+    assert res.returncode == 0, res.stderr
+    runs = re.findall(r"== run (\S+), mode (\w+) \((\w+)\), target iteration (\d+)", res.stdout)
+    assert [(os.path.basename(r), t, it) for r, _, t, it in runs] == [
+        ("llama3_r2_muon_lr2e-3_da_front_lt_is7", "main", "8800"),
+        ("llama3_r2_muon_lr2e-3_da_front_lt_is7", "tpp20", "11000")]
+    assert "step main llama3_r2-muon-lr2e-3_da_front_lt_is7-main" in res.stdout
+
+
+def test_dahc_probe_chain(tmp_path):
+    probes = ("da_front/main_22000:RESID=da_front,MODE=stable,EVAL_STEP=22000 "
+              "mhc4/tpp20_11000:RESID=mhc4,MODE=branch,TPP=20,EVAL_STEP=11000")
+    res = _chain_dry_run(tmp_path, "ladder/chains/dahc_probe.sh", NNODES="1", PROBES=probes,
+                         PROBE_ROOT=str(tmp_path / "pr"))
+    assert res.returncode == 0, res.stderr
+    assert re.findall(r"step p\d (probe-\S+)", res.stdout) == ["probe-da_front-main_22000", "probe-mhc4-tpp20_11000"]
+    cmds = [shlex.split(l) for l in res.stdout.splitlines() if l.startswith("-m ladder.DAHC.mhc_probe")]
+    assert [(arg(c, "--load", str).split("/")[-3:], arg(c, "--ckpt-step")) for c in cmds] == [
+        (["llama3_r2_muon_lr2e-3_da_front", "ckpt", "main"], 22000),
+        (["llama3_r2_muon_lr2e-3_mhc4", "ckpt", "tpp20"], 11000)]
+    assert [arg(c, "--tensorboard-dir", str) for c in cmds] == [
+        str(tmp_path / "pr/da_front/main_22000/tb"), str(tmp_path / "pr/mhc4/tpp20_11000/tb")]
+
+
+def test_dahc_short_teacher_chain(tmp_path):
+    res = _chain_dry_run(tmp_path, "ladder/chains/dahc_short_teacher.sh", NNODES="1", RESID="da_front",
+                         PROBE_ROOT=str(tmp_path / "pr"))
+    assert res.returncode == 0, res.stderr
+    lines = res.stdout.splitlines()
+    train = [shlex.split(l) for l in lines if l.startswith("pretrain_gpt.py")]
+    probe = [shlex.split(l) for l in lines if l.startswith("-m ladder.DAHC.mhc_probe")]
+    assert len(train) == 1 and arg(train[0], "--exit-interval") == 2200
+    assert arg(train[0], "--save", str).endswith("runs/llama3_r2_muon_lr2e-3_da_front_short2200/ckpt/main")
+    assert len(probe) == 1 and arg(probe[0], "--ckpt-step") == 2200
+    assert arg(probe[0], "--tensorboard-dir", str) == str(tmp_path / "pr/da_front-short2200/main_2200/tb")
+    # A finished teacher is not trained again (--exit-interval would go on to 4400): straight to the probe.
+    ckpt = tmp_path / "runs/llama3_r2_muon_lr2e-3_da_front_short2200/ckpt/main/iter_0002200"
+    ckpt.mkdir(parents=True)
+    res = _chain_dry_run(tmp_path, "ladder/chains/dahc_short_teacher.sh", NNODES="1", RESID="da_front",
+                         PROBE_ROOT=str(tmp_path / "pr"))
+    assert res.returncode == 0 and "step teacher" not in res.stdout and "step probe" in res.stdout
+
+
+def test_submit_blueprint_dry_run(tmp_path):
+    runs = tmp_path / "runs"
+    for resid in ("da_front", "mhc4", "mhc3"):
+        for it in (4400, 8800, 22000):
+            (runs / f"llama3_r2_muon_lr2e-3_{resid}/ckpt/main/iter_{it:07d}").mkdir(parents=True)
+    env = {**os.environ, "DRY_RUN": "1", "OUT_ROOT": str(tmp_path)}
+    res = subprocess.run(["bash", "ladder/DAHC/submit_blueprint.sh"], cwd=REPO, env=env, capture_output=True,
+                         text=True)
+    assert res.returncode == 0, res.stderr
+    jobs = [l for l in res.stderr.splitlines() if l.startswith("+ ")]
+    names = [re.search(r" -J (\S+)", j).group(1) for j in jobs]
+    assert names == ["dahc-probe-teach", "dahc-probe-diag", "dahc-short-da_front"] + [
+        f"dahc-bp-{a}" for a in ("a1", "a0s", "a4", "a2", "a1h", "a3", "a1s", "m4", "a2r", "m3", "s4")]
+    assert all("--qos=polaris_idle" in j and "--requeue" in j for j in jobs)
+    dep = {n: (re.search(r"--dependency=afterok:(\S+)", j) or [None, None])[1] for n, j in zip(names, jobs)}
+    assert dep["dahc-bp-a1"] == dep["dahc-bp-m4"] == "\\<dahc-probe-teach\\>"
+    assert dep["dahc-bp-a1s"] == "\\<dahc-short-da_front\\>"
+    assert dep["dahc-bp-a0s"] is None and dep["dahc-bp-a4"] is None
+    assert "da_spread/ckpt/main/iter_22000: left out" in res.stderr   # diag probes only what exists
