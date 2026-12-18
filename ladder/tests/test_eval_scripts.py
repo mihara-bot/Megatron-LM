@@ -27,6 +27,9 @@ SCRUB = ("HEAD", "MARGIN_D", "MARGIN_REVERSE", "HEAD_SCALE", "SFN_WEIGHT", "CONF
 SMALL = ("hellaswag,arc_easy,arc_challenge,piqa,winogrande,openbookqa,sciq,boolq,lambada_openai,copa,social_iqa,"
          "commonsense_qa")
 EXTRA6 = "mmlu_continuation,mmlu,race,record,multirc,truthfulqa_mc2"
+MAIN = ("lambada_standard,lambada_openai,hellaswag,piqa,ladder_csqa_cloze,xstorycloze_en,triviaqa,ladder_mmlu_cloze,"
+        "mmlu_continuation,arc_easy,arc_challenge,sciq,record,squad_completion,ladder_gsm8k_bpb,ladder_math500_bpb,"
+        "ladder_mbpp_bpb,ladder_humaneval_bpb")
 RUN = "llama3_r1_muon_lr2.8e-3_hfn_d0.02"
 
 
@@ -172,13 +175,13 @@ def test_lm_eval_export_convention_and_layout(tmp_path):
     lines = plus_lines(res.stdout)
     outs = [model_args(l)[1] for l in lines]
     assert [c[c.index("--output_path") + 1] for c in outs] == [
-        f"{REPO}/logs/pretrain_evals/{RUN}/{n}/results.json"
+        f"{REPO}/logs/pretrain_evals/{RUN}/{n}_main/results.json"
         for n in ("main_iter2800", "main_iter14000", "tpp20_iter7000", "tpp50_iter17500")]   # version order
     args, cmd = model_args(lines[0])
     assert lines[0].startswith("(tokens: eos) /venv/bin/python -m lm_eval run --model vllm ")
     assert args["pretrained"] == f"{hf}/main_iter2800" and args["add_bos_token"] == "False"
     assert args["prefix_token_id"] == "128001" and args["dtype"] == "bfloat16"
-    assert cmd[cmd.index("--tasks") + 1] == SMALL and cmd[cmd.index("--batch_size") + 1] == "auto"
+    assert cmd[cmd.index("--tasks") + 1] == MAIN and cmd[cmd.index("--batch_size") + 1] == "auto"
     assert "--num_fewshot" not in cmd and "--limit" not in cmd and "--confirm_run_unsafe_code" not in cmd
     assert "(no " in res.stdout                               # no local datasets: the Hub
 
@@ -236,20 +239,20 @@ def test_lm_eval_reference_model_and_overrides(tmp_path):
     line = plus_lines(res.stdout)[0]
     args, cmd = model_args(line)
     assert line.startswith("(tokens: default) ") and "add_bos_token" not in args and "prefix_token_id" not in args
-    assert cmd[cmd.index("--output_path") + 1] == f"{tmp_path}/evals/models/Qwen3-0.6B-Base/results.json"
+    assert cmd[cmd.index("--output_path") + 1] == f"{tmp_path}/evals/models/Qwen3-0.6B-Base_main/results.json"
     res = run_script("ladder/eval/lm_eval.sh", {"MODEL": ref, "TOKENS": "eos", "EVAL_DIR": tmp_path / "x"})
     args, cmd = model_args(plus_lines(res.stdout)[0])
     assert args["prefix_token_id"] == "151643" and cmd[cmd.index("--output_path") + 1] == f"{tmp_path}/x/results.json"
     res = run_script("ladder/eval/lm_eval.sh", {"MODEL": ref, "TOKENS": "eos", "EVAL_ROOT": "logs/x"})   # relative
     cmd = model_args(plus_lines(res.stdout)[0])[1]
-    assert cmd[cmd.index("--output_path") + 1] == f"{REPO}/logs/x/models/Qwen3-0.6B-Base_tokeos/results.json"
+    assert cmd[cmd.index("--output_path") + 1] == f"{REPO}/logs/x/models/Qwen3-0.6B-Base_main_tokeos/results.json"
 
 
 def test_lm_eval_skips_and_refusals(tmp_path):
     hf = tmp_path / "runs" / RUN / "hf"
     make_export(hf / "tpp50_iter17500")
     make_export(hf / "tpp20_iter7000", passed=False)
-    done = tmp_path / "evals" / RUN / "main_iter35000"
+    done = tmp_path / "evals" / RUN / "main_iter35000_main"
     make_export(hf / "main_iter35000")
     done.mkdir(parents=True)
     (done / "results.json").write_text("{}")
@@ -616,7 +619,7 @@ def test_check_datasets_sh_plan(tmp_path):
     assert res.returncode == 0, res.stderr
     cmd = shlex.split(plus_lines(res.stdout)[0])
     assert cmd[:2] == ["/venv/bin/python", f"{REPO}/ladder/eval/check_datasets.py"]
-    assert cmd[cmd.index("--tasks") + 1] == SMALL and cmd[cmd.index("--data-dir") + 1] == str(tmp_path)
+    assert cmd[cmd.index("--tasks") + 1] == MAIN and cmd[cmd.index("--data-dir") + 1] == str(tmp_path)
     res = run_script("ladder/eval/check_datasets.sh", {"TASK_SET": "core", "EVAL_DATA_DIR": tmp_path})
     assert ",mmlu,race," in plus_lines(res.stdout)[0]
     assert run_script("ladder/eval/check_datasets.sh", {"EVAL_DATA_DIR": tmp_path / "x"}, dry=False).returncode == 1
@@ -715,6 +718,28 @@ def test_probe_preset_plans(tmp_path):
     assert cmd[cmd.index("--output_path") + 1] == f"{tmp_path}/evals/{RUN}/tpp50_iter17500_probe/results.json"
 
 
+def test_main_preset(tmp_path):
+    tasks = MAIN.split(",")
+    assert len(tasks) == len(set(tasks)) == 18
+    assert set(tasks) <= set(",".join((SMALL, EXTRA6, PROBE)).split(","))
+    plan = run_script("ladder/eval/check_datasets.sh", {"TASK_SET": "small", "EVAL_DATA_DIR": tmp_path})
+    assert f"--tasks {SMALL} " in plan.stdout
+    plan = run_script("ladder/eval/download_datasets.sh", {"TASK_SET": "main", "EVAL_DATA_DIR": tmp_path, "HFD": __file__})
+    assert plan.returncode == 0, plan.stderr
+    repos = {line.split("]")[0][5:] for line in plan.stdout.splitlines() if line.startswith(">>> [")}
+    assert {"Rowan/hellaswag", "allenai/ai2_arc", "baber/piqa", "allenai/sciq", "EleutherAI/lambada_openai",
+            "aps/super_glue", "cimec/lambada", "mandarjoshi/trivia_qa", "openai/gsm8k", "cais/mmlu"} <= repos
+    assert "allenai/winogrande" not in repos
+    model = make_export(tmp_path / RUN / "hf" / "tpp50_iter17500")
+    raw = tmp_path / "out" / "results_2026-12-18.json"
+    raw.parent.mkdir()
+    raw.write_text(json.dumps({"results": {"hellaswag": {"acc_norm,none": 0.55}, "ladder_gsm8k_bpb":
+                                           {"bits_per_byte,none": 0.75, "bpb_mean,none": 0.82}}}))
+    row = util.collect(str(model), str(raw.parent), ["hellaswag", "ladder_gsm8k_bpb"], [str(tmp_path / "s.jsonl")],
+                       {"task_set": "main"})
+    assert row["avg_score"] is None and row["score/hellaswag"] == 0.55 and row["score/ladder_gsm8k_bpb"] == 0.75
+
+
 def test_probe_collection(tmp_path):
     model = make_export(tmp_path / RUN / "hf" / "tpp50_iter17500")
     results = {"results": {"ladder_gsm8k_bpb": {"bits_per_byte,none": 0.9, "bpb_mean,none": 0.95,
@@ -727,6 +752,9 @@ def test_probe_collection(tmp_path):
     assert row["avg_score"] is None and row["avg_score_tasks"] == 0
     assert row["score_metric"] == {"ladder_gsm8k_bpb": "bits_per_byte", "ladder_csqa_cloze": "acc_norm"}
     assert row["ladder_gsm8k_bpb/bpb_mean_stderr"] == 0.01
+    # squad_completion reports "contains" after its sample_len; the score must not be the sample count
+    squad = {"squad_completion/sample_len": 2984.0, "squad_completion/contains": 0.47}
+    assert util.task_score(squad, "squad_completion") == ("contains", 0.47)
 
 
 def _signal_rows(path, runs_scores, seeds=()):

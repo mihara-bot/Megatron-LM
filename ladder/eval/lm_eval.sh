@@ -13,8 +13,12 @@
 # Optional:
 #   TASK_SET     task preset (ladder/eval/task_sets.sh). For the data see ladder/eval/
 #                download_datasets.sh, checked by ladder/eval/check_datasets.sh:
-#                  small (default)  hellaswag arc_easy arc_challenge piqa winogrande openbookqa sciq boolq
-#                                   lambada_openai copa social_iqa commonsense_qa   (log-likelihood, 0-shot)
+#                  main (default)   lambada_standard lambada_openai hellaswag piqa ladder_csqa_cloze
+#                                   xstorycloze_en triviaqa ladder_mmlu_cloze mmlu_continuation arc_easy
+#                                   arc_challenge sciq record squad_completion ladder_{gsm8k,math500,mbpp,
+#                                   humaneval}_bpb: the 18 tasks with signal at R2 (task_sets.sh); no avg_score
+#                  small            hellaswag arc_easy arc_challenge piqa winogrande openbookqa sciq boolq
+#                                   lambada_openai copa social_iqa commonsense_qa   (the former default)
 #                  extra6           mmlu_continuation mmlu race record multirc truthfulqa_mc2 (separate from small)
 #                  probe            the ladder tasks (ladder/eval/tasks) + xstorycloze_en lambada_standard
 #                                   squad_completion triviaqa: candidates for small models (ladder/eval/task_signal.py)
@@ -33,8 +37,9 @@
 #                when it exists, lm-eval runs from it with the Hub offline, else it reads the Hub (HF_ENDPOINT)
 #   EVAL_ROOT    where results go (default <Megatron-LM>/logs/pretrain_evals): <EVAL_ROOT>/<run>/<name> for a model at
 #                <run dir>/hf/<name> (the layout of the export scripts), else <EVAL_ROOT>/<parent dir name>/<name>; plus a
-#                suffix when TASK_SET / TASKS / NUM_FEWSHOT / LIMIT / TOKENS differ from the defaults, so a subset never
-#                overwrites the full results
+#                suffix when TASK_SET is not small (the former default, which holds the suffix-free directories: main
+#                writes <name>_main) or TASKS / NUM_FEWSHOT / LIMIT / TOKENS are set, so a subset never overwrites the
+#                full results
 #   EVAL_DIR     output directory, for a single MODEL (overrides the layout above)
 #   VLLM_PYTHON  python of the vLLM environment (default: python); it runs through ladder/sft/eval/run_isolated.sh,
 #                without the submitting shell's PYTHONPATH / package libraries
@@ -58,7 +63,7 @@ VLLM_PYTHON=${VLLM_PYTHON:-python}
 EVAL_DATA_DIR=${EVAL_DATA_DIR:-/fast/users/zhuangxinlin/data/lm_eval_hf}
 EVAL_ROOT=${EVAL_ROOT:-$REPO/logs/pretrain_evals}
 case "$EVAL_ROOT" in /*) ;; *) EVAL_ROOT=$REPO/$EVAL_ROOT ;; esac
-TASK_SET=${TASK_SET:-small}
+TASK_SET=${TASK_SET:-main}
 TOKENS=${TOKENS:-auto}
 BATCH_SIZE=${BATCH_SIZE:-auto}
 GPU_MEM=${GPU_MEM:-0.85}

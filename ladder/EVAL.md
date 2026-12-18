@@ -20,7 +20,7 @@ repos through hf-mirror with `hfd.sh` (taken from next to the repo, or set `HFD`
 `load_dataset("<org>/<name>")` looks for a directory at that relative path before it asks the Hub.
 
 ```bash
-TASK_SET=small bash ladder/eval/download_datasets.sh   # what the default task set reads; no TASK_SET = every set
+TASK_SET=main bash ladder/eval/download_datasets.sh    # what the default task set reads; no TASK_SET = every set
 ```
 
 Then check the result against the installed lm-eval, which decides which repo each task reads (lm-eval versions
@@ -84,8 +84,22 @@ MODEL="$OUT_ROOT/runs/llama3_r1_muon_lr2.8e-3_hfn_d0.02/hf/*_iter*" VLLM_PYTHON=
   --mem=128G -t 06:00:00 -o logs/%x-%j.out --wrap 'srun --ntasks=1 ht-run bash ladder/eval/lm_eval.sh'
 ```
 
-**Tasks.** `TASK_SET=small` is the default. It holds 12 log-likelihood tasks, 0-shot, all of which give signal at
-0.4-8B / TPP 20-100:
+**Tasks.** `TASK_SET=main` is the default (since 2026-12-18). It holds the 18 tasks of `small`, `extra6` and `probe`
+that moved from TPP20 to TPP50 on the DA-mHC R2 runs (`task_signal.py`, below), all 0-shot:
+
+| group | tasks |
+|---|---|
+| language modelling | lambada_standard, lambada_openai |
+| commonsense | hellaswag, piqa, ladder_csqa_cloze, xstorycloze_en |
+| knowledge / science | triviaqa, ladder_mmlu_cloze, mmlu_continuation, arc_easy, arc_challenge, sciq |
+| reading | record, squad_completion |
+| math / code (gold bits per byte) | ladder_gsm8k_bpb, ladder_math500_bpb, ladder_mbpp_bpb, ladder_humaneval_bpb |
+
+Of these, ladder_gsm8k_bpb, lambada (perplexity), record and hellaswag also showed the HC vs Pre-Norm loss gap
+(0.014-0.021) at 2 SE or more. None separates the HC variants (loss range 0.005). `main` writes to `<name>_main/`
+and has no `avg_score`, since it mixes accuracies with bits per byte; compare per task.
+
+`TASK_SET=small`, the former default, holds 12 log-likelihood tasks, 0-shot, and keeps the suffix-free directories:
 
 - hellaswag, arc_easy, arc_challenge, piqa, winogrande, openbookqa
 - sciq, boolq, lambada_openai, copa, social_iqa, commonsense_qa
@@ -155,11 +169,11 @@ the checkpoints. For a model at `<run dir>/hf/<name>`:
   run, for comparisons across runs) with:
   - run, tag and iteration, LM head and margin;
   - `score/<task>` (acc_norm, else acc);
-  - `avg_score` over accuracy metrics, omitted from the `extra6` report;
+  - `avg_score` over accuracy metrics, null for `main`, `extra6` and `probe`;
   - every `<task>/<metric>`.
 
-A non-default TASK_SET / TASKS / NUM_FEWSHOT / LIMIT / TOKENS adds a suffix to the output directory, so a subset
-never overwrites the full results. A model whose `results.json` exists is skipped (`FORCE=1` reruns it).
+A TASK_SET other than `small` (`main` included) or a TASKS / NUM_FEWSHOT / LIMIT / TOKENS setting adds a suffix to
+the output directory, so a subset never overwrites the full results. A model whose `results.json` exists is skipped (`FORCE=1` reruns it).
 
 **Safeguards.**
 

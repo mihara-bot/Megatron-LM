@@ -2,7 +2,7 @@
 # HF export + lm-eval of one pretraining run: llama3_r1_muon_lr2.8e-3 (plain head). From the Megatron-LM root with
 # the Megatron venv active:
 #   bash ladder/eval/run.sh            # smoke: arc_easy + hellaswag, 200 examples each
-#   FULL=1 bash ladder/eval/run.sh     # the small task set (12 tasks), every example
+#   FULL=1 bash ladder/eval/run.sh     # the default task set (main, 18 tasks), every example
 # The export job writes <run>/hf/<tag>_iter<N> for each checkpoint directory whose LR has decayed to 0 (main at
 # TPP 100, tpp20, tpp50; unfinished ones are skipped); the eval job starts after it (afterok) on all of them.
 set -euo pipefail
