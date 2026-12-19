@@ -42,6 +42,9 @@
 #   LR, MBS, SEED, RUN (run directory name, default <CONFIG>_<OPT>_lr<LR><HEAD_TAG><HC_TAG><SEED_TAG>), WANDB_PROJECT, VENV
 #   INIT_SEED     weight-initialization seed (--init-seed); SEED keeps the data order, so the run pairs with the
 #                 one without INIT_SEED batch for batch (a seed-noise control). Run tag _is<INIT_SEED>
+#   SAVE_KEEP     stable run only, which regular checkpoints stay on disk: all (default), every multiple of the gcd
+#                 of the branch decay starts; or starts, only what a decay phase starts from (R2: 8800 / 22000 /
+#                 44000) plus at most a few multiples in between. The last checkpoint always stays
 #   PRETRAIN_DATA_CACHE  GPT shuffle indices (default $OUT_ROOT/data_cache)
 #   NNODES, NODE_RANK, MASTER_ADDR, MASTER_PORT, GPUS_PER_NODE   (set by the launchers)
 #   DRY_RUN=1     print the plan and the command, launch nothing
@@ -201,6 +204,19 @@ stable)
         LOAD_ARGS=(--load "$FORK_CKPT" --ckpt-step "$FORK_ITER" --exit-on-missing-checkpoint)
     fi
     if [ -n "${PHASE_PLAN:-}" ]; then PRETRAIN=(-m data_mixing.pretrain_phase); fi
+    case "${SAVE_KEEP:-all}" in
+    all) ;;
+    starts)
+        # Megatron deletes the previous checkpoint when the next one lands, unless it is a multiple of RETAIN. So
+        # only the decay starts this job still passes matter: from the checkpoint it resumes at (deleted by the
+        # first new save otherwise) to TARGET (the last save, kept). Use the largest interval that keeps them.
+        from=$(latest_iter "$CKPT"); RETAIN=0
+        for s in $(for t in $BRANCH_TPPS; do decay_start "$t"; done) "$S_MAX"; do
+            if [ "$s" -ge "$from" ] && [ "$s" -lt "$TARGET" ]; then RETAIN=$(gcd "$s" "$RETAIN"); fi
+        done
+        if [ "$RETAIN" -eq 0 ]; then RETAIN=$S_MAX; fi ;;
+    *) echo "SAVE_KEEP must be all or starts, got $SAVE_KEEP" >&2; exit 1 ;;
+    esac
     SAVE_ARGS=(--save "$CKPT" --save-interval "$SAVE_INTERVAL" --save-retain-interval "$RETAIN")
     ;;
 branch)

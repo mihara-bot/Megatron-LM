@@ -167,9 +167,10 @@ Check three things:
   `/fast/users/.../megatron_data`, and `job_env.sh` now points at `/fast/public/datasets`. A mismatch
   means the HC arms would not pair with the baseline.
 - **Qwen3 baseline.** There is no plain-head `qwen3_r2_muon_lr2e-3` run; the 2e-3 Qwen3-R2 runs are
-  all margin-head runs. Plain Qwen3-R2 logs exist at 7e-4 / 1e-3 / 2.8e-3 / 4e-3 (TPP20 / 50). Either
-  add `prenorm` to the Qwen3 chain (`ARMS="prenorm mhc4 ..."`, ~2.5 h at TPP20 on 2 nodes), or run the
-  Qwen3 arms with `DAHC_LR=2.8e-3` against the existing 2.8e-3 baseline (TPP20 2.6418, TPP50 2.5532).
+  all margin-head runs. Plain Qwen3-R2 logs exist at 7e-4 / 1e-3 / 2.8e-3 / 4e-3 (TPP20 / 50). The Qwen3
+  arms use `DAHC_LR=2.8e-3`. The 2.8e-3 baseline reached 2.6418 / 2.5532 / 2.5033 at TPP20 / 50 / 100, but
+  its checkpoints are gone (checked 2026-12-19: only `ladder_records` is left). Validation losses can be
+  compared with those logs. Benchmarks need the baseline retrained, which `submit_qwen3.sh` does.
 
 Then delete the smoke runs: `rm -rf $OUT_ROOT/runs/*_dahcsmoke`.
 
@@ -196,6 +197,23 @@ difference, and the speed table. It also writes `logs/dahc/{endpoints,curves}.cs
 **5. Extend**: resubmit the same chains with `UPTO=50`, later `UPTO=100`. The stable runs continue
 where they stopped (same run directories, same data order) and the missing branches are added.
 
+For Llama3-R2 the stable runs keep every multiple of 4400 (`SAVE_KEEP=all`), ~125 GB per run at TPP100.
+`SAVE_KEEP=starts` keeps only the decay starts and a few multiples in between, ~62 GB per run.
+
+**Qwen3 in one command** (TPP20 / 50 / 100, exports and evals, standard QoS):
+
+```bash
+DRY_RUN=1 bash ladder/DAHC/submit_qwen3.sh      # preview
+bash ladder/DAHC/submit_qwen3.sh                # AFTER=<id>:<id> waits for jobs that still hold the cap
+python ladder/DAHC/report.py --configs qwen3_r2 --lr 2.8e-3
+python ladder/DAHC/report.py --bench logs/pretrain_evals/summary.jsonl --task-set main --configs qwen3_r2 --lr 2.8e-3
+```
+
+It submits seven runs at LR 2.8e-3 as two chains of 2 nodes: Pre-Norm, mHC-4, `da_middle`, `da_back`; and
+mHC-3, `da_front`, `da_spread`. Each chain first trains to TPP50 and evaluates TPP20 / TPP50, then
+continues to TPP100 and evaluates that. Expect about 3 days on 32 GPUs and ~435 GB on `/fast`. The header of
+the script lists the options (`STAGES`, `ARMS_A`, `ARMS_B`, `EVAL`, `TASK_SET`, ...) and how to resume.
+
 **6. Benchmarks**: HF export + lm-eval on vLLM, the ladder's usual path (`ladder/EVAL.md`). Pre-Norm
 exports as a plain Llama / Qwen3. mHC / DA-mHC export as LadderMHCForCausalLM with their model code
 (`ladder/export/hf_mhc`), which vLLM runs on its Transformers backend. Each arm and its baseline is one
@@ -203,7 +221,7 @@ export job (the decayed TPP20 / TPP50 checkpoints) followed by one eval job:
 
 ```bash
 IDLE=1 RUNGS=dahc bash ladder/eval/run_eval.sh          # Llama3: r2-plain + mhc4 / da_front / mhc3
-IDLE=1 RUNGS=dahc-qwen3 bash ladder/eval/run_eval.sh    # Qwen3 at LR 2.8e-3
+IDLE=1 RUNGS=dahc-qwen3 bash ladder/eval/run_eval.sh    # Qwen3 at LR 2.8e-3: q2-plain-lr2.8e-3 + all six arms
 python ladder/DAHC/report.py --bench logs/pretrain_evals/summary.jsonl --configs llama3_r2      # --lr 2.8e-3 for Qwen3
 ```
 

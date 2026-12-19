@@ -327,6 +327,9 @@ def test_mhc_runs_export_and_evaluate(tmp_path):
     assert f"MODEL={tmp_path}/runs/llama3_r2_muon_lr2e-3_mhc3/hf/*_iter* " in lines[7]
     res = run_script("ladder/eval/run_eval.sh", {"OUT_ROOT": tmp_path, "RUNGS": "dahc-qwen3", "CHAINS": "q2-mhc4"})
     assert f"{tmp_path}/runs/qwen3_r2_muon_lr2.8e-3_mhc4" in res.stdout
+    res = run_script("ladder/eval/run_eval.sh", {"OUT_ROOT": tmp_path, "RUNGS": "dahc-qwen3", "STEPS": "eval"})
+    resids = [line.split("RESID=")[1].split()[0] for line in plus_lines(res.stderr)]
+    assert resids == ["prenorm", "mhc4", "mhc3", "da_front", "da_middle", "da_back", "da_spread"]
 
 
 def test_version_diff(tmp_path):

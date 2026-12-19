@@ -207,7 +207,8 @@ prompt log-probabilities agree between vLLM and transformers (2026-12-17).
 
 `ladder/eval/run_eval.sh` submits, per run, the export job and then the eval job (afterok). The default chains are
 the token-margin runs and their baselines: R2 and R1 × plain / hfn / sfn. `RUNGS=dahc` (Llama3) and `RUNGS=dahc-qwen3`
-are the DA-mHC arms with their Pre-Norm baselines (ladder/DAHC/README.md). `RUNGS`, `CHAINS`, `IDLE` and `AFTER=<job>`
+are the DA-mHC arms with their Pre-Norm baselines (ladder/DAHC/README.md; `ladder/DAHC/submit_qwen3.sh` trains the Qwen3
+arms and submits their evals behind the training). `RUNGS`, `CHAINS`, `IDLE` and `AFTER=<job>`
 work as in `ladder/sft/run_sft.sh`, and `DRY_RUN=1` prints the sbatch commands. `STEPS=eval TASK_SET=core` re-runs
 only the eval, with a larger set.
 

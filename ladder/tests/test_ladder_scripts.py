@@ -25,7 +25,7 @@ FAKE_ENV = {"TRAIN_DATA": "x", "VALID_DATA": "x", "TOKENIZER": "x"}
 HEAD_VARS = ("HEAD", "MARGIN_D", "MARGIN_REVERSE", "HEAD_SCALE", "SFN_WEIGHT",
              "RESID", "MHC_RECOMPUTE", "MHC_FUSED", "MHC_TRANSITIONS", "MHC_BLUEPRINT", "MHC_BLUEPRINT_TAG",
              "MHC_BLUEPRINT_PARTS", "MHC_BLUEPRINT_T", "MHC_BLUEPRINT_SHUFFLE", "INIT_SEED", "MHC_PROBE_OUT",
-             "EVAL_ONLY", "EVAL_STEP")   # head.sh, hc.sh, train.sh; cleared unless a test sets them
+             "EVAL_ONLY", "EVAL_STEP", "SAVE_KEEP")   # head.sh, hc.sh, train.sh; cleared unless a test sets them
 VALID_TAG = "lm loss validation"   # what Megatron's torch SummaryWriter writes, spaces included
 
 
@@ -970,6 +970,105 @@ def test_dahc_chain_uses_config_mbs_with_fused_mhc(tmp_path):
         cmds = [shlex.split(l) for l in res.stdout.splitlines() if l.startswith("pretrain_gpt.py")]
         assert len(cmds) == 2 and all(arg(c, "--micro-batch-size") == 8 for c in cmds)
         assert all("--use-fused-mhc" in c for c in cmds)
+
+
+def test_dahc_chain_prenorm_only_where_no_checkpoints_exist(tmp_path):
+    for family, lr, ok in (("qwen3", "2e-3", True), ("qwen3", "2.8e-3", True), ("qwen3", "4e-3", False),
+                           ("llama3", "2e-3", False), ("llama3", "2.8e-3", False)):
+        res = _chain_dry_run(tmp_path, "ladder/chains/dahc_r2.sh", FAMILY=family, DAHC_LR=lr, ARMS="prenorm")
+        assert (res.returncode == 0) == ok, (family, lr, res.stderr)
+        assert (f"runs/{family}_r2_muon_lr{lr}," in res.stdout) == ok
+
+
+def _kept(retain, start, target, save):
+    """Regular checkpoints left on disk by a job from `start` to `target` (Megatron deletes the previous
+    checkpoint at each save unless it is a multiple of the retain interval)."""
+    kept, prev = [], start
+    for it in range(start + save, target + 1, save):
+        if prev and prev % retain == 0:
+            kept.append(prev)
+        prev = it
+    return kept + [prev]
+
+
+@pytest.mark.parametrize("config", CONFIGS)
+def test_train_save_keep_starts(config, tmp_path):
+    v = config_vars(config)
+    save = v["SAVE_INTERVAL"]
+    starts = [arg(train_cmd(config, tmp_path, MODE="branch", TPP=t), "--ckpt-step") for t in v["BRANCH_TPPS"]]
+    full = train_cmd(config, tmp_path)
+    e_max = arg(full, "--train-iters")
+    s_max = e_max - arg(full, "--lr-wsd-decay-iters")
+    tracker = tmp_path / "runs" / Path(arg(full, "--save", str)).parents[1].name / "ckpt/main"
+    tracker.mkdir(parents=True)
+
+    def retain(latest, **env):
+        (tracker / "latest_checkpointed_iteration.txt").write_text(str(latest))
+        got = arg(train_cmd(config, tmp_path, SAVE_KEEP="starts", **env), "--save-retain-interval")
+        assert got > 0 and got % save == 0, "Megatron asserts save_retain_interval % save_interval == 0"
+        return got
+
+    # In one go, in two stages (STOP_TPP, then on), or resumed anywhere: no decay start that is still needed goes.
+    last = max(v["BRANCH_TPPS"])
+    stop = arg(train_cmd(config, tmp_path, STOP_TPP=last), "--exit-interval")
+    assert stop == max(starts)
+    for first in range(0, s_max, save):
+        kept = _kept(retain(first), first, e_max, save)
+        assert all(s in kept for s in [*starts, s_max] if s >= max(first, 1))
+        if first < stop:
+            kept = _kept(retain(first, STOP_TPP=last), first, stop, save)
+            assert all(s in kept for s in starts if s >= max(first, 1))
+    assert retain(stop) >= arg(full, "--save-retain-interval")   # never keeps more than the default
+    if config == "qwen3_r2":
+        assert _kept(retain(0, STOP_TPP=50), 0, 22000, 2200) == [8800, 17600, 22000]
+        assert _kept(retain(22000), 22000, 55000, 2200) == [22000, 44000, 55000]
+    assert train_run(config, tmp_path, SAVE_KEEP="few").returncode != 0
+
+
+def _submit_qwen3(tmp_path, **env):
+    full = {k: v for k, v in os.environ.items() if k not in ("STAGES", "ARMS_A", "ARMS_B", "AFTER", "EVAL", "TASK_SET")}
+    full.update({"DRY_RUN": "1", "OUT_ROOT": str(tmp_path), **env})
+    res = subprocess.run(["bash", "ladder/DAHC/submit_qwen3.sh"], cwd=REPO, env=full, capture_output=True, text=True)
+    jobs = {}
+    for line in res.stderr.splitlines():
+        if line.startswith("+ "):
+            dep = re.search(r"--dependency=(\S+)", line)
+            jobs[re.search(r" -J (\S+)", line).group(1)] = (line, dep and dep.group(1).replace("\\", ""))
+    return res, jobs
+
+
+def test_submit_qwen3_plan(tmp_path):
+    # Filters and settings left in the shell must not reach the evals.
+    res, jobs = _submit_qwen3(tmp_path, CHAINS="r2-plain", STEPS="eval", TAGS="tpp20", LR="1e-3")
+    assert res.returncode == 0, res.stderr
+    chains = {"A": ["prenorm", "mhc4", "da_middle", "da_back"], "B": ["mhc3", "da_front", "da_spread"]}
+    assert len(jobs) == 4 + 2 * 2 * 7
+    for c, arms in chains.items():
+        s50, s100 = f"dahc-q2-{c}-tpp50", f"dahc-q2-{c}-tpp100"
+        for name, upto in ((s50, 50), (s100, 100)):
+            words = shlex.split(jobs[name][0])
+            assert f"ARMS={' '.join(arms)}" in words and f"UPTO={upto}" in words
+            assert {"FAMILY=qwen3", "DAHC_LR=2.8e-3", "SAVE_KEEP=starts", "--nodes=2"} <= set(words)
+        assert jobs[s50][1] is None
+        assert jobs[s100][1] == f"afterok:{s50},afterany:" + ":".join(f"lm-eval-q2-{a}" for a in arms)
+        for a in arms:
+            run = "qwen3_r2_muon_lr2.8e-3" + ("" if a == "prenorm" else f"_{a}")
+            for train, suffix, tags in ((s50, "", ["tpp20", "tpp50"]), (s100, "-tpp100", ["main"])):
+                line, dep = jobs[f"pre-export-q2-{a}{suffix}"]
+                assert dep == f"afterok:{train}" and f"TAGS={' '.join(tags)} " in line and f"RESID={a} " in line
+                line, dep = jobs[f"lm-eval-q2-{a}{suffix}"]
+                assert dep == f"afterok:pre-export-q2-{a}{suffix}" and "--kill-on-invalid-dep=yes" in line
+                assert "MODEL=" + " ".join(f"{tmp_path}/runs/{run}/hf/{t}_iter*" for t in tags) + " " in line
+                assert "LR=2.8e-3 " in line and "TASK_SET=main " in line
+
+
+def test_submit_qwen3_options(tmp_path):
+    res, jobs = _submit_qwen3(tmp_path, STAGES="100", ARMS_A="mhc4", ARMS_B="", EVAL="0", AFTER="12:34")
+    assert res.returncode == 0 and list(jobs) == ["dahc-q2-A-tpp100"]
+    assert jobs["dahc-q2-A-tpp100"][1] == "afterany:12:34"
+    for bad in ({"STAGES": "20"}, {"AFTER": "x"}, {"ARMS_A": "mhc9"}, {"ARMS_A": "mhc3"}, {"EVAL": "2"}):
+        res, jobs = _submit_qwen3(tmp_path, **bad)
+        assert res.returncode != 0 and not jobs and res.stderr.strip(), bad
 
 
 def test_dahc_smoke_chain_uses_fresh_run_dirs(tmp_path):

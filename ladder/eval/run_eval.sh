@@ -127,7 +127,8 @@ eval_chain r1-hfn-d0.02 CONFIG=llama3_r1 LR=2.8e-3 HEAD=hfn MARGIN_D=0.02  # ...
 eval_chain r1-sfn-d0.02 CONFIG=llama3_r1 LR=2.8e-3 HEAD=sfn MARGIN_D=0.02  # ..._sfn_d0.02
 fi
 # ---- DA-mHC (ladder/DAHC/README.md): mHC / DA-mHC arms of R2; their Pre-Norm baseline is r2-plain (Llama3) -----------
-# Qwen3 arms run at LR 2.8e-3 against the existing plain qwen3_r2_muon_lr2.8e-3 (chain q2-plain-lr2.8e-3).
+# Qwen3 arms run at LR 2.8e-3 against the plain qwen3_r2_muon_lr2.8e-3 (chain q2-plain-lr2.8e-3);
+# ladder/DAHC/submit_qwen3.sh trains them all and submits these evals behind the training.
 if [[ " $RUNGS " == *" dahc "* ]]; then
 eval_chain r2-plain     CONFIG=llama3_r2 LR=2e-3                           # the Llama3 Pre-Norm baseline
 for resid in mhc4 da_front mhc3; do
@@ -136,7 +137,7 @@ done
 fi
 if [[ " $RUNGS " == *" dahc-qwen3 "* ]]; then
 eval_chain q2-plain-lr2.8e-3 CONFIG=qwen3_r2 LR=2.8e-3                     # the Qwen3 Pre-Norm baseline
-for resid in mhc4 da_front mhc3; do
+for resid in mhc4 mhc3 da_front da_middle da_back da_spread; do
     eval_chain "q2-$resid" CONFIG=qwen3_r2 LR=2.8e-3 RESID=$resid
 done
 fi
