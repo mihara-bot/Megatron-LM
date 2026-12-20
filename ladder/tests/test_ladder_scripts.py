@@ -1043,6 +1043,7 @@ def test_submit_qwen3_plan(tmp_path):
     assert res.returncode == 0, res.stderr
     chains = {"A": ["prenorm", "mhc4", "da_middle", "da_back"], "B": ["mhc3", "da_front", "da_spread"]}
     assert len(jobs) == 4 + 2 * 2 * 7
+    assert all(name.startswith("dahc-q2-") for name in list(jobs)[:4])   # training first: lower job ids go first
     for c, arms in chains.items():
         s50, s100 = f"dahc-q2-{c}-tpp50", f"dahc-q2-{c}-tpp100"
         for name, upto in ((s50, 50), (s100, 100)):
@@ -1050,12 +1051,13 @@ def test_submit_qwen3_plan(tmp_path):
             assert f"ARMS={' '.join(arms)}" in words and f"UPTO={upto}" in words
             assert {"FAMILY=qwen3", "DAHC_LR=2.8e-3", "SAVE_KEEP=starts", "--nodes=2"} <= set(words)
         assert jobs[s50][1] is None
-        assert jobs[s100][1] == f"afterok:{s50},afterany:" + ":".join(f"lm-eval-q2-{a}" for a in arms)
+        assert jobs[s100][1] == f"afterok:{s50}"   # no eval between two stages: the nodes pass on at once
         for a in arms:
             run = "qwen3_r2_muon_lr2.8e-3" + ("" if a == "prenorm" else f"_{a}")
             for train, suffix, tags in ((s50, "", ["tpp20", "tpp50"]), (s100, "-tpp100", ["main"])):
                 line, dep = jobs[f"pre-export-q2-{a}{suffix}"]
-                assert dep == f"afterok:{train}" and f"TAGS={' '.join(tags)} " in line and f"RESID={a} " in line
+                assert dep == f"afterok:{train},after:dahc-q2-A-tpp100:dahc-q2-B-tpp100"
+                assert f"TAGS={' '.join(tags)} " in line and f"RESID={a} " in line
                 line, dep = jobs[f"lm-eval-q2-{a}{suffix}"]
                 assert dep == f"afterok:pre-export-q2-{a}{suffix}" and "--kill-on-invalid-dep=yes" in line
                 assert "MODEL=" + " ".join(f"{tmp_path}/runs/{run}/hf/{t}_iter*" for t in tags) + " " in line
@@ -1066,6 +1068,9 @@ def test_submit_qwen3_options(tmp_path):
     res, jobs = _submit_qwen3(tmp_path, STAGES="100", ARMS_A="mhc4", ARMS_B="", EVAL="0", AFTER="12:34")
     assert res.returncode == 0 and list(jobs) == ["dahc-q2-A-tpp100"]
     assert jobs["dahc-q2-A-tpp100"][1] == "afterany:12:34"
+    res, jobs = _submit_qwen3(tmp_path, STAGES="50", ARMS_A="", ARMS_B="mhc3")
+    assert res.returncode == 0
+    assert jobs["pre-export-q2-mhc3"][1] == "afterok:dahc-q2-B-tpp50,after:dahc-q2-B-tpp50"
     for bad in ({"STAGES": "20"}, {"AFTER": "x"}, {"ARMS_A": "mhc9"}, {"ARMS_A": "mhc3"}, {"EVAL": "2"}):
         res, jobs = _submit_qwen3(tmp_path, **bad)
         assert res.returncode != 0 and not jobs and res.stderr.strip(), bad

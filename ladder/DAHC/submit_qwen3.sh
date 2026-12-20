@@ -7,9 +7,11 @@
 # Two training chains (ladder/chains/dahc_r2.sh) of 2 nodes each, together the 32-GPU standard cap, in two stages:
 #   stage 50    stable runs to 22000, TPP20 and TPP50 branches  -> export + eval of tpp20 / tpp50
 #   stage 100   the stable runs continue to 55000 (TPP100)      -> export + eval of main
-# Stage 100 of a chain waits for its stage 50 and for that stage's evals, which would otherwise find no free GPU under
-# the cap until the very end. Exports wait for the whole chain (afterok), evals for their export. A failed export or eval
-# does not stop stage 100.
+# All training is submitted first, and stage 100 waits for its stage 50 only, so it takes over the two nodes the moment
+# they are freed. Every export also waits until the last stage of both chains has started (after:): a 1-GPU job that
+# starts between two stages takes the chain over the 32-GPU cap, and other users' jobs get its nodes meanwhile (this
+# happened on 2026-12-20). The price: the tpp20 / tpp50 evals run only when a chain has finished and the cap has room.
+# Evals wait for their export.
 # Time at 855 ms/iter for Pre-Norm and ~1.2x that for mHC: chain A ~34 h + ~38 h, chain B ~26 h + ~29 h.
 # Disk: ~62 GB per run with SAVE_KEEP=starts, ~435 GB for all seven (~125 GB per run with SAVE_KEEP=all).
 #
@@ -63,7 +65,7 @@ fi
 unset CHAINS STEPS IDLE TAGS ITERS TASKS TASK_SET MODEL RUN LR
 RUNGS=none
 source ladder/eval/run_eval.sh
-# An eval whose export failed can never start. Cancel it, or stage 100, which waits for the evals, never starts either.
+# An eval whose export failed can never start: cancel it instead of leaving it in the queue.
 SBATCH_EVAL+=(--kill-on-invalid-dep=yes)
 
 train_stage() {   # train_stage <A|B> <50|100> <arms> <dependency or "">: prints the job id
@@ -76,26 +78,38 @@ train_stage() {   # train_stage <A|B> <50|100> <arms> <dependency or "">: prints
     if [ "$DRY_RUN" = 1 ]; then echo "$name"; else "${cmd[@]}"; fi
 }
 
-submit_chain() {   # submit_chain <A|B> <arms>: the chain's stages with their evals
-    local chain=$1 arms=$2 dep="" stage train evals resid tags suffix out id
+LAST_STAGES=""   # ":<id>:<id>", the last stage of each chain
+
+submit_training() {   # submit_training <A|B> <arms>: the chain's stages, each behind the one before; sets TRAIN_<A|B><stage>
+    local chain=$1 arms=$2 dep="" stage train=""
     if [ -z "${arms// /}" ]; then return 0; fi
     if [ -n "$AFTER" ]; then dep=afterany:$AFTER; fi
     for stage in $STAGES; do
         train=$(train_stage "$chain" "$stage" "$arms" "$dep")
         echo "== chain $chain, TPP$stage: $train ($arms)"
-        dep=afterok:$train; evals=""
-        if [ "$EVAL" = 0 ]; then continue; fi
+        printf -v "TRAIN_$chain$stage" %s "$train"
+        dep=afterok:$train
+    done
+    LAST_STAGES+=":$train"
+}
+
+submit_evals() {   # submit_evals <A|B> <arms>: exports and evals of every stage of the chain
+    local chain=$1 arms=$2 stage resid tags suffix train
+    if [ -z "${arms// /}" ]; then return 0; fi
+    for stage in $STAGES; do
         if [ "$stage" = 50 ]; then tags="tpp20 tpp50"; suffix=""; else tags=main; suffix=-tpp100; fi
+        train=TRAIN_$chain$stage
         for resid in $arms; do
-            out=$(eval_chain "q2-$resid$suffix" CONFIG=qwen3_r2 OPT=muon LR="$PEAK_LR" RESID="$resid" TAGS="$tags" \
-                             TASK_SET="$EVAL_TASKS" AFTER="$train")
-            echo "$out"
-            id=$(sed -n 's/^ *export .* eval //p' <<< "$out")
-            evals+=":${id:?no eval job id for $resid}"
+            # eval_chain puts afterok: in front of AFTER
+            eval_chain "q2-$resid$suffix" CONFIG=qwen3_r2 OPT=muon LR="$PEAK_LR" RESID="$resid" TAGS="$tags" \
+                       TASK_SET="$EVAL_TASKS" AFTER="${!train},after$LAST_STAGES"
         done
-        dep+=",afterany$evals"
     done
 }
 
-submit_chain A "$ARMS_A"
-submit_chain B "$ARMS_B"
+submit_training A "$ARMS_A"
+submit_training B "$ARMS_B"
+if [ "$EVAL" = 1 ]; then
+    submit_evals A "$ARMS_A"
+    submit_evals B "$ARMS_B"
+fi

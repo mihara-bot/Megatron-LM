@@ -210,9 +210,19 @@ python ladder/DAHC/report.py --bench logs/pretrain_evals/summary.jsonl --task-se
 ```
 
 It submits seven runs at LR 2.8e-3 as two chains of 2 nodes: Pre-Norm, mHC-4, `da_middle`, `da_back`; and
-mHC-3, `da_front`, `da_spread`. Each chain first trains to TPP50 and evaluates TPP20 / TPP50, then
-continues to TPP100 and evaluates that. Expect about 3 days on 32 GPUs and ~435 GB on `/fast`. The header of
+mHC-3, `da_front`, `da_spread`. Each chain trains to TPP50 and continues to TPP100 in a second job, which
+takes over the same nodes. The exports and evals (TPP20 / TPP50, then TPP100) start only after both TPP100
+jobs have started, so in practice when the first chain has finished. Expect about 3 days on 32 GPUs and ~435 GB on `/fast`. The header of
 the script lists the options (`STAGES`, `ARMS_A`, `ARMS_B`, `EVAL`, `TASK_SET`, ...) and how to resume.
+
+**Keeping the nodes between jobs.** Nothing preempts a standard job, but the nodes are free for a moment when
+it ends, and the first pending job that fits takes them. A 2-node job is passed over while the user's own jobs
+would take it above the 32-GPU cap, so one small eval that starts first can cost it the nodes. To avoid that:
+
+- put consecutive runs into one `chain.sbatch` job if they fit the 3-day limit: it never gives the nodes back;
+- else submit the next training job while the current one still runs, with `--dependency=afterok:<current>`
+  and nothing else, and before any later job of the same user;
+- let exports and evals wait with `after:<next training job>`, or run them with `IDLE=1`.
 
 **6. Benchmarks**: HF export + lm-eval on vLLM, the ladder's usual path (`ladder/EVAL.md`). Pre-Norm
 exports as a plain Llama / Qwen3. mHC / DA-mHC export as LadderMHCForCausalLM with their model code
