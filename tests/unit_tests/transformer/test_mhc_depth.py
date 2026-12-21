@@ -25,6 +25,10 @@ class TestWidths:
             ("middle", range(16, 24)),
             ("back", range(24, 32)),
             ("spread", [2, 3, 10, 11, 18, 19, 26, 27]),
+            ("spread0", [0, 1, 8, 9, 16, 17, 24, 25]),
+            ("spread4", [2, 3, 10, 11, 18, 19, 26, 27]),
+            ("spread8", [4, 5, 12, 13, 20, 21, 28, 29]),
+            ("spread12", [6, 7, 14, 15, 22, 23, 30, 31]),
         ],
     )
     def test_32_layers(self, layout, wide):
@@ -38,15 +42,25 @@ class TestWidths:
             (20, "middle", [10, 11, 12, 13, 14]),
             (20, "back", [15, 16, 17, 18, 19]),
             (20, "spread", [1, 5, 9, 13, 17]),
+            (20, "spread0", [0, 1, 5, 10, 15]),
+            (20, "spread4", [1, 2, 6, 11, 16]),
+            (20, "spread8", [2, 3, 7, 12, 17]),
+            (20, "spread12", [3, 4, 9, 14, 19]),
             (28, "middle", [14, 15, 16, 17, 18, 19, 20]),
             (28, "spread", [1, 5, 9, 13, 17, 21, 25]),
+            (28, "spread0", [0, 1, 7, 8, 14, 15, 21]),
+            (28, "spread4", [2, 3, 9, 10, 16, 17, 23]),
+            (28, "spread8", [4, 5, 11, 12, 18, 19, 25]),
+            (28, "spread12", [5, 6, 12, 13, 19, 20, 27]),
         ],
     )
     def test_ladder_depths(self, num_layers, layout, wide):
         assert _wide(layout, num_layers) == wide
 
-    @pytest.mark.parametrize("num_layers", [4, 8, 16, 20, 28, 32, 48])
-    @pytest.mark.parametrize("layout", ["front", "middle", "back", "spread"])
+    @pytest.mark.parametrize("num_layers", [4, 8, 16, 20, 24, 28, 32, 48])
+    @pytest.mark.parametrize(
+        "layout", ["front", "middle", "back", "spread", "spread0", "spread4", "spread8", "spread12"]
+    )
     def test_equal_budget(self, num_layers, layout):
         widths = mhc_depth_widths(layout, num_layers, 4)
         assert set(widths) == {3, 4}

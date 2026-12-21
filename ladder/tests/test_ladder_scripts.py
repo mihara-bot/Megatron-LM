@@ -882,6 +882,11 @@ HC_CASES = [
      ["--enable-mhc-connections", "--mhc-num-residual-streams", "4", "--mhc-depth-layout", "spread",
       "--recompute-granularity", "selective", "--recompute-modules", "mhc", "--use-fused-mhc"],
      "_da_spread"),
+] + [
+    ({"RESID": f"da_spread{offset}"},
+     ["--enable-mhc-connections", "--mhc-num-residual-streams", "4", "--mhc-depth-layout",
+      f"spread{offset}", "--use-fused-mhc"], f"_da_spread{offset}")
+    for offset in (0, 4, 8, 12)
 ]
 HC_FLAGS = ("--enable-mhc-connections", "--mhc-num-residual-streams", "--mhc-depth-layout",
             "--recompute-granularity", "--recompute-modules", "--use-fused-mhc")
@@ -920,6 +925,7 @@ def test_train_resid_args_and_run_name(tmp_path, config, env, flags, tag):
 
 @pytest.mark.parametrize("env", [
     {"RESID": "da_sideways"},
+    {"RESID": "da_spread6"},
     {"RESID": "mhc"},
     {"MHC_RECOMPUTE": "1"},                     # recompute without mHC
     {"RESID": "mhc4", "MHC_FUSED": "2"},
@@ -1071,6 +1077,10 @@ def test_submit_qwen3_options(tmp_path):
     res, jobs = _submit_qwen3(tmp_path, STAGES="50", ARMS_A="", ARMS_B="mhc3")
     assert res.returncode == 0
     assert jobs["pre-export-q2-mhc3"][1] == "afterok:dahc-q2-B-tpp50,after:dahc-q2-B-tpp50"
+    res, jobs = _submit_qwen3(tmp_path, STAGES="50", ARMS_A="da_spread0 da_spread4", ARMS_B="da_spread8 da_spread12")
+    assert res.returncode == 0, res.stderr
+    for offset in (0, 4, 8, 12):
+        assert f"RESID=da_spread{offset} " in jobs[f"pre-export-q2-da_spread{offset}"][0]
     for bad in ({"STAGES": "20"}, {"AFTER": "x"}, {"ARMS_A": "mhc9"}, {"ARMS_A": "mhc3"}, {"EVAL": "2"}):
         res, jobs = _submit_qwen3(tmp_path, **bad)
         assert res.returncode != 0 and not jobs and res.stderr.strip(), bad

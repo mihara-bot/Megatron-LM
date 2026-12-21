@@ -7,7 +7,7 @@
 #           results.json, one line per model in logs/pretrain_evals/<run>/summary.jsonl and logs/pretrain_evals/summary.jsonl
 # Run from the Megatron-LM root with the Megatron uv environment active: `bash ladder/eval/run_eval.sh` submits every
 # chain at the bottom of the rungs in RUNGS (default "r2 r1"; also "dahc" and "dahc-qwen3", the DA-mHC arms and their
-# baselines), e.g. `RUNGS=r1 bash ladder/eval/run_eval.sh`; CHAINS picks
+# baselines). Use "dahc-spread" or "dahc-qwen3-spread" for the numbered spread layouts. CHAINS picks
 # chains by name, e.g. `CHAINS="r1-plain r1-hfn-d0.02" bash ladder/eval/run_eval.sh`. IDLE: which steps run on idle
 # resources (--qos=polaris_idle, preemptible; both steps survive a requeue: export keeps the exports that passed their
 # check, eval skips the models with a results.json): 0 (default) | 1 or all | export | eval.
@@ -141,6 +141,14 @@ for resid in mhc4 mhc3 da_front da_middle da_back da_spread; do
     eval_chain "q2-$resid" CONFIG=qwen3_r2 LR=2.8e-3 RESID=$resid
 done
 fi
+for resid in da_spread0 da_spread4 da_spread8 da_spread12; do
+    if [[ " $RUNGS " == *" dahc-spread "* ]]; then
+        eval_chain "r2-$resid" CONFIG=llama3_r2 LR=2e-3 RESID=$resid
+    fi
+    if [[ " $RUNGS " == *" dahc-qwen3-spread "* ]]; then
+        eval_chain "q2-$resid" CONFIG=qwen3_r2 LR=2.8e-3 RESID=$resid
+    fi
+done
 # queued behind pretraining:    eval_chain r1-hfn-d0.02 CONFIG=llama3_r1 LR=2.8e-3 HEAD=hfn MARGIN_D=0.02 AFTER=<job>
 # a larger task set afterwards: eval_chain r1-plain CONFIG=llama3_r1 LR=2.8e-3 STEPS=eval TASK_SET=core
 # an LR sweep (every grid LR):  for lr in 1.4e-3 2e-3 2.8e-3 4e-3 5.6e-3; do

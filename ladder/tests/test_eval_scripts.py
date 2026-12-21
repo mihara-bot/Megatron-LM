@@ -306,7 +306,8 @@ def test_remote_code_args(tmp_path):
 
 
 def test_mhc_runs_export_and_evaluate(tmp_path):
-    for resid, layout_flag in (("mhc4", "--mhc-num-residual-streams 4"), ("da_front", "--mhc-depth-layout front")):
+    for resid, layout_flag in (("mhc4", "--mhc-num-residual-streams 4"), ("da_front", "--mhc-depth-layout front"),
+                               ("da_spread4", "--mhc-depth-layout spread4")):
         run_dir = tmp_path / "runs" / f"llama3_r2_muon_lr2e-3_{resid}"
         make_tag(run_dir, "tpp20", 11000, "--train-iters 55000 --exit-interval 11000", iters=(11000,))
         res = run_script("ladder/eval/export.sh", {"CONFIG": "llama3_r2", "LR": "2e-3", "RESID": resid,
@@ -330,6 +331,16 @@ def test_mhc_runs_export_and_evaluate(tmp_path):
     res = run_script("ladder/eval/run_eval.sh", {"OUT_ROOT": tmp_path, "RUNGS": "dahc-qwen3", "STEPS": "eval"})
     resids = [line.split("RESID=")[1].split()[0] for line in plus_lines(res.stderr)]
     assert resids == ["prenorm", "mhc4", "mhc3", "da_front", "da_middle", "da_back", "da_spread"]
+
+
+def test_numbered_spread_eval_paths(tmp_path):
+    res = run_script("ladder/eval/run_eval.sh", {"OUT_ROOT": tmp_path, "RUNGS": "dahc-spread dahc-qwen3-spread",
+                                                  "STEPS": "eval"})
+    assert res.returncode == 0, res.stderr
+    models = {line.split("MODEL=")[1].split()[0] for line in plus_lines(res.stderr)}
+    assert models == {f"{tmp_path}/runs/{run}_da_spread{offset}/hf/*_iter*"
+                      for run in ("llama3_r2_muon_lr2e-3", "qwen3_r2_muon_lr2.8e-3")
+                      for offset in (0, 4, 8, 12)}
 
 
 def test_version_diff(tmp_path):

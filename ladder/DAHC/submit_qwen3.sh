@@ -46,7 +46,8 @@ if [ -n "$AFTER" ] && ! [[ $AFTER =~ ^[0-9]+(:[0-9]+)*$ ]]; then
 fi
 seen=" "
 for resid in $ARMS_A $ARMS_B; do
-    case "$resid" in prenorm|mhc4|mhc3|da_front|da_middle|da_back|da_spread) ;;
+    case "$resid" in
+    prenorm|mhc4|mhc3|da_front|da_middle|da_back|da_spread|da_spread0|da_spread4|da_spread8|da_spread12) ;;
     *) echo "unknown arm $resid" >&2; exit 1 ;; esac
     if [[ "$seen" == *" $resid "* ]]; then echo "arm $resid is listed twice" >&2; exit 1; fi
     seen+="$resid "

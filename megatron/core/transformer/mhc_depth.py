@@ -17,10 +17,13 @@ Layouts, for L layers (quarter q = L / 4), 0-based layer indices:
 * ``spread`` : depth is cut into G equal segments and the second quarter of every segment is
   wide. G = 4 when L is a multiple of 16 (for L = 32: layers 2-3, 10-11, 18-19, 26-27),
   otherwise G = q, so each 4-layer segment widens its layer 1 (L = 20: 1, 5, 9, 13, 17).
+* ``spread0``, ``spread4``, ``spread8``, ``spread12`` place a wide window in each quarter.
+  The suffix is the offset in sublayers for a 32-layer decoder. Keep the unnumbered
+  ``spread`` schedule above for existing checkpoints at other depths.
 
 Every layout widens exactly q layers, so all of them carry the same residual budget,
 L * (n - 1) + q stream-layers. They differ in where the extra stream sits and in how many
-width transitions they have (front / back 1, middle 2, spread 2G or 2G - 1).
+width transitions they have.
 
 With ``mhc_learned_transitions`` each transition is a learned map instead (``MHCStreamTransition``):
 still mean-preserving and not raising the per-stream energy, but free to choose which stream
@@ -38,7 +41,8 @@ from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 if TYPE_CHECKING:
     from megatron.core.transformer.transformer_config import TransformerConfig
 
-MHC_DEPTH_LAYOUTS = ("uniform", "front", "middle", "back", "spread")
+_SPREAD_LAYOUTS = ("spread0", "spread4", "spread8", "spread12")
+MHC_DEPTH_LAYOUTS = ("uniform", "front", "middle", "back", "spread", *_SPREAD_LAYOUTS)
 
 
 @lru_cache(maxsize=64)
@@ -55,7 +59,21 @@ def mhc_depth_widths(layout: str, num_layers: int, peak: int) -> tuple[int, ...]
     if num_layers <= 0 or num_layers % 4:
         raise ValueError(f"DA-mHC needs a positive multiple of 4 layers, got {num_layers}")
     quarter = num_layers // 4
-    if layout == "spread":
+    if layout in _SPREAD_LAYOUTS:
+        slot = _SPREAD_LAYOUTS.index(layout)
+        if quarter < 4:
+            # Too few wide layers for four windows. Use one per group of four layers.
+            return tuple(peak if i % 4 == slot else peak - 1 for i in range(num_layers))
+        # Distribute leftover wide layers to the earliest quarters (28 layers: 2+2+2+1).
+        # Round the scaled offset to the nearest layer, anchoring the last slot at the end.
+        span, extra = divmod(quarter, 4)
+        wide = [False] * num_layers
+        for section in range(4):
+            length = span + (section < extra)
+            offset = quarter - length if slot == 3 else round(slot * quarter / 4)
+            start = section * quarter + offset
+            wide[start : start + length] = [True] * length
+    elif layout == "spread":
         segments = 4 if num_layers % 16 == 0 else quarter
         seg_len = num_layers // segments  # a multiple of 4 in both cases
         span = seg_len // 4

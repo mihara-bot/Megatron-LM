@@ -22,20 +22,40 @@ data order, so their validation losses pair point by point with the existing Pre
 | `da_middle` | 4 / 3 | 10-14 | 14-20 | 2 |
 | `da_back` | 4 / 3 | 15-19 | 21-27 | 1 |
 | `da_spread` | 4 / 3 | 1, 5, 9, 13, 17 | 1, 5, 9, ..., 25 | 10 / 14 |
+| `da_spread0` | 4 / 3 | 0-1, 5, 10, 15 | 0-1, 7-8, 14-15, 21 | 7 / 7 |
+| `da_spread4` | 4 / 3 | 1-2, 6, 11, 16 | 2-3, 9-10, 16-17, 23 | 8 / 8 |
+| `da_spread8` | 4 / 3 | 2-3, 7, 12, 17 | 4-5, 11-12, 18-19, 25 | 8 / 8 |
+| `da_spread12` | 4 / 3 | 3-4, 9, 14, 19 | 5-6, 12-13, 19-20, 27 | 7 / 7 |
 
 Every DA arm has the same budget: L/4 layers at 4 streams, 3.25 streams on average (81% of mHC-4's
 residual). "middle" is the third quarter, as in compass-merge.
 
-`spread` does not carry over literally. compass-merge's spread4 widens 2 adjacent layers in each quarter
-of 32 layers, which needs L % 16 == 0. Here depth is cut into G equal segments and the second quarter of
-each segment is widened: G = 4 when L % 16 == 0 (identical to compass-merge at 32 layers), else G = L/4,
-i.e. one layer per 4-layer segment. That makes spread the most finely spread arm, with 10/14 width
-changes instead of 8.
+The numbered layouts use compass-merge's offsets in a 32-layer model, measured in attention and
+MLP sublayers. Each quarter gets one wide window. The 28-layer schedule matches compass-merge
+exactly (2+2+2+1). At 20 layers we distribute the five wide layers as 2+1+1+1. Offset 0 starts
+each quarter, 4 and 8 start a quarter and halfway through it respectively (nearest layer, ties
+to even), and 12 aligns each window with the end of its quarter.
+
+Use `da_spread4` for compass-merge's `spread`. The existing `da_spread` keeps its checkpoint
+layout, widening the second layer of every four at both R2 depths. The default job lists stay
+unchanged. To preview just the numbered layouts from the repository root, run
+
+```bash
+arms="da_spread0 da_spread4 da_spread8 da_spread12"
+DRY_RUN=1 NNODES=2 FAMILY=llama3 ARMS="$arms" CHAIN=ladder/chains/dahc_r2.sh bash ladder/launch/chain.sbatch
+DRY_RUN=1 ARMS_A="da_spread0 da_spread4" ARMS_B="da_spread8 da_spread12" bash ladder/DAHC/submit_qwen3.sh
+DRY_RUN=1 RUNGS="dahc-spread dahc-qwen3-spread" bash ladder/eval/run_eval.sh
+```
+
+The smoke chain also accepts `ARMS`. For a single run set `RESID=da_spread8` (or another row
+above) with `CONFIG=llama3_r2` or `CONFIG=qwen3_r2`. Standalone eval uses LR 2e-3 for Llama3
+and 2.8e-3 for Qwen3. The Qwen3 submission script already includes eval by default.
 
 ## Implementation
 
 - `megatron/core/transformer/mhc_depth.py`: width schedules (`--mhc-depth-layout`
-  uniform|front|middle|back|spread, peak width `--mhc-num-residual-streams`) and the fixed transitions.
+  uniform|front|middle|back|spread|spread0|spread4|spread8|spread12, peak width
+  `--mhc-num-residual-streams`) and the fixed transitions.
   Widen k→k+1 appends the stream mean. Narrow k+1→k spreads the last stream equally over the others
   (`x_i + (x_{k+1} − x_i)/(k+1)`; for 4→3 this is `0.75 x_i + 0.25 x_4`). Both maps preserve the stream
   mean, cannot raise the stream energy, and have no parameters. For 3↔4 they are the same maps as

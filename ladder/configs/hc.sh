@@ -2,6 +2,7 @@
 # ladder/sweep.sh; reads the environment:
 #
 #   RESID          prenorm (default) | mhc4 | mhc3 | da_front | da_middle | da_back | da_spread
+#                  | da_spread0 | da_spread4 | da_spread8 | da_spread12
 #                    mhc<n>   : mHC with n residual streams in every layer
 #                    da_<lay> : 4 streams in one quarter of the layers, 3 in the others, fixed
 #                               mean-preserving 3<->4 transitions (megatron/core/transformer/mhc_depth.py)
@@ -37,12 +38,12 @@ mhc[2-8])
     HC_ARGS=(--enable-mhc-connections --mhc-num-residual-streams "${RESID#mhc}")
     HC_TAG="_${RESID}"
     ;;
-da_front|da_middle|da_back|da_spread)
+da_front|da_middle|da_back|da_spread|da_spread0|da_spread4|da_spread8|da_spread12)
     HC_ARGS=(--enable-mhc-connections --mhc-num-residual-streams 4 --mhc-depth-layout "${RESID#da_}")
     HC_TAG="_${RESID}"
     ;;
 *)
-    echo "RESID must be prenorm, mhc<n>, da_front, da_middle, da_back or da_spread, got $RESID" >&2; exit 1 ;;
+    echo "RESID must be prenorm, mhc<n>, da_front, da_middle, da_back, da_spread or da_spread{0,4,8,12}, got $RESID" >&2; exit 1 ;;
 esac
 MHC_TRANSITIONS=${MHC_TRANSITIONS:-fixed}
 case "$MHC_TRANSITIONS" in

@@ -46,9 +46,10 @@ ITER = re.compile(r"iteration\s+(\d+)/\s*\d+ \|.*?elapsed time per iteration \(m
 MEM = re.compile(r"max allocated: ([0-9.]+)")
 SAVE_OR_EVAL = re.compile(r"validation|save_checkpoint|saving checkpoint|successfully saved")
 
-RESID_TAGS = ("mhc2", "mhc3", "mhc4", "mhc5", "mhc6", "mhc8",
-              "da_front", "da_middle", "da_back", "da_spread")
-ORDER = ["prenorm", "mhc4", "mhc3", "da_front", "da_middle", "da_back", "da_spread"]
+DA_TAGS = ("da_front", "da_middle", "da_back", "da_spread",
+           "da_spread0", "da_spread4", "da_spread8", "da_spread12")
+RESID_TAGS = ("mhc2", "mhc3", "mhc4", "mhc5", "mhc6", "mhc8", *DA_TAGS)
+ORDER = ["prenorm", "mhc4", "mhc3", *DA_TAGS]
 
 
 def split_opt(opt):
@@ -131,7 +132,7 @@ def fmt(x, nd=4, sign=False):
 
 
 BENCH_RUN = re.compile(r"^(?P<config>.+?)_(?P<opt>[a-z]+)_lr(?P<lr>[0-9.]+e-?\d+|[0-9.]+)"
-                       r"(?:_(?P<resid>mhc\d|da_[a-z]+))?$")
+                       r"(?:_(?P<resid>mhc\d|da_[a-z]+\d*))?$")
 
 
 def bench_rows(path, configs, opt, lr, task_set):

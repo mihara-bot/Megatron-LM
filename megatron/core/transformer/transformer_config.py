@@ -1467,11 +1467,14 @@ class TransformerConfig(ModelParallelConfig):
     """Number of residual streams (n in paper); the peak width for a non-uniform
     mhc_depth_layout."""
 
-    mhc_depth_layout: Literal["uniform", "front", "middle", "back", "spread"] = "uniform"
+    mhc_depth_layout: Literal[
+        "uniform", "front", "middle", "back", "spread", "spread0", "spread4", "spread8", "spread12"
+    ] = "uniform"
     """Depth-aware mHC (DA-mHC) width schedule. ``uniform`` keeps mhc_num_residual_streams
     streams in every layer. The other layouts give one quarter of the decoder layers
     mhc_num_residual_streams streams and the rest one fewer, with fixed mean-preserving width
-    transitions; see megatron/core/transformer/mhc_depth.py for the exact layer sets."""
+    transitions. Numbered spread layouts shift a window within each quarter. The original
+    spread keeps its checkpoint schedule. See megatron/core/transformer/mhc_depth.py."""
 
     mhc_learned_transitions: bool = False
     """DA-mHC: learn each width transition (mhc_depth.MHCStreamTransition) instead of the fixed
