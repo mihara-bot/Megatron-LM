@@ -56,14 +56,16 @@ def _restore(root, tmp):
     restore_tree(root, tmp, HOME / CACHE / root, ARCHIVE, INDEX_SHA256)
 
 
-def restore_tree(root, tmp, target, archive, index_sha256):
+def restore_tree(root, tmp, target, archive, index_sha256, *, subtree=None):
     """Verify a single indexed tree before publishing it in its archive-specific cache."""
     index = tmp / "index.json"
     _get("index.json", index, archive=archive)
     if _digest(index) != index_sha256:
         raise ValueError(f"Polaris archive index checksum mismatch: {archive}")
     doc = json.loads(index.read_bytes())
-    prefix = root.as_posix() + "/"
+    if subtree is not None and (subtree.is_absolute() or ".." in subtree.parts):
+        raise ValueError(f"Invalid archive subtree: {subtree}")
+    prefix = (root if subtree is None else root / subtree).as_posix() + "/"
     rows = {r["path"][len(prefix):]: r for r in doc["files"] if r["path"].startswith(prefix)}
     size = sum(r["bytes"] for r in rows.values())
     if not rows or str(root) not in doc["roots"]:
