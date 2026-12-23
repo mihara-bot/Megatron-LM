@@ -89,9 +89,22 @@ import json, shlex, sys
 r = json.load(sys.stdin)
 g = lambda v: v if isinstance(v, str) else json.dumps(v)   # bash owns $GROUPS, hence MIX_GROUPS
 for k, v in {"RUN": "mix_" + r["name"], "LR": r["lr"], "SEED": r["seed"], "MIX_GROUPS": g(r["groups"]),
-             "DECAY_GROUPS": g(r.get("decay_groups", "")), "FORK": r.get("fork", "")}.items():
+             "DECAY_GROUPS": g(r.get("decay_groups", "")), "FORK": r.get("fork", ""),
+             "V21_ID": r.get("v21_id", "")}.items():
     print(f"export {k}={shlex.quote(str(v))}")')"
     local dir=$OUT_ROOT/runs/$RUN end
+    if [ -n "$V21_ID" ]; then
+        mkdir -p "$dir" || return 1
+        exec 9>"$dir/v21.lock" || return 1
+        flock -n 9 || { echo "$RUN already running" >&2; return 1; }
+        if [ -f "$dir/v21_id" ]; then
+            [ "$(cat "$dir/v21_id")" = "$V21_ID" ] || { echo "$RUN: changed plan" >&2; return 1; }
+        elif [ -e "$dir/DONE" ] || [ -e "$dir/ckpt" ]; then
+            echo "$RUN: existing outputs without plan identity" >&2; return 1
+        else
+            echo "$V21_ID" > "$dir/v21_id" || return 1
+        fi
+    fi
     if [ -f "$dir/DONE" ]; then echo "$RUN is done"; return 0; fi
     echo "$(date '+%F %T') $RUN -> logs/$RUN.out"
     export EXTRA_ARGS="--start-eval-at-iter 1000000000 ${EXTRA_ARGS:-}"   # only the evaluation after training
@@ -119,7 +132,14 @@ for k, v in {"RUN": "mix_" + r["name"], "LR": r["lr"], "SEED": r["seed"], "MIX_G
         fi
         export FORK_CKPT=$parent FORK_ITER=$switch
     fi
-    TRAIN_DATA=$(python data_mixing/pool_weights.py "${pw[@]}" 2>> "logs/$RUN.out") || return 1
+    if [ -n "$V21_ID" ]; then
+        export REGMIX_V21_PLAN="$POOL/plans/${RUN#mix_}"
+        export PRETRAIN_DATA_CACHE="$dir/data_cache"
+        TRAIN_DATA=$(python data_mixing/regmix_v21.py prefix --pool "$POOL" --name "${RUN#mix_}" \
+            --identity "$V21_ID" --tokens "$((end * tokens))" --seed "$SEED") || return 1
+    else
+        TRAIN_DATA=$(python data_mixing/pool_weights.py "${pw[@]}" 2>> "logs/$RUN.out") || return 1
+    fi
     export TRAIN_DATA
     bash ladder/train.sh >> "logs/$RUN.out" 2>&1 || return 1
     if [ "$(cat "$dir/ckpt/main/latest_checkpointed_iteration.txt" 2>/dev/null)" != "$end" ]; then return 3; fi

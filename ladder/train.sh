@@ -185,6 +185,12 @@ SCHED_ARGS=(
     --lr-wsd-decay-style minus_sqrt
 )
 PRETRAIN=(pretrain_gpt.py)
+if [ -n "${REGMIX_V21_PLAN:-}" ]; then
+    if [ "$MODE" != stable ] || [ -n "${PHASE_PLAN:-}${FORK_CKPT:-}${MHC_PROBE_OUT:-}${STOP_TPP:-}" ]; then
+        echo "RegMix v2.1 requires a full static run" >&2; exit 1
+    fi
+    PRETRAIN=(-m data_mixing.pretrain_regmix_v21)
+fi
 case "$MODE" in
 stable)
     TAG=main

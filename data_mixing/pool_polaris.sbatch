@@ -28,4 +28,8 @@ cd "$SLURM_SUBMIT_DIR"
 export PYTHONUNBUFFERED=1
 : "${STEP:?set STEP, e.g. STEP=text or STEP=tok}"
 echo "[dm-pool] $(date) host $(hostname) dir $PWD python $(command -v python) STORAGE=${STORAGE:-} FAMILY=${FAMILY:-llama3} STEP=$STEP"
-srun --ntasks-per-node=1 --kill-on-bad-exit=1 ht-run bash -e data_mixing/pool_polaris.sh "$STEP"
+if [ "$STEP" = regmix_v21 ]; then
+    srun --ntasks-per-node=1 --kill-on-bad-exit=1 ht-run bash data_mixing/regmix_v21.sh stage
+else
+    srun --ntasks-per-node=1 --kill-on-bad-exit=1 ht-run bash -e data_mixing/pool_polaris.sh "$STEP"
+fi

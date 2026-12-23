@@ -25,6 +25,8 @@
 
 从 Megatron-LM 根目录执行命令。已有结果可直接在仓库内查阅。
 
+新实验见 [ClimbMix v2.1 · 200B RegMix](REGMIX_V21.md)。可用 `STAGES=A,B bash data_mixing/regmix_v21.sh plan` 在本地查看 64 次实验的配额和预计重复量。
+
 | 环节 | 数据和程序 | 操作说明 |
 |---|---|---|
 | 生成训练数据 | [主题映射](configs/climbmix_groups_v1.json)、[原始权重](configs/climbmix_v1_m1_reference.json)、[聚类池](pool_polaris.sh)、[固定配比](mix_text.py) | [建池](DATA.md#pool) · [固定配比与分词](DATA.md#fixed) · [v1 验证集](DATA.md#v1) |

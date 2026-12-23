@@ -1,0 +1,61 @@
+# ClimbMix v2.1 · 200B RegMix
+
+v2.1 只调整聚类配比。沿用 Llama 3 tokenizer、EOS 和 v1 验证集。每个实验的 200B 是配额设计的基准。实际训练使用按同一比例缩小的库存和预算。等 R1、R2 验证后再确定正式配比。文档质量评分留给 v2。
+
+## 实验和数据
+
+[64 次实验](configs/sweeps/regmix_v21.csv) 的 1–20 列是含重复部分的每类目标 token 数。每行合计 200,000,000,000，逐类覆盖 [v1 训练边界](configs/climbmix_v1_m1_reference.json)。[库存快照](configs/regmix_v21.json) 来自 Polaris Llama 3 分词池，旧版合计 49,912,659,686 token。除 M1 外，每类最多两遍，总重复量不超过 M1 的约 22.93B。
+
+| 阶段 | 实验 | 目的 |
+|---|---|---|
+| A | 8 个参照，8 个 M1 近邻，8 个低重复，8 个单遍 | 初筛全局配比 |
+| B | 8 个参照换种子，12 对组内交换 | 检查训练波动和组内差异 |
+| C | 根据实测结果另选 32 个候选 | 验证回归预测，按需运行 |
+
+A、B 共 56 个独立配比。`cap125` 表示按 M1 权重分配并将每类上限设为 1.25 遍，直到预算用完。`power070` 按实际库存的 0.70 次幂分配。B 的每对实验匹配八主题权重和 200B 总重复量，重复可能落在不同聚类。比较时使用实际读取量。
+
+## 在 Polaris 准备和训练
+
+从仓库根目录运行。默认只选 A。先在本地看计划，`plan` 不访问集群。CPU 建池作业直接读取个人对象存储中的 `megatron_data/llama3/climbmix_pool`。它验证源清单、逐类旧文档结束位置和完整 val_all，将旧文档和剩余文档分开按 token 分层抽样。65M 池约 1.81B token，训练数据约 7.24 GB，分片共用，另存每个实验的文档序列。
+
+```bash
+export STAGES=A,B
+bash data_mixing/regmix_v21.sh plan
+source /fast/users/zhuangxinlin/envs/megatron/bin/activate
+mkdir -p logs /fast/users/$USER/runs
+STEP=regmix_v21 sbatch --job-name=v21-pool --cpus-per-task=16 --mem=64G data_mixing/pool_polaris.sbatch
+```
+
+等 CPU 作业成功后运行预览。预览校验清单、训练预算、数据池标识及全部文档索引的 SHA-256。只有 `submit` 提交 GPU 作业。默认使用 8 个单 GPU 的 polaris_idle 作业，每个顺序训练 8 个配方。可设置 `JOBS`。若分开运行 A/B，分别指定 `STAGES=A` 和 `STAGES=B`，同一池后续新增清单只需要 `prepare`。预览及提交时须与建清单时使用一致的阶段和顺序。
+
+```bash
+export STAGES=A,B
+bash data_mixing/regmix_v21.sh preview
+bash data_mixing/regmix_v21.sh submit
+```
+
+`SCALE=proxy` 使用 65M、Muon、LR 0.006、4,000 步，每步 64 × 4,096 token。每个聚类先选入全部缩小版旧文档，再按固定随机顺序补充。训练按种子混排，按各聚类的 token 进度交错读取，一遍耗尽再按同顺序重复。整篇文档导致的预算尾差由剩余库存最大的聚类补齐，最后一篇可截断。GPT 的额外标签 token 不计入训练预算。
+
+- `POOL` 默认位于 `/fast/users/zhuangxinlin/megatron_data/llama3/climbmix_regmix_v21_proxy`。`pool.json` 保存源行区间。`plans/<name>/plan.json` 保存每类实际读取量和重复量。`documents.npy` 是训练顺序。训练只替换当前 GPTDataset 的训练索引，保留原有验证和断点恢复。
+- `OUT_ROOT` 默认位于 `/fast/users/zhuangxinlin/ckpts/mix_v21`。每个实验的 `runs/mix_<name>/` 保存计划标识、HF 权重、下游评分和完成标志。训练日志为 `logs/mix_<name>.out`。同一配方名和种子绑定一个计划，换配额需更名。
+- 使用 v1 完整 `val_all`、八个主题各约 2M token 的验证子集以及二十个 v1 聚类验证集。完整 `all` 与部分历史扫描使用的 2M 子集有差异。按同一池的 M1 做对照，另报二十类按冻结 M1 权重汇总的损失。
+
+## 收集和回归
+
+`collect` 只收集 DONE 且末步验证完整的结果，打印未完成实验。确认 64 项齐全后再做正式拟合。依赖历史数据的特征从仓库内的 65M 扫描结果重建。历史结果只提供预测特征。按配方分五折，同一配方的不同种子、同一对组内交换均留在同折。按各目标的交叉验证 RMSE 在主题、增加重复率、增加组内偏差、再增加历史预测四类岭回归中选取。M1 加权损失没有历史标签。选模分数仅用于筛选，需独立训练验证。
+
+```bash
+export STAGES=A,B
+export POOL=/fast/users/zhuangxinlin/megatron_data/llama3/climbmix_regmix_v21_proxy
+bash data_mixing/regmix_v21.sh collect
+python data_mixing/regmix_v21_fit.py "$POOL/v21_proxy_A_B.json" --out "$POOL/search"
+export DESIGN="$POOL/search/search.csv" STAGES=C
+bash data_mixing/regmix_v21.sh prepare
+bash data_mixing/regmix_v21.sh preview
+```
+
+`predictions.json` 保存各模型的分折汇总和候选相对预测 M1 的差值。候选在约束内按全量损失、M1 加权损失、八主题平均损失及 Choice9 轮流提名，并与已训练配比保持至少 2.5% 的总变差距离。用不同 `DESIGN` 跑 C 后，如需合并收集，先把 A/B/C 的 CSV 按同一表头合并并设 `STAGES=A,B,C`。
+
+R1 和 R2 使用单独的入围配方 CSV，列结构同首轮。切换前取消 `POOL` 覆盖并重新建池。`SCALE=r1` 使用 4 GPU、7,000 步、LR 0.0034。`SCALE=r2` 使用 8 GPU、11,000 步、LR 0.0021。两者均等比模拟 200B 消耗。相同规模各配方共享训练库存和验证集。
+
+本地 CPU 检查需要 NumPy 和 PyArrow，运行 `python data_mixing/tests/test_regmix_v21.py`。

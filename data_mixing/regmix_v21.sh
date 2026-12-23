@@ -1,0 +1,42 @@
+#!/bin/bash
+# From the shared Megatron-LM checkout with the Polaris Megatron environment activated.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+scale=${SCALE:-proxy}
+stages=${STAGES:-A}
+case "$scale" in
+    proxy) export CONFIG=llama3_mix GPUS=1 ;;
+    r1|r2) export CONFIG="llama3_mix_$scale"; if [ "$scale" = r1 ]; then export GPUS=4; else export GPUS=8; fi ;;
+    *) echo "SCALE must be proxy, r1 or r2" >&2; exit 1 ;;
+esac
+base=/fast/users/zhuangxinlin
+data=$base/megatron_data/llama3
+export POOL=${POOL:-$data/climbmix_regmix_v21_$scale}
+export OUT_ROOT=${OUT_ROOT:-$base/ckpts/mix_v21}
+export VALID_SETS="$POOL/valid_sets.tsv" OPT=muon MODE=stable
+export JOBS=${JOBS:-8}
+unset PHASE_PLAN FORK_CKPT MIX_TASK MIX_TASKS REGMIX_V21_PLAN VALID_DATA VALID_NAMES
+unset INIT_SEED STOP_TPP EVAL_ONLY EVAL_STEP MHC_PROBE_OUT EXTRA_ARGS
+list=$POOL/v21_${scale}_${stages//,/_}.jsonl
+cli=(python data_mixing/regmix_v21.py)
+args=(--pool "$POOL" --scale "$scale" --stage "$stages" --design "${DESIGN:-data_mixing/configs/sweeps/regmix_v21.csv}")
+case ${1:-plan} in
+    plan) "${cli[@]}" design "${args[@]}" ;;
+    stage)
+        if [ -z "${SOURCE:-}" ]; then
+            source "$HOME/.config/polaris/s3.env"
+            SOURCE=s3://$POLARIS_S3_BUCKET/${POLARIS_S3_USER_PREFIX%/}/megatron_data/llama3/climbmix_pool
+        fi
+        "${cli[@]}" stage "${args[@]}" --source "$SOURCE" --workers "${WORKERS:-8}" \
+            --reference "${REFERENCE:-$data/climbmix_pool_6e8}" \
+            --v1 "${V1:-/fast/public/datasets/megatron_data/llama3/climbmix_v1_m1}"
+        "${cli[@]}" prepare "${args[@]}" --output "$list" ;;
+    prepare) "${cli[@]}" prepare "${args[@]}" --output "$list" ;;
+    preview|submit)
+        "${cli[@]}" verify "${args[@]}" --output "$list"
+        if [ "$1" = preview ]; then export DRY_RUN=1; fi
+        bash data_mixing/mix_sweep.sh "$list" ;;
+    collect)
+        "${cli[@]}" collect "${args[@]}" --root "$OUT_ROOT" --output "${RESULTS:-${list%.jsonl}.json}" ;;
+    *) echo "choose plan, stage, prepare, preview, submit or collect" >&2; exit 1 ;;
+esac

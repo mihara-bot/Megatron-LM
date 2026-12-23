@@ -38,6 +38,9 @@ def problems(runs: List[Dict[str, Any]]) -> List[str]:
         if r["name"] in seen:
             out.append(f"line {i}: {r['name']} is also line {seen[r['name']]}")
         seen[r["name"]] = i
+        if "v21_id" in r or r["name"].startswith("v21_"):
+            if not r.get("v21_id") or not r.get("quotas") or "fork" in r or "decay_groups" in r:
+                out.append(f"line {i}: v2.1 requires a prepared static plan")
         if "fork" not in r:
             continue
         parent = next((p for p in runs[: i - 1] if p.get("name") == r["fork"]), None)
