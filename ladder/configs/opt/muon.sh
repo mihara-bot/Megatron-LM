@@ -9,8 +9,8 @@
 #   --muon-scale-mode spectral gives sqrt(max(m, n)); --muon-extra-scale-factor 0.2 brings the update
 #   RMS to about AdamW's (Moonlight, arXiv 2502.16982), so AdamW's LR is a sensible starting point
 #   and one LR can serve both parts.
-# QKV is orthogonalized per Q / K / V block (--muon-split-qkv is on by default). The fused SwiGLU fc1
-# [gate; up] is still orthogonalized as one matrix; upstream has no option to split it.
+# By default Muon splits Q, K and V by projection and keeps SwiGLU FC1 whole.
+# OPT=muon_ph splits individual heads, muon_gu splits gate/up, muon_ph_gu does both.
 #
 # With --use-distributed-optimizer (set in train.sh) Megatron switches Muon to the layer-wise
 # distributed optimizer: each data-parallel rank runs Newton-Schulz for its own share of the layers.

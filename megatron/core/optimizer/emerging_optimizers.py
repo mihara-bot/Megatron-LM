@@ -639,6 +639,16 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         if partition_dim == -1:
             partition_dim = None
 
+        block_rows = getattr(p, "muon_block_rows", None)
+        if block_rows is not None:
+            # Equal-width GQA heads are already contiguous in group-major order. The
+            # same view gives [2, ffn_hidden_size, hidden_size] for a SwiGLU FC1.
+            # NS normalizes over the last two axes and scaling uses the block shape.
+            blocks = grad.reshape(-1, block_rows, grad.size(-1))
+            return self.scaled_orthogonalize_fn(
+                blocks, None, None, tp_mode_this_group="duplicated"
+            ).reshape_as(grad)
+
         # Look up the shapes only. `grad` is still this rank's row shard here, so the
         # split has to wait until the callee has gathered the whole matrix.
         qkv_split_shapes = None
@@ -785,6 +795,10 @@ def _muon_config_to_kwargs(config, model_chunks, pg_collection) -> Dict[str, Any
     dispatches on ``muon_tp_mode='layer_sharded'``; that lives in
     :func:`_muon_registry_config_to_kwargs`.
     """
+    if config.muon_split_qkv_per_head or config.muon_split_gateup:
+        minimum = "0.5.0a0" if config.muon_use_syrk else "0.3.0"
+        if not is_emerging_optimizers_min_version(minimum):
+            raise ValueError(f"Batched Muon splits require emerging-optimizers >= {minimum}")
     kwargs = _kwargs_from_config(TensorParallelMuon, "muon", config)
     kwargs["is_qkv_fn"] = lambda p: getattr(p, "is_qkv", False)
     kwargs["qkv_split_shapes"] = _get_qkv_split_shapes(model_chunks[0].config)

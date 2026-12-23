@@ -284,6 +284,12 @@ class OptimizerConfig:
     muon_split_qkv: bool = True
     """Whether to split QKV parameters for Muon optimizer."""
 
+    muon_split_qkv_per_head: bool = False
+    """Orthogonalize individual heads of a packed dense attention projection (TP=1)."""
+
+    muon_split_gateup: bool = False
+    """Orthogonalize gate and up separately in a dense gated FC1 (TP=1)."""
+
     muon_nesterov: bool = False
     """Whether to use Nesterov-style momentum in the internal SGD."""
 
@@ -512,6 +518,14 @@ class OptimizerConfig:
             self.optimizer not in ('sgd', 'adam')
             and (self.use_distributed_optimizer or self.optimizer == 'dist_muon')
         )
+
+        if self.muon_split_qkv_per_head and not self.muon_split_qkv:
+            raise ValueError("muon_split_qkv_per_head requires muon_split_qkv=True")
+        if self.muon_split_qkv_per_head or self.muon_split_gateup:
+            if self.optimizer not in ('muon', 'dist_muon'):
+                raise ValueError("Muon head and gate/up splits require optimizer='muon'")
+            if self.muon_tp_mode == 'layer_sharded':
+                raise ValueError("Muon head and gate/up splits require unsharded weight matrices")
 
         if self.muon_tp_mode == 'layer_sharded':
             # 'dist_muon' is the deprecated alias for muon + the layer-wise path.

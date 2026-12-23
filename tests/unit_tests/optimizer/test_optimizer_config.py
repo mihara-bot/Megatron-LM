@@ -6,6 +6,20 @@ from megatron.core.optimizer import get_megatron_optimizer
 from megatron.core.optimizer.optimizer_config import OptimizerConfig, ParamKey, ParamPredicate
 
 
+def test_muon_split_requirements():
+    OptimizerConfig(optimizer="muon", muon_split_qkv_per_head=True, muon_split_gateup=True).validate()
+    with pytest.raises(ValueError, match="requires muon_split_qkv=True"):
+        OptimizerConfig(
+            optimizer="muon", muon_split_qkv=False, muon_split_qkv_per_head=True
+        ).validate()
+    with pytest.raises(ValueError, match="require optimizer='muon'"):
+        OptimizerConfig(optimizer="adam", muon_split_gateup=True).validate()
+    with pytest.raises(ValueError, match="unsharded"):
+        OptimizerConfig(
+            optimizer="muon", muon_tp_mode="layer_sharded", muon_split_gateup=True
+        ).validate()
+
+
 def test_layer_sharded_muon_tp_mode_requirements():
     """muon_tp_mode='layer_sharded' needs muon, the layer-wise path and no split-QKV."""
     ok = dict(optimizer='muon', use_layer_wise_distributed_optimizer=True, muon_split_qkv=False)

@@ -312,6 +312,20 @@ def test_head_tag_matches_scaling_parse_cmd(tmp_path):
         assert scaling.parse_cmd(str(path))["opt"] == f"muon{tag}"
 
 
+@pytest.mark.parametrize("config", CONFIGS)
+@pytest.mark.parametrize("opt", ["muon", "muon_gu", "muon_ph", "muon_ph_gu"])
+def test_muon_splits(config, opt, tmp_path):
+    cmd = train_cmd(config, tmp_path, OPT=opt, LR="1e-3")
+    assert arg(cmd, "--optimizer", str) == "muon"
+    assert "--muon-no-split-qkv" not in cmd
+    assert ("--muon-split-qkv-per-head" in cmd) == ("_ph" in opt)
+    assert ("--muon-split-gateup" in cmd) == ("_gu" in opt)
+    assert f"/{config}_{opt}_lr1e-3/" in arg(cmd, "--save", str)
+    path = tmp_path / "cmd.sh"
+    path.write_text(shlex.join(cmd))
+    assert load_scaling().parse_cmd(str(path))["opt"] == opt
+
+
 def test_export_dry_run(tmp_path):
     ckpt = tmp_path / "runs" / "llama3_r1_muon_lr2e-3_hfn_d0.02" / "ckpt" / "tpp50"
     ckpt.mkdir(parents=True)

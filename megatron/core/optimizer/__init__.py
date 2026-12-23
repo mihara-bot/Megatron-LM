@@ -883,6 +883,8 @@ def _get_megatron_emerging_optimizer(
         use_layer_wise = True
 
     if any(isinstance(chunk, FullyShardedDataParallelV2) for chunk in model_chunks):
+        if config.muon_split_qkv_per_head or config.muon_split_gateup:
+            raise ValueError("Muon head and gate/up splits do not support MFSDP v2")
         if not all(isinstance(chunk, FullyShardedDataParallelV2) for chunk in model_chunks):
             raise ValueError("MFSDP v2 requires every model chunk to be wrapped with MFSDP v2.")
         return _get_megatron_fsdp_emerging_optimizer(
@@ -913,15 +915,35 @@ def _get_megatron_emerging_optimizer(
     # Tag parameters with optimizer-specific attributes (expert_tp, is_qkv).
     for model_chunk in model_chunks:
         qkv_split_shapes = None
+        if config.muon_split_qkv_per_head or config.muon_split_gateup:
+            cfg = model_chunk.config
+            if cfg.tensor_model_parallel_size != 1 or cfg.gtp_weight_remat_size != 1:
+                raise ValueError("Muon head and gate/up splits require TP=1 and no GTP remat")
+            if config.muon_split_gateup and (not cfg.gated_linear_unit or cfg.num_moe_experts):
+                raise ValueError("muon_split_gateup requires a dense gated MLP")
+            if config.muon_split_qkv_per_head and cfg.multi_latent_attention:
+                raise ValueError("muon_split_qkv_per_head requires a packed QKV projection")
         for name, param in model_chunk.named_parameters():
             if not param.requires_grad:
                 continue
             if 'experts' in name and 'shared' not in name:
                 param.expert_tp = True
+            # The master weight inherits this attribute via copy_tensor_model_parallel_attributes.
+            # Clear old tags when constructing another optimizer on the same model.
+            if getattr(param, 'muon_block_rows', None) is not None:
+                param.muon_block_rows = None
+            if config.muon_split_gateup and name.endswith('linear_fc1.weight'):
+                if param.ndim != 2 or param.shape[0] != 2 * cfg.ffn_hidden_size:
+                    raise ValueError(f"Expected packed gate/up rows for {name}, got {param.shape}")
+                param.muon_block_rows = cfg.ffn_hidden_size
             # TODO(deyuf): support MLA
             if 'linear_qkv.weight' in name and len(param.shape) == 2:
                 if qkv_split_shapes is None:
                     qkv_split_shapes = _get_qkv_split_shapes(model_chunk.config)
+                if config.muon_split_qkv_per_head:
+                    if param.shape[0] != cfg.num_query_groups * sum(qkv_split_shapes):
+                        raise ValueError(f"Expected complete QKV heads for {name}, got {param.shape}")
+                    param.muon_block_rows = cfg.kv_channels
                 # MUST be pre-GTP-sharding rows, not param.shape[0] (this rank's shard):
                 # a shard-local test flips as the GTP degree changes, giving the SAME
                 # weight two different Muon update rules depending on parallel layout.

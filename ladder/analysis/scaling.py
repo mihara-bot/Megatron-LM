@@ -70,6 +70,11 @@ def parse_cmd(path):
     a["groups"] = val("--num-query-groups", int, a["heads"]) if "--group-query-attention" in toks else a["heads"]
     a["kv_channels"] = val("--kv-channels", int, a["hidden"] // a["heads"])
     a["qk_norm"] = "--qk-layernorm" in toks
+    if a["opt"] == "muon":
+        if "--muon-split-qkv-per-head" in toks:
+            a["opt"] += "_ph"
+        if "--muon-split-gateup" in toks:
+            a["opt"] += "_gu"
     # LM head + token margin (ladder/configs/head.sh): append its run-name tag to the optimizer, so
     # margin runs group apart from the plain-head runs of the same config and LR.
     mode = val("--lm-head-feature-norm", str)
@@ -129,7 +134,7 @@ def cmd_collect(args):
                 done = max(vals) if vals else 0
                 print(f"skip {run}/{tag}: no validation at end iteration {end} (latest {done})", file=sys.stderr)
                 continue
-            m = re.match(r"(.+)_(adam|adamw|muon)_lr", run)
+            m = re.match(r"(.+)_(adam|adamw|muon(?:_ph)?(?:_gu)?)_lr", run)
             config = m.group(1) if m else run
             vocab = args.vocab or FAMILY_VOCAB.get(config.split("_")[0], 128256)
             n_eff, fpt = model_numbers(a, vocab)

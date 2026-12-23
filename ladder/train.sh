@@ -24,7 +24,7 @@
 #   TOKENIZER     HF tokenizer directory
 #   OUT_ROOT      shared directory for runs and the dataset index cache
 # Optional:
-#   OPT           ladder/configs/opt/<OPT>.sh: adamw (default) | muon
+#   OPT           ladder/configs/opt/<OPT>.sh: adamw (default) | muon | muon_ph | muon_gu | muon_ph_gu
 #   MODE          stable (default) | branch | pilot (data_mixing/pilot_submit.py sets its fork and plan)
 #   TPP           branch target (MODE=branch), one of the config's BRANCH_TPPS
 #   STOP_TPP      stable run only: stop at S(STOP_TPP) instead of finishing (LR sweeps stop at 100;

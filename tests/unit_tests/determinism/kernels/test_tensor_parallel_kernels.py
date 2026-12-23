@@ -77,6 +77,42 @@ class TestTensorParallelLayers:
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
 
+    def test_muon_split_master_weights(self):
+        """Block sizes must reach the FP32 weights used for the BF16 model's updates."""
+        from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
+        from megatron.core.optimizer.emerging_optimizers import (
+            HAVE_EMERGING_OPTIMIZERS,
+            is_emerging_optimizers_min_version,
+        )
+
+        if not HAVE_EMERGING_OPTIMIZERS or not is_emerging_optimizers_min_version("0.3.0"):
+            pytest.skip("Batched Newton-Schulz requires emerging-optimizers >= 0.3.0")
+        model = torch.nn.Module()
+        model.config = _config(
+            hidden_size=128,
+            num_attention_heads=8,
+            num_query_groups=2,
+            kv_channels=16,
+            ffn_hidden_size=448,
+            gated_linear_unit=True,
+        )
+        model.linear_qkv = torch.nn.Linear(128, 192, bias=False)
+        model.linear_fc1 = torch.nn.Linear(128, 896, bias=False)
+        model.linear_fc2 = torch.nn.Linear(448, 128, bias=False)
+        model.bfloat16().cuda()
+        for ph, gu in [(True, True), (True, False), (False, True), (False, False)]:
+            cfg = OptimizerConfig(
+                optimizer="muon", lr=1e-3, bf16=True, muon_split_qkv_per_head=ph, muon_split_gateup=gu
+            )
+            get_megatron_optimizer(cfg, [model])
+            for layer, rows in [
+                (model.linear_qkv, 16 if ph else None),
+                (model.linear_fc1, 448 if gu else None),
+                (model.linear_fc2, None),
+            ]:
+                assert layer.weight.main_param.dtype == torch.float32
+                assert getattr(layer.weight.main_param, "muon_block_rows", None) == rows
+
     @pytest.mark.parametrize("declare_boundary", [False, True])
     def test_gtp_dynamic_accumulation_replays(self, declare_boundary, monkeypatch):
         """Changing accumulation windows replay both widened GEMMs and reduced grads exactly."""

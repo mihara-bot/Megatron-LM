@@ -34,6 +34,33 @@ from tests.unit_tests.test_utilities import Utils
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
 
+@pytest.mark.parametrize("blocks,rows", [(12, 128), (2, 3584)], ids=["heads", "gate_up"])
+def test_muon_batched_split_replays(blocks, rows):
+    """R1 splits match separate NS calls, including normalization and spectral scaling."""
+    eo = pytest.importorskip("megatron.core.optimizer.emerging_optimizers")
+    if not eo.HAVE_EMERGING_OPTIMIZERS or not eo.is_emerging_optimizers_min_version("0.3.0"):
+        pytest.skip("Batched Newton-Schulz requires emerging-optimizers >= 0.3.0")
+    seeded()
+    grad = torch.randn(blocks, rows, 1024, device="cuda")
+    grad.mul_(torch.linspace(0.01, 10.0, blocks, device="cuda")[:, None, None])
+    grad = grad.flatten(0, 1)
+    weight = torch.nn.Parameter(torch.empty_like(grad))
+    weight.muon_block_rows = rows
+    opt = eo.TensorParallelMuon([weight], extra_scale_factor=0.2, fp32_matmul_prec="highest")
+    prev = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision("highest")
+        expected = torch.cat(
+            [opt.scaled_orthogonalize_fn(g, None, None) for g in grad.split(rows)]
+        )
+        actual, _ = assert_replays_bit_exact(
+            lambda g: opt.orthogonalize(weight, g), (grad,), backward=False, what="Muon split"
+        )
+        torch.testing.assert_close(actual["out"], expected, rtol=1e-3, atol=1e-4)
+    finally:
+        torch.set_float32_matmul_precision(prev)
+
+
 def _grads(num=256, seed=7):
     gen = torch.Generator().manual_seed(seed)
     sizes = torch.randint(1000, 400_000, (num,), generator=gen).tolist()

@@ -11,7 +11,7 @@
 # Environment:
 #   CONFIG   ladder/configs/<CONFIG>.sh (reads NODES, LR_GRID, TPP_MAX, BRANCH_TPPS)
 #   LRS      LRs to run (default: the config's LR_GRID)
-#   OPT      adamw (default) | muon
+#   OPT      adamw (default) | muon | muon_ph | muon_gu | muon_ph_gu
 #   HEAD, MARGIN_D, MARGIN_REVERSE, HEAD_SCALE, SFN_WEIGHT
 #            LM head + token margin (ladder/configs/head.sh), passed to every job and added to its name
 #   RESID, MHC_RECOMPUTE, MHC_FUSED
