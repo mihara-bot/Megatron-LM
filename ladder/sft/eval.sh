@@ -16,6 +16,8 @@
 #                pre-SFT reference), else <EVAL_ROOT>/<parent dir name>/<name>; plus a suffix when TASKS /
 #                NUM_SAMPLES / MAX_PROBLEMS / TEMPERATURE are set, so they never overwrite the standard results
 #   EVAL_DIR     output directory, for a single MODEL (overrides the layout above)
+#   SFT_EVAL_RESUME=1   save and reuse finished chunks across preemptions. For already queued jobs,
+#                touch "$EVAL_ROOT/.resume" before launch. An explicit 0 disables the marker.
 #   DATA_ROOT    eval data root (default /fast/users/zhuangxinlin/data)
 #   VLLM_PYTHON  python of the vLLM environment (default: python); ladder/env/setup_vllm_env.sh builds one. It runs
 #                through ladder/sft/eval/run_isolated.sh, without the submitting shell's PYTHONPATH / package libraries
@@ -45,6 +47,12 @@ if [ -n "${NUM_SAMPLES:-}" ]; then EVAL_ARGS+=(--num-samples "$NUM_SAMPLES"); SU
 if [ -n "${MAX_PROBLEMS:-}" ]; then EVAL_ARGS+=(--max-problems "$MAX_PROBLEMS"); SUFFIX+="_p${MAX_PROBLEMS}"; fi
 if [ -n "${TEMPERATURE:-}" ]; then EVAL_ARGS+=(--temperature "$TEMPERATURE"); SUFFIX+="_T${TEMPERATURE}"; fi
 if [ "${ALLOW_HF_MISMATCH:-0}" = 1 ]; then EVAL_ARGS+=(--allow-hf-version-mismatch); fi
+case "${SFT_EVAL_RESUME:-auto}" in
+    auto) if [ -f "$EVAL_ROOT/.resume" ]; then EVAL_ARGS+=(--resume); fi ;;
+    1) EVAL_ARGS+=(--resume) ;;
+    0) ;;
+    *) echo "SFT_EVAL_RESUME must be auto, 0 or 1" >&2; exit 2 ;;
+esac
 
 # Expand globs now (inside the job), drop the trailing slash, order iterations numerically.
 MODELS=()

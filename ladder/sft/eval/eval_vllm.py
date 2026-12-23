@@ -134,16 +134,18 @@ class ChunkJournal:
         header = json.dumps({"settings": settings}, sort_keys=True)
         kept = []
         if os.path.exists(path):
-            with open(path, encoding="utf-8") as f:
-                lines = f.read().split("\n")
-            if lines[0] == header:
-                for line in lines[1:]:
-                    try:
-                        record = json.loads(line)
-                    except ValueError:
-                        break   # the line a killed job was writing, and anything after it
-                    self.done[int(record["lo"])] = record["rows"]
-                    kept.append(line)
+            # A preemption may cut a multibyte token in the final line. Decode each
+            # record separately so a torn tail cannot invalidate earlier chunks.
+            with open(path, "rb") as f:
+                if f.readline().rstrip(b"\n") == header.encode("utf-8"):
+                    for raw in f:
+                        try:
+                            line = raw.decode("utf-8").rstrip("\n")
+                            record = json.loads(line)
+                        except ValueError:
+                            break
+                        self.done[int(record["lo"])] = record["rows"]
+                        kept.append(line)
         # Rewrite header + intact chunks atomically, so appends never follow a cut line.
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = path + ".tmp"

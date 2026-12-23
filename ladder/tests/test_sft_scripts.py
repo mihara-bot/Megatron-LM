@@ -259,7 +259,7 @@ def run_script(script, env):
             if k not in HEAD_VARS + ("GBS", "SFT_GBS", "SFT_LR", "PRETRAIN_TAG", "PRETRAIN_RUN", "ITERS",
                                      "TARGET", "TASKS", "NUM_SAMPLES", "MAX_PROBLEMS", "NNODES", "TOKENIZER",
                                      "MODEL", "TEMPERATURE", "EVAL_DIR", "EVAL_ROOT", "FORCE", "OUT_ROOT", "OPT", "SFT_OPT",
-                                     "SFT_MARGIN_D",
+                                     "SFT_MARGIN_D", "SFT_EVAL_RESUME",
                                      "SFT_MARGIN_REVERSE")}
     full.update({"DRY_RUN": "1", **{k: str(v) for k, v in env.items()}})
     return subprocess.run(["bash", script], cwd=REPO, env=full, capture_output=True, text=True)
@@ -423,6 +423,37 @@ def test_export_plan(tmp_path):
     lines = [l for l in out.stdout.splitlines() if l.startswith("+ ")]
     assert "HEAD=plain MARGIN_D=0 MARGIN_REVERSE=0" in lines[0]
     assert "llama3_r1_muon_lr2.8e-3_main_sft_omi2_500k_ep10_B_d0.02/hf/iter_16025 " in lines[0]
+
+
+def test_eval_resume(tmp_path):
+    env = {"MODEL": tmp_path, "EVAL_ROOT": tmp_path, "TASKS": "gsm8k math"}
+
+    def command(**options):
+        result = run_script("ladder/sft/eval.sh", {**env, **options})
+        assert result.returncode == 0, result.stderr
+        return shlex.split(result.stdout.splitlines()[-1])
+
+    original = command()
+    assert "--resume" not in original
+    assert command(SFT_EVAL_RESUME=1) == original + ["--resume"]
+    (tmp_path / ".resume").touch()
+    assert command() == original + ["--resume"]
+    assert command(SFT_EVAL_RESUME=0) == original
+    assert "--resume" not in command(EVAL_ROOT=tmp_path / "other")
+
+
+def test_chunk_resume_after_incomplete_utf8(tmp_path):
+    path = tmp_path / "partial/gsm8k.sampled.jsonl"
+    settings = {"chunk": 64, "seed": 1234}
+    rows = [{"text": "解答", "index": 0}]
+    eval_vllm.ChunkJournal(str(path), settings).add(0, rows)
+    with path.open("ab") as stream:
+        stream.write('{"lo":64,"rows":[{"text":"解'.encode("utf-8")[:-1])
+    resumed = eval_vllm.ChunkJournal(str(path), settings)
+    assert resumed.done == {0: rows}
+    resumed.add(64, [{"index": 64}])
+    assert set(eval_vllm.ChunkJournal(str(path), settings).done) == {0, 64}
+    assert not eval_vllm.ChunkJournal(str(path), dict(settings, seed=5678)).done
 
 
 def test_eval_models(tmp_path):

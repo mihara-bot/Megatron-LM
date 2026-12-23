@@ -14,8 +14,8 @@ NAME = "qwen3_r2_omi2_scaling_v1"
 LOG = Path("logs") / NAME
 SIZES = (5000, 20000, 50000, 100000, 500000)
 SEEDS = (1234, 2345, 3456)
-PAIRS = ("00", "0F", "FF", "R0", "RF")
 STAGES = {"0": ("zero", "0", "0"), "F": ("f02", "0.02", "0"), "R": ("r02", "0.02", "1")}
+PAIRS = tuple(pre + fin for pre in STAGES for fin in STAGES)
 GBS = 200  # All five sample sizes divide exactly, including 5k.
 MODULE = "python -m ladder.margin.run_omi2_scaling"
 CPU = [*qwen.CPU, "--qos=polaris_idle", "-t", "06:00:00"]
@@ -30,7 +30,7 @@ def environment():
     env.update(OUT_ROOT=str(ROOT / "ckpts" / NAME), EVAL_ROOT=str(REPO / LOG / "evals"),
                OMI_ROOT=str(ROOT / "data/sft_megatron" / NAME),
                HARP_ROOT=str(ROOT / "data/sft_megatron" / (qwen.TAG + "_qwen3/test")),
-               SFT_GBS=str(GBS), GPUS_PER_NODE="4", ENTRY="ladder/margin/r2_matrix_stage.sh",
+               SFT_GBS=str(GBS), SFT_EVAL_RESUME="1", GPUS_PER_NODE="4", ENTRY="ladder/margin/r2_matrix_stage.sh",
                HF_DATASETS_OFFLINE="1", HF_HUB_OFFLINE="1")
     return env
 
@@ -69,7 +69,7 @@ def tag(n, epochs):
 def settings(seed, n, epochs, pair):
     pre, fin = pair
     return dict(SEED=str(seed), PRETRAIN_RUN=pretrain(seed, pre), MARGIN_D=STAGES[pre][1],
-                MARGIN_REVERSE=STAGES[pre][2], SFT_MARGIN_D=STAGES[fin][1], SFT_MARGIN_REVERSE="0",
+                MARGIN_REVERSE=STAGES[pre][2], SFT_MARGIN_D=STAGES[fin][1], SFT_MARGIN_REVERSE=STAGES[fin][2],
                 SFT_TAG=tag(n, epochs), SFT_DATA_DIR=str(ROOT / "data/sft_megatron" / NAME /
                                                       str(seed) / tag(n, epochs)),
                 EXPECTED_STEP=str(n * epochs // GBS))
@@ -94,9 +94,9 @@ def jobs(seeds, repeat=False):
         for pre in STAGES:
             yield prefix + "restore-" + pre, [], dict(SEED=str(seed), PRETRAIN_RUN=pretrain(seed, pre)), [
                 *CPU, "-c4", "--mem=16G", "--wrap", qwen.wrapped(MODULE + " --restore")]
-        primary = []
+        evaluations = {}
         for n, epochs in [(n, 1) for n in SIZES] + ([(50000, 10)] if repeat else []):
-            ends = []
+            ends = evaluations[n, epochs] = []
             for pair in PAIRS:
                 key = prefix + f"{n // 1000}k-e{epochs}-" + pair
                 env = settings(seed, n, epochs, pair)
@@ -104,11 +104,13 @@ def jobs(seeds, repeat=False):
                 yield train, [data, prefix + "restore-" + pair[0]], env, qwen.SFT
                 yield "eval-" + key, [train], env, [*qwen.EVAL, "--wrap", qwen.wrapped(EVALUATE)]
                 ends.append("eval-" + key)
-            if epochs == 1:
-                primary.extend(ends)
-        for label, deps in [("main", primary)] + ([("repeat", ends + primary[-len(PAIRS):])] if repeat else []):
+        reports = {"main": [job for n in SIZES for job in evaluations[n, 1]]}
+        if repeat:
+            reports["repeat"] = evaluations[50000, 10] + evaluations[500000, 1]
+        for label, deps in reports.items():
             report = f"python -m ladder.margin.report_omi2_scaling {seed} {label}"
-            yield prefix + "report-" + label, deps, {}, [
+            # The five-arm reports may already be marked COMPLETED in the shared journal.
+            yield prefix + "report-" + label + "-3x3", deps, {}, [
                 *CPU, "-c4", "--mem=16G", "--wrap", qwen.wrapped(report)]
 
 

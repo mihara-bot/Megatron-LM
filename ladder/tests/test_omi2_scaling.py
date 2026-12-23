@@ -21,32 +21,36 @@ def test_graph_and_idle_dependencies():
         jobs[key] = (parents, env)
         if key.startswith("sft-"):
             assert parents == [env["SEED"] + "-data", env["SEED"] + "-restore-" + key[-2]]
-            path = (env["PRETRAIN_RUN"], env["SFT_TAG"], env["SFT_MARGIN_D"])
+            path = (env["PRETRAIN_RUN"], env["SFT_TAG"], env["SFT_MARGIN_D"], env["SFT_MARGIN_REVERSE"])
             assert path not in paths
             paths.add(path)
         if key.startswith("eval-"):
             assert parents == ["sft-" + key[5:]] and jobs[parents[0]][1] == env
-    assert len(paths) == 90
-    assert len(jobs["1234-report-main"][0]) == 25
-    assert len(jobs["1234-report-repeat"][0]) == 10
-    assert len(list(scale.jobs([1234]))) == 55
+    assert len(paths) == 162
+    assert len(jobs["1234-report-main-3x3"][0]) == 45
+    assert set(jobs["1234-report-repeat-3x3"][0]) == {
+        f"eval-1234-{spec}-{pair}" for spec in ("50k-e10", "500k-e1") for pair in scale.PAIRS
+    }
+    assert len(list(scale.jobs([1234]))) == 95
 
 
-@pytest.mark.parametrize("pair", scale.PAIRS)
-def test_train_dry_run(tmp_path, pair):
-    env = {**scale.environment(), **scale.settings(1234, 5000, 1, pair)}
+@pytest.mark.parametrize("pair,n,epochs", [(p, 5000, 1) for p in scale.PAIRS] + [("FR", 50000, 10)])
+def test_train_dry_run(tmp_path, pair, n, epochs):
+    env = {**scale.environment(), **scale.settings(1234, n, epochs, pair)}
     env.update(VENV="", DRY_RUN="1", OUT_ROOT=str(tmp_path), SFT_DATA_DIR=str(tmp_path))
-    (tmp_path / "stats.json").write_text(json.dumps(dict(examples=5000, epochs=1, rows_out=5000, seq_len=4096,
+    (tmp_path / "stats.json").write_text(json.dumps(dict(examples=n, epochs=epochs, rows_out=n*epochs, seq_len=4096,
                                                         pipeline=dict(examples_per_step=scale.GBS))))
     (tmp_path / "valid.parquet").touch()
     (tmp_path / "valid_stats.json").write_text('{"rows_out":2000}')
     log = subprocess.check_output(["bash", "ladder/sft/train_sft.sh"], env=env, cwd=scale.REPO, text=True)
     cmd = shlex.split(log.splitlines()[-1])
-    assert cmd[cmd.index("--train-iters") + 1] == env["EXPECTED_STEP"] == "25"
+    assert cmd[cmd.index("--train-iters") + 1] == env["EXPECTED_STEP"] == ("2500" if epochs == 10 else "25")
     assert cmd[cmd.index("--lm-head-feature-norm") + 1] == "sfn"
     assert cmd[cmd.index("--soft-feature-norm-weight") + 1] == "1e-3"
-    assert cmd[cmd.index("--token-margin") + 1] == ("0.02" if pair[1] == "F" else "0")
-    assert "--token-margin-reverse" not in cmd
+    assert cmd[cmd.index("--token-margin") + 1] == ("0" if pair[1] == "0" else "0.02")
+    assert ("--token-margin-reverse" in cmd) == (pair[1] == "R")
+    suffix = {"0": "_B_d0", "F": "_B_d0.02", "R": "_B_rev_d0.02"}[pair[1]]
+    assert cmd[cmd.index("--save") + 1].endswith(env["SFT_TAG"] + suffix + "/ckpt")
     assert cmd[cmd.index("--pretrained-checkpoint") + 1] == str(tmp_path / "runs" / env["PRETRAIN_RUN"] / "ckpt/tpp50")
     assert ("_rev_" in env["PRETRAIN_RUN"]) == (pair[0] == "R")
 
@@ -109,14 +113,17 @@ def test_nested_data_and_budget(tmp_path, monkeypatch):
 
 
 def test_paired_report(tmp_path):
-    for n in scale.SIZES:
-        data = tmp_path / "1234" / scale.tag(n, 1)
+    values = {"00": 10, "0F": 20, "0R": 15, "F0": 25, "FF": 30, "FR": 50, "R0": 40, "RF": 60, "RR": 35}
+    for n, epochs in [(n, 1) for n in scale.SIZES] + [(50000, 10)]:
+        data = tmp_path / "1234" / scale.tag(n, epochs)
         data.mkdir(parents=True)
-        (data / "stats.json").write_text(json.dumps(dict(seed=1234, examples=n, rows_out=n, epochs=1,
-                                                       supervised_tokens=2*n)))
-        for pair, score in zip(scale.PAIRS, [0.1, 0.2, 0.3, 0.4, 0.6]):
-            env = scale.settings(1234, n, 1, pair)
-            run = env["PRETRAIN_RUN"] + "_tpp50_sft_" + env["SFT_TAG"] + "_B_d" + env["SFT_MARGIN_D"]
+        (data / "stats.json").write_text(json.dumps(dict(seed=1234, examples=n, rows_out=n*epochs, epochs=epochs,
+                                                       supervised_tokens=2*n*epochs)))
+        for pair, value in values.items():
+            score = (value - (5 if epochs == 10 else 0)) / 100
+            env = scale.settings(1234, n, epochs, pair)
+            suffix = {"0": "_B_d0", "F": "_B_d0.02", "R": "_B_rev_d0.02"}[pair[1]]
+            run = env["PRETRAIN_RUN"] + "_tpp50_sft_" + env["SFT_TAG"] + suffix
             it = "iter_" + env["EXPECTED_STEP"]
             for tasks in [["gsm8k", "math"], ["harp_multi"]]:
                 dest = tmp_path / run / (it + "_" + "_".join(tasks) + "_T0.6")
@@ -130,8 +137,13 @@ def test_paired_report(tmp_path):
                                greedy=True, model=run + "/hf/" + it, metrics=metrics)
                 (dest / "summary.json").write_text(json.dumps(summary))
     scores, gaps = report.collect(tmp_path, tmp_path, 1234, False)
-    assert len(scores) == 75 and len(gaps) == 60
+    assert len(scores) == 135 and len(gaps) == 60
     assert all(row["interaction"] == 10 and row["RF_minus_0F"] == 40 for row in gaps)
+    assert all(row["interaction_FR"] == 20 and row["FR_minus_RF"] == -10 for row in gaps)
+    scores, _ = report.collect(tmp_path, tmp_path, 1234, True)
+    deltas = report.matched_deltas(scores)
+    assert len(deltas) == 27
+    assert all(r["steps"] == 2500 and r["pass@1"] == pytest.approx(5) for r in deltas)
 
 
 def test_submission_is_idle_and_idempotent(tmp_path, monkeypatch):
@@ -149,7 +161,39 @@ def test_submission_is_idle_and_idempotent(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "check_output", scheduler)
     for _ in range(2):
         scale.submit_jobs(scale.jobs([1234]), scale.environment(), tmp_path, "omisc-", retry_failed=True)
-    assert len(submitted) == 55
+    assert len(submitted) == 95
     assert "--dependency=afterok:1:2" in submitted[4]
     assert "--dependency=afterok:5" in submitted[5]
-    assert "--dependency=afterok:" + ":".join(map(str, range(6, 55, 2))) in submitted[-1]
+    assert "--dependency=afterok:" + ":".join(map(str, range(6, 95, 2))) in submitted[-1]
+
+
+def test_extend_completed_five_arm_journal(tmp_path, monkeypatch):
+    old = ["1234-data", "1234-restore-0", "1234-restore-F", "1234-restore-R"]
+    old.extend(f"{stage}-1234-{n}k-e1-{arm}" for n in (5, 20, 50, 100, 500)
+               for arm in ("00", "0F", "FF", "R0", "RF") for stage in ("sft", "eval"))
+    old.append("1234-report-main")
+    (tmp_path / "jobs.tsv").write_text("".join(f"{name}\t{i}\n" for i, name in enumerate(old, 1)))
+    submitted = {}
+
+    def scheduler(args, **kwargs):
+        if args[0] == "squeue":
+            return ""
+        if args[0] == "sacct":
+            return "".join(f"{i}|COMPLETED\n" for i in args[args.index("-j") + 1].split(","))
+        assert args[0] == "sbatch"
+        name = args[args.index("-J") + 1]
+        assert name not in submitted
+        submitted[name] = [a for a in args if a.startswith("--dependency=")]
+        return str(len(old) + len(submitted))
+
+    monkeypatch.setattr(subprocess, "check_output", scheduler)
+    for _ in range(2):
+        scale.submit_jobs(scale.jobs([1234], repeat=True), scale.environment(), tmp_path, "omisc-", retry_failed=True)
+    assert len(submitted) == 60
+    assert sum(name.startswith("omisc-sft-") for name in submitted) == 29
+    assert sum(name.startswith("omisc-eval-") for name in submitted) == 29
+    assert not any("omisc-" + name in submitted for name in old)
+    assert submitted["omisc-sft-1234-500k-e1-FR"] == []
+    for label, count in (("main", 20), ("repeat", 13)):
+        dep, = submitted[f"omisc-1234-report-{label}-3x3"]
+        assert dep.count(":") == count
