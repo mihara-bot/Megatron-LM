@@ -15,6 +15,7 @@ export POOL=${POOL:-$data/climbmix_regmix_v21_$scale}
 export OUT_ROOT=${OUT_ROOT:-$base/ckpts/mix_v21}
 export VALID_SETS="$POOL/valid_sets.tsv" OPT=muon MODE=stable
 export JOBS=${JOBS:-8}
+export V21_OSS=${V21_OSS:-1} SAVE_KEEP=starts
 unset PHASE_PLAN FORK_CKPT MIX_TASK MIX_TASKS REGMIX_V21_PLAN VALID_DATA VALID_NAMES
 unset INIT_SEED STOP_TPP EVAL_ONLY EVAL_STEP MHC_PROBE_OUT EXTRA_ARGS
 list=$POOL/v21_${scale}_${stages//,/_}.jsonl
@@ -23,6 +24,9 @@ args=(--pool "$POOL" --scale "$scale" --stage "$stages" --design "${DESIGN:-data
 case ${1:-plan} in
     plan) "${cli[@]}" design "${args[@]}" ;;
     stage)
+        if [ "$V21_OSS" = 1 ]; then
+            (set +x; source "$HOME/.config/polaris/s3.env"; python data_mixing/regmix_v21_archive.py probe)
+        fi
         if [ -z "${SOURCE:-}" ]; then
             source "$HOME/.config/polaris/s3.env"
             SOURCE=s3://$POLARIS_S3_BUCKET/${POLARIS_S3_USER_PREFIX%/}/megatron_data/llama3/climbmix_pool

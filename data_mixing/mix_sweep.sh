@@ -83,6 +83,12 @@ sys.exit(0 if v is None or v.get("passed") is True else 1)' "$hf/export_meta.jso
     fi
 }
 
+v21_archive() (
+    set +x
+    source "$HOME/.config/polaris/s3.env" || exit 1
+    python data_mixing/regmix_v21_archive.py "$@"
+)
+
 train_line() {   # train the run on line $1 of the list; 0 = finished, 3 = preempted (saved, not at its end), else failed
     eval "$(sed -n "$1p" "$MIX_LIST" | python -c '
 import json, shlex, sys
@@ -106,6 +112,12 @@ for k, v in {"RUN": "mix_" + r["name"], "LR": r["lr"], "SEED": r["seed"], "MIX_G
         fi
     fi
     if [ -f "$dir/DONE" ]; then echo "$RUN is done"; return 0; fi
+    if [ -n "$V21_ID" ]; then
+        python -c 'import os, sys
+s = os.statvfs(sys.argv[1])
+if s.f_bavail * s.f_frsize < 100_000_000_000 or (s.f_files and s.f_favail < 20000):
+    sys.exit("Insufficient free space or inodes for a new RegMix run")' "$dir" || return 4
+    fi
     echo "$(date '+%F %T') $RUN -> logs/$RUN.out"
     export EXTRA_ARGS="--start-eval-at-iter 1000000000 ${EXTRA_ARGS:-}"   # only the evaluation after training
     # train.sh also exits 0 when a preempted run has saved and stopped, so "done" means the last iteration was saved.
@@ -153,10 +165,16 @@ for k, v in {"RUN": "mix_" + r["name"], "LR": r["lr"], "SEED": r["seed"], "MIX_G
         fi
     fi
     keep_final "$dir" "$end" >> "logs/$RUN.out" 2>&1 || return 1
+    if [ -n "$V21_ID" ] && [ "${V21_OSS:-0}" = 1 ]; then
+        v21_archive publish --run "$dir" --plan "$REGMIX_V21_PLAN" --log "logs/$RUN.out" || return 4
+    fi
     local forks
     forks=$(python data_mixing/mix_list.py forks "$MIX_LIST" "${RUN#mix_}") || return 1
     if [ -n "$forks" ]; then keep_only "$dir/ckpt/main" "$switch" || return 1; else rm -rf "$dir/ckpt"; fi
-    touch "$dir/DONE"
+    touch "$dir/DONE" || return 1
+    if [ -n "$V21_ID" ] && [ "${V21_OSS:-0}" = 1 ]; then
+        v21_archive release --run "$dir" || return 4
+    fi
     if [ -n "$FORK" ]; then release_parent "$FORK"; fi
 }
 
@@ -190,6 +208,7 @@ for i in $LINES; do
     j=$((j + 1))
     rc=0; (set +e; train_line $((i + 1))) || rc=$?
     if [ "$rc" = 3 ]; then echo "preempted; the requeued job continues here"; exit 0; fi
+    if [ "$rc" = 4 ]; then echo "storage check failed; stopping this chain" >&2; exit 4; fi
     if [ "$rc" != 0 ]; then echo "run on line $((i + 1)) FAILED ($rc), see its log"; FAILED=1; fi
 done
 exit $FAILED

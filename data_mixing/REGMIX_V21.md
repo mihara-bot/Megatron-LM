@@ -40,6 +40,12 @@ bash data_mixing/regmix_v21.sh submit
 - `OUT_ROOT` 默认位于 `/fast/users/zhuangxinlin/ckpts/mix_v21`。每个实验的 `runs/mix_<name>/` 保存计划标识、HF 权重、下游评分和完成标志。训练日志为 `logs/mix_<name>.out`。同一配方名和种子绑定一个计划，换配额需更名。
 - 使用 v1 完整 `val_all`、八个主题各约 2M token 的验证子集以及二十个 v1 聚类验证集。完整 `all` 与部分历史扫描使用的 2M 子集有差异。按同一池的 M1 做对照，另报二十类按冻结 M1 权重汇总的损失。
 
+## OSS 与共享盘
+
+通过 `regmix_v21.sh` 启动时默认开启 `V21_OSS=1`。CPU 建池前在个人 OSS 前缀写入并读回库存清单。每组评测完成后，把 HF 权重、TensorBoard、命令、日志、评分、计划和文档索引上传至 `mine/experiments/regmix_v21/<run>/<plan-id>/<generation>/`。逐文件读回校验 SHA-256，最后写入 `_VERIFIED.json`。本地 `runs/<run>/oss.json` 记录地址和散列，恢复 HF 模型时可用 `polaris-data get` 递归取回对应的 `hf/`。
+
+训练时的共享池和可恢复断点继续放在 `/fast`。采用 `SAVE_KEEP=starts`，成功归档后按原训练流程释放 Megatron 断点，保留本地日志、评分、完成标记和共享池。仅在归档回读成功且本地内容未变时释放该组 HF、TensorBoard 和可重建的数据缓存。归档失败会停止当前作业链，保留本地副本。每个新实验开始前检查 100 GB 和 20,000 个可用 inode 的余量。设置 `V21_OSS=0` 可保留本地导出并跳过 OSS 归档。
+
 ## 收集和回归
 
 `collect` 只收集 DONE 且末步验证完整的结果，打印未完成实验。确认 64 项齐全后再做正式拟合。依赖历史数据的特征从仓库内的 65M 扫描结果重建。历史结果只提供预测特征。按配方分五折，同一配方的不同种子、同一对组内交换均留在同折。按各目标的交叉验证 RMSE 在主题、增加重复率、增加组内偏差、再增加历史预测四类岭回归中选取。M1 加权损失没有历史标签。选模分数仅用于筛选，需独立训练验证。
