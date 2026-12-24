@@ -71,3 +71,24 @@ python -m ladder.DAHC.dense.report "$HOME/runs/dahc_dense_probe_v1" \
 ```bash
 python -m pytest ladder/tests/test_dense_probe.py -q -p no:cacheprovider -o addopts=""
 ```
+
+## Veit 反向探针
+
+前向压缩估计写入后少保留一个流间差异方向的代价。反向实验在原模型上测量计算分支参与输入梯度的程度。两者使用同一 checkpoint 和同一批验证块的交集。下面的命令默认只预览，把 `--dry-run` 改为 `--submit` 才会占用 Idle 资源。
+
+```bash
+bash ladder/DAHC/dense/submit.sh --dry-run --veit smoke
+bash ladder/DAHC/dense/submit.sh --dry-run --veit pilot
+bash ladder/DAHC/dense/submit.sh --dry-run --veit full
+```
+
+每个反向任务读取对应的前向目录。正式提交时，如果前向尚未完成，脚本会给反向作业添加同名对应前向任务的 afterok 依赖。没有唯一的在队前向任务且没有完成结果时会报错。smoke 只检查第一个短块，前向没有逐层扫描，因此不产生相关系数。pilot 和 full 默认取前 16 个 4096-token 块。每块独立建图，参数冻结，仅对输入嵌入输出求导。运行前核对权重、配置、模型代码和样本哈希。每完成一个块就保存结果，支持抢占后恢复。
+
+### 定义与解读
+
+- 依次给注意力和 MLP 编号，Llama3 共 S=40 处，Qwen3 共 S=56 处。保持前向数值不变，局部反传拆成两项。捷径只包含固定 H_res 的直接流传输，分支包含注意力或 MLP，以及 H_pre、H_post、H_res 随输入变化的全部导数。
+- g 为平均下一 token 损失对输入嵌入输出的梯度。只在 s 处保留捷径得到 g_skip,s。令 d_s=g−g_skip,s。逐块累加内积后计算 share=⟨d_s,g⟩/‖g‖² 和 norm=‖d_s‖/‖g‖。投影路径长度 P=Σ share，参与重心 C=Σ(s·share)/P，跨深度比较用 C/(S−1)。投影可为负，P 接近零时重心不稳定。all、first、rest 分别使用全部、块首和其余输入位置的梯度，首位置未必是文档开头。repeat 是同一图重复反传相对误差，skip 与 skip_norm 是纯捷径投影和相对范数。
+- 对 k=0…S，每块每个长度默认随机选一次 k 个子层只走分支，其余只走捷径。将平均梯度范数乘以组合数 C(S,k)，再沿 k 归一化得到 mass。该分布忽略方向抵消。先看 max_draw_fraction，少量样本主导时需要增加抽样。可用 `python -m ladder.DAHC.dense.veit --forward <run>/<tag> --blocks 32 --draws 4 --out <新目录>` 复测。设 `--draws 0` 仅计算投影参与度。
+- 同层注意力和 MLP 的 share 相加，和同一批块上的逐层 PCA、Read 压缩 ΔNLL 分别计算 Spearman 相关。高参与度与高压缩代价同时出现，才支持进一步检查该层的流宽需求。相关性不证明增加流数会带来训练收益。检查 max_nll_difference 以排查单块有梯度前向与原批量推理的数值差异。
+
+默认结果在前向目录的 `veit/` 下。上面的汇总命令会自动识别已完成的反向实验，并额外写出 `veit.csv`、`veit_sites.csv`、`veit_layers.csv` 和 `veit_paths.csv`。CPU 回归测试见 `ladder/tests/test_dense_veit.py`。

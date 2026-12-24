@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+import hashlib
 import itertools
 import json
 import math
@@ -56,6 +57,75 @@ def compare(pred, truth):
     )
 
 
+def collect_veit(folder, base, tables):
+    directory = folder / "veit"
+    if not (directory / "results.json").exists():
+        return
+    spec = read(directory / "manifest.json")
+    result = read(directory / "results.json")
+    identity = hashlib.sha256((folder / "manifest.json").read_bytes()).hexdigest()
+    if spec["forward_manifest"] != identity or result["blocks"] != spec["blocks"]:
+        raise ValueError(f"Unpaired Veit results in {directory}")
+    meta = dict(base, blocks=result["blocks"], draws=spec["draws"], path_seed=spec["seed"])
+    paired = result["forward"]
+    for group in ("all", "first", "rest"):
+        stats = result[group]
+        if stats is None:
+            continue
+        tables["veit"].append(
+            dict(
+                **meta,
+                positions=group,
+                **{k: v for k, v in stats.items() if k not in ("length", "share", "norm")},
+                projected_length=stats["length"],
+                first_energy_fraction=result["first_energy_fraction"],
+                max_nll_difference=result["max_abs_baseline_difference"],
+                path_mean_length=(
+                    result["paths"]["mean_length"] if group == "all" and result["paths"] else None
+                ),
+                **{
+                    f"rho_{m}": paired.get(m, {}).get("spearman") if group == "all" else None
+                    for m in ("pca", "read")
+                },
+            )
+        )
+        for s, share in enumerate(stats["share"]):
+            tables["veit_sites"].append(
+                dict(
+                    **meta,
+                    positions=group,
+                    site=s,
+                    layer=s // 2,
+                    branch="mlp" if s % 2 else "attn",
+                    share=share,
+                    norm=stats["norm"][s],
+                )
+            )
+    for i, share in enumerate(result["layer_share"]):
+        delta = {m: v["layer_delta"][i] for m, v in paired.items()}
+        tables["veit_layers"].append(
+            dict(
+                **meta,
+                layer=i,
+                share=share,
+                pca_delta=delta.get("pca"),
+                read_delta=delta.get("read"),
+            )
+        )
+    paths = result["paths"]
+    if paths:
+        for k, mass in enumerate(paths["mass"]):
+            tables["veit_paths"].append(
+                dict(
+                    **meta,
+                    k=k,
+                    mass=mass,
+                    mean_norm=paths["mean_norm"][k],
+                    max_draw_fraction=paths["max_draw_fraction"][k],
+                )
+            )
+
+
 def collect(root, summary=None):
     truth = defaultdict(dict)
     if summary:
@@ -82,6 +152,7 @@ def collect(root, summary=None):
             k: meta[k] for k in ("family", "tpp", "init_seed", "width", "depth", "length", "seed")
         }
         base["blocks"] = len(meta["blocks"]["heldout"]["offsets"])
+        collect_veit(folder, base, tables)
         results = read(path)
         if set(results) != set(meta["plan"]):
             raise ValueError(f"Incomplete results {folder}")
