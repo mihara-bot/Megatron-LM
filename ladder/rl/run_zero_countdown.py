@@ -21,6 +21,7 @@ from ladder.rl.zero_countdown import (
     SAMPLES,
     STEPS,
     TEMPERATURES,
+    ablation,
     checkpoints,
     pretrain_key,
     reverse_settings,
@@ -119,6 +120,11 @@ def main(argv=None):
         action="store_true",
         help="Run the three Reverse experiments (implies --long, defaults to 4000 steps)",
     )
+    parser.add_argument(
+        "--reward-ablation",
+        choices=("ab", "abcd"),
+        help="500-step signed vs binary comparison. AB uses d0, ABCD adds r002 after AB.",
+    )
     parser.add_argument("--steps", type=int, choices=(500, 2000, 4000))
     parser.add_argument("--seed", type=int, default=1234, help="Shared GRPO seed (default 1234)")
     parser.add_argument("--qos", default="polaris_std_zhuangxinlin")
@@ -129,18 +135,29 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not 0 < args.seed < 2**31:
         parser.error("Use a positive 31-bit seed")
+    phase = args.reward_ablation
+    if phase:
+        if args.long or args.reverse or args.design or args.steps not in (None, EPOCH_STEPS):
+            parser.error("--reward-ablation fixes both rewards and 500 steps; omit other modes")
+        args.steps = EPOCH_STEPS
     args.long = args.long or args.reverse
     args.steps = args.steps or (4000 if args.reverse else STEPS[-1])
     args.design = args.design or ("contrastive" if args.long else "v1")
     if args.reverse and args.design != "contrastive":
         parser.error("--reverse requires --design contrastive")
     arms = REVERSE_ARMS if args.reverse else LONG_ARMS if args.long else ARMS
-    try:
-        schedule = checkpoints(args.design, args.steps, long_run=args.long)
-    except ValueError as error:
-        parser.error(str(error))
+    if phase:
+        arms = ("d0",) if phase == "ab" else ("d0", "r002")
+        schedule = ablation.STEPS
+    else:
+        try:
+            schedule = checkpoints(args.design, args.steps, long_run=args.long)
+        except ValueError as error:
+            parser.error(str(error))
     if args.name is None:
-        if args.reverse:
+        if phase:
+            args.name = "reward-ablation-500"
+        elif args.reverse:
             args.name = f"reverse-{args.steps}"
         elif args.long:
             args.name = f"{args.design}-long-{args.steps}"
@@ -153,17 +170,21 @@ def main(argv=None):
     out_root, data_root = args.out_root.resolve(), args.data_root.resolve()
     study = LOGS / args.name
     runs = out_root / "rlvr/zero_countdown" / args.name
-    graph = list(
-        jobs(
-            out_root,
-            args.qos,
-            args.design,
-            args.steps,
-            long_run=args.long,
-            seed=args.seed,
-            reverse=args.reverse,
+    if phase:
+        graph = list(ablation.jobs(out_root, args.qos, phase, args.seed))
+        print(f"{study}  {phase.upper()}  seed={args.seed}  T={FIXED_T}  steps={schedule}")
+    else:
+        graph = list(
+            jobs(
+                out_root,
+                args.qos,
+                args.design,
+                args.steps,
+                long_run=args.long,
+                seed=args.seed,
+                reverse=args.reverse,
+            )
         )
-    )
     if args.long:
         print(f"{study}  seed={args.seed}  test + balanced at steps {schedule}")
     if args.reverse:
@@ -206,6 +227,14 @@ def main(argv=None):
         settings["balanced"] = study_settings(arms, out_root, runs, data_root, schedule)
     if args.reverse:
         settings.update(reverse=reverse_settings(), temperatures=[0.5, FIXED_T])
+    if phase:
+        # Both launch phases use one immutable study so extending AB reuses its job journal.
+        settings.update(
+            arms={a: pretrain_key(a) for a in ("d0", "r002")},
+            reward_ablation=ablation.ARMS,
+            temperatures=[FIXED_T],
+            seed=args.seed,
+        )
     if manifest.exists():
         if json.loads(manifest.read_text()) != settings:
             parser.error("Study inputs changed. Choose a new --name")

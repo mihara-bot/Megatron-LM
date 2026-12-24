@@ -126,8 +126,8 @@ def question(draw, base, anchor, doc):
     return stats
 
 
-def contrasts(docs, vectors, base, current, step):
-    for a, b in PAIRS:
+def contrasts(docs, vectors, base, current, step, pairs=PAIRS):
+    for a, b in pairs:
         if a not in vectors or b not in vectors:
             continue
         for key in vectors[a][0]:
@@ -181,7 +181,7 @@ def aggregate(rows):
     return metrics
 
 
-def comparison(docs, data, temps, output, steps=STEPS):
+def comparison(docs, data, temps, output, steps=STEPS, *, pairs=PAIRS):
     by_question, summary, diffs, pools = [], [], [], []
     modes = ("fixed",) if set(temps.values()) == {FIXED_T} else ("fixed", "train")
     for mode in modes:
@@ -227,7 +227,7 @@ def comparison(docs, data, temps, output, steps=STEPS):
                 for n in (0, 1, 2):
                     rows = [r for d, r in zip(docs, vectors[arm]) if n in (0, d["num_solutions"])]
                     summary.append(dict(**label, classes=n, **aggregate(rows)))
-            for row in contrasts(docs, vectors, base, current, step):
+            for row in contrasts(docs, vectors, base, current, step, pairs):
                 diffs.append(dict(mode=mode, step=step, **row))
     for name, rows in (
         ("questions", by_question),

@@ -151,6 +151,21 @@ def prepare_long(data, exclusions, schedule, study):
         (native / "study.json").write_text(json.dumps(config, indent=2))
 
 
+def export_model(run, step):
+    env = os.environ
+    model = run / "hf" / f"iter_{step}"
+    if not all((model / n).is_file() for n in ("model.safetensors", "export_meta.json")):
+        export = dict(
+            env,
+            ITER=str(step),
+            CKPT=str(run / "ckpt"),
+            OUT=str(model),
+            MASTER_PORT=str(20000 + int(env["SLURM_JOB_ID"]) % 20000),
+        )
+        subprocess.run(["bash", "ladder/export/export_hf.sh"], env=export, check=True)
+    return model
+
+
 def main(stage):
     env = os.environ
     design = env.get("CD_DESIGN", "v1")
@@ -240,18 +255,7 @@ def main(stage):
     if spec and spec.three_numbers:
         diagnostic.load_test(native / "data")
     for step in steps:
-        model = base
-        if step:
-            model = run / "hf" / f"iter_{step}"
-            if not all((model / n).is_file() for n in ("model.safetensors", "export_meta.json")):
-                export = dict(
-                    env,
-                    ITER=str(step),
-                    CKPT=str(run / "ckpt"),
-                    OUT=str(model),
-                    MASTER_PORT=str(20000 + int(env["SLURM_JOB_ID"]) % 20000),
-                )
-                subprocess.run(["bash", "ladder/export/export_hf.sh"], env=export, check=True)
+        model = export_model(run, step) if step else base
         for t in dict.fromkeys((FIXED_T, temperature)):
             eval_data = data if t == FIXED_T else train_data
             evaluate(eval_data, model, run / "test" / f"s{step}" / f"T{t}", t, step)

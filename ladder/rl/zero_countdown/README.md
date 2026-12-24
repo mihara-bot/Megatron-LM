@@ -4,6 +4,54 @@ Measure whether the pretraining margin affects how often GRPO reproduces a known
 expression or discovers a new one. Compare Llama3 R2 SFN d0, Forward 0.02/0.05 and Reverse
 0.02/0.05 at TPP50 step 27,500. All arms train directly from pretraining with RL margin 0.
 
+## Matched 500-step reward ablation
+
+From the repository root, preview the Standard pair or the complete experiment.
+
+```bash
+python -m ladder.rl.run_zero_countdown --reward-ablation ab
+python -m ladder.rl.run_zero_countdown --reward-ablation abcd
+```
+
+Append `--submit` to launch. The full graph waits for the AB report to succeed
+before starting the Reverse pair. For manual review, submit AB alone, then extend
+the same study with `--reward-ablation abcd --submit --retry-failed`. Keep the
+same name, seed and paths. The job journal reuses completed stages.
+
+| Arm | Pretraining | Training reward | Paired target |
+|---|---|---|---:|
+| A | Standard | contrastive | −1 |
+| B | Standard | paired | 0 |
+| C | Reverse 0.02 | contrastive | −1 |
+| D | Reverse 0.02 | paired | 0 |
+
+A strict hit earns 1. All other misses earn 0. There is no partial reward,
+resampling of homogeneous groups or change to GRPO margin. The study writes
+both designs from one ordered training split and runs a four-step smoke test for
+each reward. All four arms use the original prompt, T=0.7, top-p=1, GRPO seed
+1234 by default, 16 prompts × 8 answers per step and 4 training GPUs per arm.
+Each arm generates 64,000 training answers. Training saves and retains every
+50 steps so steps 100, 250 and 500 are available for export. Plan storage for
+ten training checkpoints and three HF exports per arm.
+
+Each starting checkpoint gets one shared step-zero evaluation. All evaluations
+use 512 problems × 64 draws plus greedy, with the same seed across arms at
+each checkpoint. Under logs/zero_countdown/reward-ablation-500, results-ab
+contains the Standard comparison and results contains the full comparison.
+
+- In paired.csv use classes=0. B−A and D−C measure the effect of removing
+  the negative reward. C−A and D−B compare pretraining at fixed reward.
+  Metrics include net1, both_targets64 and other_pass64. Differences are
+  fractions. Multiply by 100 for percentage points.
+- In signal.csv each row is cumulative through step 100, 250 or 500.
+  mixed_no_hit counts mixed-reward groups without any correct sample.
+  zero_positive_share and other_positive_share measure fractions of positive
+  answer-level advantage on zero-reward answers and on correct solutions
+  beyond sum and multiply-add, respectively. Blank means no positive mass.
+  These fractions describe group normalization before token weighting.
+- The AB and ABCD discovery anchors use the participating bases. Compare
+  discovery gains within a single report. Training records are in train_visits.csv.
+
 ## Reverse experiments
 
 From the Megatron-LM root in the Polaris environment, preview the three jobs and their

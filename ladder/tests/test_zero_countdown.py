@@ -20,6 +20,7 @@ from ladder.rl.zero_countdown import (
     REVERSE_ARMS,
     STEPS,
     TEMPERATURES,
+    ablation,
     calibration,
     checkpoints,
     data,
@@ -288,6 +289,45 @@ def test_baseline_resampling_and_paired_support(tmp_path):
             if r["metric"] == "pass16_gain" and r["step"] == "500" and r["classes"] == "0"
         }
     assert gains == {("f005", "d0"): 0.5, ("r005", "d0"): 0, ("f005", "r005"): 0.5}
+
+
+def test_ablation_trace_advantage_shares(tmp_path):
+    # The same one correct, one swapped and fourteen other answers are scored both ways.
+    docs = problems()
+    for design in ("contrastive", "paired"):
+        trace = []
+        for i, doc in enumerate(docs):
+            for j in range(8):
+                solution = docs[0]["classes"][0] if i == j == 0 else None
+                swapped = i == 1 and j == 0
+                reward = int(solution is not None) - int(swapped and design == "contrastive")
+                trace.append([i, doc["id"], solution, True, "stop", swapped, reward])
+        (tmp_path / "trace-1.jsonl").write_text("".join(json.dumps(r) + "\n" for r in trace))
+        rows = list(report.visits(docs, tmp_path, design))
+        result = ablation.signal(rows, design)
+        assert result["swap_hits"] == result["hits"] == 1
+        assert result["mixed_no_hit"] == int(design == "contrastive")
+        assert result["zero_positive_share"] == pytest.approx(0.5 if design == "contrastive" else 0)
+        assert result["other_positive_share"] == 0
+        if design == "paired":
+            assert ablation.signal(rows[1:], design)["zero_positive_share"] is None
+
+
+def test_ablation_rejects_wrong_reward_and_shuffled_pairs(tmp_path):
+    train = problems() * 4000
+    base = dict(train=train, validation=problems(), design="paired")
+    (tmp_path / "data.json").write_text(json.dumps(base))
+    path = ablation.pool(tmp_path, "contrastive")
+    path.write_text(json.dumps(base))
+    with pytest.raises(ValueError, match="Mismatched reward"):
+        ablation.get_pool(tmp_path, "contrastive")
+    base["design"] = "contrastive"
+    path.write_text(json.dumps(base))
+    assert ablation.get_pool(tmp_path, "contrastive") == train
+    train.reverse()
+    path.write_text(json.dumps(base))
+    with pytest.raises(ValueError, match="training order"):
+        ablation.get_pool(tmp_path, "contrastive")
 
 
 def test_long_run_keeps_and_scores_every_epoch(tmp_path, monkeypatch):
