@@ -139,7 +139,7 @@ def check(pool, name, identity, tokens, seed):
     return info
 
 
-def collect(pool, runs, scale, logs, root):
+def collect(pool, runs, scale, logs, root, ab_logs=None):
     tokens, end, _ = SCALES[scale]
     meta, _ = read_pool(pool, tokens)
     metrics = []
@@ -151,7 +151,8 @@ def collect(pool, runs, scale, logs, root):
             continue
         identity = plan_identity(run, pool, meta)
         info = check(pool, name, identity, tokens, run["seed"])
-        logrun, losses, actual_dir = objective.parse_log(str(logs / f"mix_{name}.out"))
+        log_dir = ab_logs if ab_logs and run["stage"] in ("A", "B") else logs
+        logrun, losses, actual_dir = objective.parse_log(str(log_dir / f"mix_{name}.out"))
         if (
             not logrun
             or Path(actual_dir).resolve() != directory.resolve()
@@ -196,6 +197,7 @@ def main():
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--output", type=Path)
     p.add_argument("--logs", type=Path, default=Path("logs"))
+    p.add_argument("--ab-logs", type=Path, help="A/B logs if C runs in another checkout")
     p.add_argument("--root", type=Path)
     p.add_argument("--name")
     p.add_argument("--seed", type=int)
@@ -236,7 +238,8 @@ def main():
     else:
         if not args.root or not args.output:
             p.error("collect needs --root and --output")
-        write_json(args.output.resolve(), collect(pool, runs, args.scale, args.logs, args.root))
+        metrics = collect(pool, runs, args.scale, args.logs, args.root, args.ab_logs)
+        write_json(args.output.resolve(), metrics)
 
 
 if __name__ == "__main__":

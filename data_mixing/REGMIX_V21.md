@@ -4,13 +4,13 @@ v2.1 只调整聚类配比。沿用 Llama 3 tokenizer、EOS 和 v1 验证集。�
 
 ## 实验和数据
 
-[64 次实验](configs/sweeps/regmix_v21.csv) 的 1–20 列是含重复部分的每类目标 token 数。每行合计 200,000,000,000，逐类覆盖 [v1 训练边界](configs/climbmix_v1_m1_reference.json)。[库存快照](configs/regmix_v21.json) 来自 Polaris Llama 3 分词池，旧版合计 49,912,659,686 token。除 M1 外，每类最多两遍，总重复量不超过 M1 的约 22.93B。
+[96 次实验](configs/sweeps/regmix_v21.csv) 的 1–20 列是含重复部分的每类目标 token 数。每行合计 200,000,000,000，逐类覆盖 [v1 训练边界](configs/climbmix_v1_m1_reference.json)。[库存快照](configs/regmix_v21.json) 来自 Polaris Llama 3 分词池，旧版合计 49,912,659,686 token。除 M1 外，每类最多两遍，总重复量不超过 M1 的约 22.93B。
 
 | 阶段 | 实验 | 目的 |
 |---|---|---|
 | A | 8 个参照，8 个 M1 近邻，8 个低重复，8 个单遍 | 初筛全局配比 |
 | B | 8 个参照换种子，12 对组内交换 | 检查训练波动和组内差异 |
-| C | 根据实测结果另选 32 个候选 | 验证回归预测，按需运行 |
+| C | 16 个 M1 近邻和 16 个变化更大的配比 | 用种子 1234 验证回归预测 |
 
 A、B 共 56 个独立配比。`cap125` 表示按 M1 权重分配并将每类上限设为 1.25 遍，直到预算用完。`power070` 按实际库存的 0.70 次幂分配。B 的每对实验匹配八主题权重和 200B 总重复量，重复可能落在不同聚类。比较时使用实际读取量。
 
@@ -50,18 +50,35 @@ bash data_mixing/regmix_v21.sh submit
 
 `collect` 只收集 DONE 且末步验证完整的结果，打印未完成实验。确认 64 项齐全后再做正式拟合。依赖历史数据的特征从仓库内的 65M 扫描结果重建。历史结果只提供预测特征。按配方分五折，同一配方的不同种子、同一对组内交换均留在同折。按各目标的交叉验证 RMSE 在主题、增加重复率、增加组内偏差、再增加历史预测四类岭回归中选取。M1 加权损失没有历史标签。选模分数仅用于筛选，需独立训练验证。
 
+### 复现 C 的配比
+
+A/B 实测的折外 Spearman 相关系数为全量损失 0.874、八主题平均损失 0.857、M1 加权损失 0.548、Choice9 0.044。C 分别按前三项提名 16、8、8 组，继续记录 Choice9。只保留预测全量损失相对预测 M1 上升不超过一个交叉验证 RMSE（约 0.00337）的配比。预测最好的全量损失降幅约 0.00251，也小于该误差，需实测确认。
+
+搜索在 M1 总变差距离不超过 8% 和超过 8% 至 20% 两个范围各评估 10,000 个可行配比，各选 16 个。每个入围配比与 A/B 和其他入围者的总变差距离至少为 2.5%。近邻中留出 4 个名额限制重复率不超过 10%。所有限制按 200B 配额计算，分析实测结果时使用文档取整后的实际读取量。
+
 ```bash
-export STAGES=A,B
+source /fast/users/zhuangxinlin/envs/megatron/bin/activate
 export POOL=/fast/users/zhuangxinlin/megatron_data/llama3/climbmix_regmix_v21_proxy
-bash data_mixing/regmix_v21.sh collect
-python data_mixing/regmix_v21_fit.py "$POOL/v21_proxy_A_B.json" --out "$POOL/search"
-export DESIGN="$POOL/search/search.csv" STAGES=C
-bash data_mixing/regmix_v21.sh prepare
-bash data_mixing/regmix_v21.sh preview
+export AB_LOGS=/fast/users/zhuangxinlin/Megatron-LM-v21-a7c416cab/logs
+STAGES=A,B bash data_mixing/regmix_v21.sh collect
+bash data_mixing/regmix_v21.sh fit-c
 ```
 
-`predictions.json` 保存各模型的分折汇总和候选相对预测 M1 的差值。候选在约束内按全量损失、M1 加权损失、八主题平均损失及 Choice9 轮流提名，并与已训练配比保持至少 2.5% 的总变差距离。用不同 `DESIGN` 跑 C 后，如需合并收集，先把 A/B/C 的 CSV 按同一表头合并并设 `STAGES=A,B,C`。
+`fit-c` 检查 A/B 的实验身份、评测和完整性，在 `$POOL/search_c` 保存 `predictions.json` 和 `search.csv`，并与仓库中的 C 逐行比较。本地可通过 `AB_RESULTS` 和 `SEARCH_DIR` 指定输入 JSON 与输出目录。复现不修改仓库配方表。
+
+### 只运行 C
+
+复用 A/B 的共享池，跳过建池步骤。默认使用 `polaris_std_shared_scaling_ladder`，8 个单卡作业各训练 4 组。提交前脚本验证计划并探测 OSS 读写。预览只打印提交命令。
+
+```bash
+export STAGES=C SCALE=proxy JOBS=8 V21_OSS=1
+bash data_mixing/regmix_v21.sh prepare
+bash data_mixing/regmix_v21.sh preview
+bash data_mixing/regmix_v21.sh submit
+```
+
+训练完成后，在 C 的工作目录保留上述 `AB_LOGS`，执行 `STAGES=A,B,C bash data_mixing/regmix_v21.sh collect`。C 从当前目录的 `logs` 读取，A/B 从原工作目录读取。对比时先匹配种子 1234。
 
 R1 和 R2 使用单独的入围配方 CSV，列结构同首轮。切换前取消 `POOL` 覆盖并重新建池。`SCALE=r1` 使用 4 GPU、7,000 步、LR 0.0034。`SCALE=r2` 使用 8 GPU、11,000 步、LR 0.0021。两者均等比模拟 200B 消耗。相同规模各配方共享训练库存和验证集。
 
-本地 CPU 检查需要 NumPy 和 PyArrow，运行 `python data_mixing/tests/test_regmix_v21.py`。
+本地 CPU 检查需要 NumPy 和 PyArrow，运行 `python -m unittest discover -s data_mixing/tests -p 'test_regmix_v21*.py'`。

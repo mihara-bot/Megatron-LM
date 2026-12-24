@@ -16,6 +16,9 @@ export OUT_ROOT=${OUT_ROOT:-$base/ckpts/mix_v21}
 export VALID_SETS="$POOL/valid_sets.tsv" OPT=muon MODE=stable
 export JOBS=${JOBS:-8}
 export V21_OSS=${V21_OSS:-1} SAVE_KEEP=starts
+if [ "$scale" = proxy ] && [ "$stages" = C ]; then
+    export QOS=${QOS:-polaris_std_shared_scaling_ladder}
+fi
 unset PHASE_PLAN FORK_CKPT MIX_TASK MIX_TASKS REGMIX_V21_PLAN VALID_DATA VALID_NAMES
 unset INIT_SEED STOP_TPP EVAL_ONLY EVAL_STEP MHC_PROBE_OUT EXTRA_ARGS
 list=$POOL/v21_${scale}_${stages//,/_}.jsonl
@@ -37,10 +40,26 @@ case ${1:-plan} in
         "${cli[@]}" prepare "${args[@]}" --output "$list" ;;
     prepare) "${cli[@]}" prepare "${args[@]}" --output "$list" ;;
     preview|submit)
+        if [[ ",$stages," == *,C,* && "$stages" != C ]]; then
+            echo "Use STAGES=C for the follow-up sweep. Combine A,B,C only for analysis." >&2
+            exit 1
+        fi
         "${cli[@]}" verify "${args[@]}" --output "$list"
-        if [ "$1" = preview ]; then export DRY_RUN=1; fi
+        if [ "$1" = preview ]; then
+            export DRY_RUN=1
+        elif [ "$stages" = C ] && [ "$V21_OSS" = 1 ] && [ "${DRY_RUN:-0}" != 1 ]; then
+            (set +x; source "$HOME/.config/polaris/s3.env"; python data_mixing/regmix_v21_archive.py probe)
+        fi
         bash data_mixing/mix_sweep.sh "$list" ;;
     collect)
-        "${cli[@]}" collect "${args[@]}" --root "$OUT_ROOT" --output "${RESULTS:-${list%.jsonl}.json}" ;;
-    *) echo "choose plan, stage, prepare, preview, submit or collect" >&2; exit 1 ;;
+        "${cli[@]}" collect "${args[@]}" --root "$OUT_ROOT" --ab-logs "${AB_LOGS:-logs}" \
+            --output "${RESULTS:-${list%.jsonl}.json}" ;;
+    fit-c)
+        search=${SEARCH_DIR:-$POOL/search_c}
+        python data_mixing/regmix_v21_fit.py "${AB_RESULTS:-$POOL/v21_proxy_A_B.json}" \
+            --stage-c --out "$search"
+        awk -F, 'NR == 1 || $1 == "C"' data_mixing/configs/sweeps/regmix_v21.csv \
+            | diff -u - "$search/search.csv"
+        echo "Reproduced the frozen Stage C design." ;;
+    *) echo "choose plan, stage, prepare, preview, submit, collect or fit-c" >&2; exit 1 ;;
 esac

@@ -108,7 +108,7 @@ class TestV21(unittest.TestCase):
                         for j, k in enumerate(names)
                     )
                 )
-                result = v.collect(dest, [run], "proxy", base, base)[0]
+                result = v.collect(dest, [run], "proxy", base / "new", base, ab_logs=base)[0]
                 self.assertEqual(result["all"], 0.0)
                 self.assertAlmostEqual(result["group"], 4.5)
                 self.assertAlmostEqual(
@@ -191,17 +191,21 @@ class TestV21(unittest.TestCase):
             with self.assertRaises(ValueError):
                 v.check(root, run["name"], ident, budget, run["seed"])
 
-    def test_grouped_fit(self):
+    def regression_rows(self):
         rows = list(v.experiments(v.DESIGN, ["A", "B"], "proxy"))
-        folds = fit.folds(rows)
-        np.testing.assert_array_equal(folds[:8], folds[-8:])
-        np.testing.assert_array_equal(folds[32:56:2], folds[33:56:2])
         for r in rows:
             r["actual"] = {i: n / v.BUDGET for i, n in r["quotas"].items()}
             r["repeat"] = v.replay(r["quotas"]) / v.BUDGET
             r["bench_items"] = "test"
             for metric in fit.TARGETS:
                 r[metric] = 3.0 + r["actual"]["6"] + r["repeat"]
+        return rows
+
+    def test_grouped_fit(self):
+        rows = self.regression_rows()
+        folds = fit.folds(rows)
+        np.testing.assert_array_equal(folds[:8], folds[-8:])
+        np.testing.assert_array_equal(folds[32:56:2], folds[33:56:2])
         result = fit.propose(rows, 512, 8)
         self.assertLess(result["cv"]["all"]["selected"]["rmse"], 0.02)
         with tempfile.TemporaryDirectory() as d:
@@ -214,6 +218,34 @@ class TestV21(unittest.TestCase):
                         dict(stage="C", recipe=item["recipe"], seed=1234, **item["quotas"])
                     )
             self.assertEqual(len(list(v.experiments(path, ["C"], "proxy"))), 8)
+
+    def test_stage_c_requires_matched_ab(self):
+        rows = self.regression_rows()
+        with self.assertRaisesRegex(ValueError, "full A/B"):
+            fit.propose(rows[:-1], 20000, 32, stage_c=True)
+        rows[0]["seed"] += 1
+        with self.assertRaisesRegex(ValueError, "unexpected A/B"):
+            fit.propose(rows, 20000, 32, stage_c=True)
+
+    def test_stage_c_selection(self):
+        rows = self.regression_rows()
+        result = fit.propose(rows, 20000, 32, stage_c=True)
+        self.assertEqual(result["searched"], 20000)
+        picks = result["candidates"]
+        self.assertEqual(len(picks), 32)
+        self.assertEqual(sum(r["tv_m1"] <= 0.08 for r in picks), 16)
+        self.assertGreaterEqual(sum(r["repeat"] <= 0.10 for r in picks[:16]), 4)
+        prior = [r["quotas"] for r in rows]
+        for r in picks:
+            delta = r["predicted_delta"]
+            self.assertIn("choice9", delta)
+            self.assertLessEqual(delta["all"], result["cv"]["all"]["selected"]["rmse"])
+            q = r["quotas"]
+            self.assertEqual(sum(q.values()), v.BUDGET)
+            for other in prior:
+                tv = sum(abs(q[i] - other[i]) for i in v.IDS) / (2 * v.BUDGET)
+                self.assertGreaterEqual(tv, 0.025)
+            prior.append(q)
 
 
 if __name__ == "__main__":
