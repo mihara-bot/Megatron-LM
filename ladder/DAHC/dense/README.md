@@ -1,0 +1,73 @@
+# Llama3 / Qwen3 R2 冻结模型的深度探针
+
+目标是检验在均匀宽度模型中压缩流间差异造成的损失，能否预测从头训练的 DA 布局排序。分别测量 mHC-4 的 4→3 和 mHC-3 的 3→2。模型保持原宽度、原读写门和原权重，减少的是写入后可保留的状态维数。实验不能直接估计改变网络宽度后的训练收益或加速比。
+
+## 运行顺序
+
+从 Megatron-LM 仓库根目录运行。只读已校验的本地 HF 权重，使用当前仓库的 LadderMHCForCausalLM，不执行导出目录的 Python 代码。无需重新导出或恢复 Megatron 优化器。以下命令只打印调度计划。
+
+```bash
+bash ladder/DAHC/dense/submit.sh --dry-run smoke
+bash ladder/DAHC/dense/submit.sh --dry-run pilot
+bash ladder/DAHC/dense/submit.sh --dry-run full
+```
+
+在 Polaris 目标工作树确认版本后，将对应命令的 `--dry-run` 改为 `--submit`。每个作业使用一张 polaris_idle GPU，支持抢占重排。三个阶段独立调用，不会自动接续。建议依次确认结果再扩大范围。
+
+| 模式 | 范围 | 检查目标 |
+|---|---|---|
+| smoke | 两架构 mHC-4，TPP100，2+2 个 256-token 块 | 检查模型、数据、校准选层、布局打分与落盘。单独存入 smoke 子目录，不用于结论 |
+| pilot | 两架构 mHC-4，TPP100 | Llama3 的 20 层、16 个连续窗口及 Qwen3 的 28 层、22 个连续窗口，另有全网布局 |
+| full | 两架构 × mHC-3/4 × TPP20/50/100 | 共 12 个 checkpoint，复用 pilot 结果，已在队列或已有 results.json 的作业会跳过 |
+
+默认使用 `$HOME/envs/megatron/bin/python`，可用 `PROBE_PYTHON` 覆盖。结果在 `$HOME/runs/dahc_dense_probe_v1/<run>/<tag>/`。可通过 `PROBE_ROOT` 指定新的实验根目录。更换参数、代码或权重后使用新目录，避免已完成的作业被跳过。重复执行时检查 manifest，按层恢复校准选层，按干预条件恢复留出打分。每个文件写完后原子替换，只有全部条件完成才写 results.json。
+
+需要其他设置时，可在已分配 GPU 的环境内直接调用。传入的数据参数是 Megatron 索引前缀，省略 .bin / .idx。以下例子额外测量单个子层。
+
+```bash
+export CONFIG=llama3_r2
+source ladder/launch/job_env.sh
+python -m ladder.DAHC.dense.run --family llama3 --width 4 --tpp 100 \
+    --train "$TRAIN_DATA" --valid "$VALID_DATA" --out "$HOME/runs/dahc_points" \
+    --phases point,layer,window,layout --penalty 0
+```
+
+支持 `--init-seed 5678` 选择同名 _is5678 导出，前提是对应导出已完成。使用 `--phases stats` 可只算校准统计和原模型留出损失。默认每卡 batch 2，可传 `--batch 1`。CPU 小模型调试使用 `--device cpu`。
+
+## 数据与对照
+
+- 正式默认从 train_merged 抽取 32 个校准块，从 val_all/val 抽取 64 个留出块。每块连续 4097 个 token，前 4096 个位置预测下一 token。按原始文件顺序打包，保留跨文档预测。没有复用训练 dataloader 的 shuffle，绝对 NLL 不应与训练日志逐位对齐。
+- 抽样种子为 2401，块内顺序固定，块间不重叠。同系列各条件、宽度和预算用相同偏移。校准和留出禁止同文件或相同完整块。保存块偏移和 SHA-256，不保存文本。两套 tokenizer 不保证样本一一对应，只在同一模型内计算配对差。
+- 实验用验证集与校准集分开。本项目此前已查看过该验证集的训练指标，因此仍需要独立评测验证新布局。不得用留出损失调选层惩罚后再将其称为独立复验。
+- 以未干预模型为基线，逐块计算干预 NLL 减去基线 NLL（nat/token），正值表示压缩损害预测。固定块长使序列均值等于 token 加权均值。以块为单位做 1,000 次配对 bootstrap，报告 2.5% 和 97.5% 分位数。这只反映评估块抽样波动，不覆盖初始化、校准集或多重选择的不确定性。
+
+## 干预与可解释性
+
+每层有两个写入点。第 i 层的注意力和 MLP 分别为 2i 和 2i+1，均从 0 编号。观察 H_pre、H_post、H_res 的实际读写映射，在写入完成后采样状态 X。复用 Blueprint 的 q、dynamic_rms 与差异能量公式，注意此处 Gram 取自写入后。记录逐 token 流间余弦的均值，完整 Gram 归一化特征值熵的指数作为有效秩，另保留差异空间谱。
+
+- PCA 使用训练校准样本的平均 XXᵀ/C。Read 使用逐 token 归一化后再平均的读门 r 和平均传输 H。令 U 为最终均值读出向量的外积，从最后一个写入点的 B=U 开始，逆序计算 B[s−1]=r[s]r[s]ᵀ+H[s]B[s]H[s]ᵀ。H 的行是来源，列是去向。visible_energy 为去均值 Gram 与 B 的内积，只描述线性读出代理，未包含后续非线性分支的适应。
+- 两种方法都只在零和空间内拟合，保留均值和最大的 n−2 个差异特征方向，丢掉最弱的一个方向。投影用 FP32，回写为原激活类型。最后一次写入紧接流均值读出，投影不会改变理论输出，故跳过此处的重复舍入。末层注意力仍可干预。接近退化的谱会使方向不稳定，应同时检查两种方法。
+- point 只编辑一个子层，layer 同时编辑该层两个写入点，window 编辑长度为层数四分之一的连续区间（默认步长 1）。这些局部实验中其余位置保持全宽。window 表示该窗口被压缩。
+- layout 则表示指定位置保留全宽、其余位置压缩。flat 全部压缩，Front、Middle、Back 保留第一、第三、第四个四分区，Spread 保留层号模 4 等于 1 的层。只将 mHC-4 的 3.25 状态结果与实际 3.25 流 DA 训练配对。mHC-3 的 2.25 状态结果单列。
+- Guided 在训练校准块上再次前向，计算压缩每层导致的 NLL 差 c[i]。动态规划选恰好 L/4 个全宽层，最大化所选 c[i] 之和减去 λ 乘内部宽度切换次数。脚本默认 mHC-4 启用，λ 为 0，等价于按边际代价选层。可通过 PENALTY 设置非负值，单位为每次切换的 nat/token。该近似忽略层间交互。两种方向分别选层，冻结布局后才在留出块评测，不能据此声称从头训练一定有效。
+
+## 汇总
+
+将结果根目录取回本地后运行。训练对照表来自本地 DA-mHC 跨架构报告，省略 --summary 可独立汇总冻结实验。
+
+```bash
+python -m ladder.DAHC.dense.report "$HOME/runs/dahc_dense_probe_v1" \
+    --summary logs/DA-mHC/cross_arch_20261224/data/summary.csv \
+    --out logs/DA-mHC/dense_probe_v1
+```
+
+- sites.csv 为逐子层诊断，effects.csv 为干预相对原始模型的损失差和配对区间。
+- layouts.csv 的 gain_vs_flat 为全部压缩损失减去该布局损失，越大越好。pairs.csv 为四种人工布局的六个配对差，guided.csv 对照校准选层与各人工布局，差值均为左侧减右侧。
+- ranking.csv 仅在提供匹配的已训练 3.25 流基线时生成。对四种布局的冻结 NLL 与实训验证损失取 Spearman 相关，平分使用平均名次。只有四种布局，应结合逐对差值及方向看待。不能用极小的基线损失差作归一化分母。
+- manifest.json 记录程序、模型、样本哈希和实验条件，calibration.json 包含投影矩阵，selection.json 记录每层代价和选中的全宽层。各条件 JSON 保留逐块 NLL。不同实验根目录分开汇总。
+
+本地可在有 PyTorch、NumPy、Transformers 5、safetensors 和 pytest 的环境运行小模型 CPU 测试。
+
+```bash
+python -m pytest ladder/tests/test_dense_probe.py -q -p no:cacheprovider -o addopts=""
+```

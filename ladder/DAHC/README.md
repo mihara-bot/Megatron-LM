@@ -7,6 +7,9 @@ analysis, Round 10 in `logs/Hres_analysis`), first checked on Llama3-R2 and Qwen
 or does a quarter of the layers at 4 streams (3 elsewhere) recover mHC-4, and does it matter which
 quarter?
 
+See the [frozen dense probe](dense/README.md) for post-write interventions on the uniform R2 exports,
+including matched windows, layout comparisons and calibration-only width selection.
+
 ## Arms
 
 All arms train from scratch with the Pre-Norm baseline's config, LR 2e-3, Muon, WSD schedule, seed and

@@ -98,6 +98,9 @@ class LadderHyperConnection(nn.Module):
         h_res = sinkhorn(h[..., 2 * n :].unflatten(-1, (n, n)), self.sinkhorn_iterations, self.sinkhorn_eps)
         if not self.maps_in_fp32:
             h_pre, h_post, h_res = (t.to(x.dtype) for t in (h_pre, h_post, h_res))
+        # Optional observers for ladder/DAHC/dense. Never part of the state dict.
+        if getattr(self, "_probe_read", None) is not None:
+            self._probe_read(h_pre, h_post, h_res)
         streams = x.unflatten(-1, (n, self.hidden_size)).float()
         branch_input = (streams * h_pre.float().unsqueeze(-1)).sum(dim=-2).to(x.dtype)
         return branch_input, (h_post, h_res)
@@ -108,7 +111,10 @@ class LadderHyperConnection(nn.Module):
         streams = residual.unflatten(-1, (self.n, self.hidden_size)).float()
         mixed = torch.einsum("...ij,...ic->...jc", h_res.float(), streams)
         out = mixed + h_post.float().unsqueeze(-1) * branch_output.float().unsqueeze(-2)
-        return out.flatten(-2).to(residual.dtype)
+        result = out.flatten(-2).to(residual.dtype)
+        if getattr(self, "_probe_write", None) is not None:
+            return self._probe_write(result)
+        return result
 
     def forward(self, x: torch.Tensor):
         return self.read(x)
