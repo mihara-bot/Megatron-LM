@@ -72,6 +72,7 @@ source "ladder/configs/opt/${OPT}.sh"
 source ladder/configs/head.sh
 if [ -n "${MHC_PROBE_OUT:-}" ]; then MHC_FUSED=${MHC_FUSED:-0}; fi   # the fused read does not return H_pre
 source ladder/configs/hc.sh
+configure_hc4_training
 if [ -n "${MHC_PROBE_OUT:-}" ]; then
     if [[ "$RESID" == ihc* ]]; then echo "MHC_PROBE_OUT needs H_res and cannot probe iHC" >&2; exit 1; fi
     if [ "${EVAL_ONLY:-0}" != 1 ] || [ "$RESID" = prenorm ] || [ "$MHC_FUSED" != 0 ]; then
@@ -167,6 +168,7 @@ print_plan() {
     echo "== $CONFIG + $OPT${HEAD_TAG}${HC_TAG}: N_eff $N_EFF, $TOK_PER_ITER tokens/iter, warmup $WARMUP_ITERS, LR $LR"
     echo "   LM head: ${HEAD_ARGS[*]:-plain}"
     echo "   residual: ${HC_ARGS[*]:-pre-norm}"
+    if (( ${#HC4_ENV[@]} )); then echo "   HC4: ${HC4_ENV[*]}"; fi
     echo "   save every $SAVE_INTERVAL (stable run keeps multiples of $RETAIN), validate every $EVAL_INTERVAL, branch ends on multiples of $Q"
     printf "   %-8s %10s %10s %12s %8s\n" target decay_from end tokens TPP
     for t in $BRANCH_TPPS $TPP_MAX; do

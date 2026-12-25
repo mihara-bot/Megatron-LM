@@ -41,12 +41,39 @@ share the same checkpoint keys.
 
 ## Four-stream tuning on Hopper
 
-Set the environment variables before starting Python, on every rank. Use
-`RESID=ihc4` or `RESID=mhc4` and `MHC_FUSED=1`. For a baseline set all five
-switches to zero. The switches do not change checkpoint keys. Use distinct
-run directories for comparisons because these flags do not change the Ladder run name.
+For fused training with `MHC_RECOMPUTE=0`, `ladder/train.sh` exports the following
+defaults on every node. Each row applies at the listed microbatch size (MBS)
+and sequence length 4096. All unlisted switches are off.
 
-| Switch | Default | Effect |
+| Config | MBS | Global batch | `RESID=ihc4` | `RESID=mhc4` |
+|---|---:|---:|---|---|
+| Llama3 and Qwen3 R1/R2 | 8 | 256 | P0 | P0 + P2 |
+| Llama3 R3 | 12 | 384 | P0 + P1 + P4 | P0 + P1 + P4 |
+| Qwen3 R3 | 4 | 384 | P0 | P0 + P2 |
+
+On 4 H200s, Llama3 R3 ran out of memory with P0 alone. Both variants completed
+25 steps with P0 + P1 + P4. Qwen3 R3 fit without reconstruction and ran faster
+that way. P2 improved the Llama3 R2 mHC training run and the kernel benchmarks
+for the other shapes. Its end-to-end benefit on the other rungs is unverified.
+
+To preview a single Polaris idle job from the repository root, run
+
+```bash
+CONFIG=llama3_r3 RESID=ihc4 DRY_RUN=1 bash ladder/launch/hc4_idle.sh
+CONFIG=qwen3_r2 RESID=mhc4 DRY_RUN=1 bash ladder/launch/hc4_idle.sh
+```
+
+Remove `DRY_RUN=1` to submit with the Megatron environment active. The launcher
+requests four GPUs on one node and defaults to Muon, LR `2e-3`, seed 1234 and
+`OUT_ROOT=$HOME/ckpts/hc4`. It keeps the full Ladder schedule and optimizer
+checkpoints. Resubmit the same run to resume if it reaches the Slurm time limit.
+
+Set individual switches in the environment to override the table. For a fused
+baseline set all five to zero. Check the `HC4` line in the launch plan. Use a
+distinct `RUN` for comparisons because the switches do not change the run name
+or checkpoint keys. Direct Python launches use the defaults below.
+
+| Switch | Python default | Effect |
 |---|---|---|
 | `HC4_P0` | 1 | Tune the BF16 column backward for the five shapes below. iHC uses IEEE FP32 dots. mHC keeps its existing projection precision. |
 | `HC4_P1` | 0 | Fuse attention write-back with the MLP read projection inside a dense GPT layer. The MLP-to-next-layer boundary stays separate. |
@@ -70,10 +97,3 @@ no residual replay, no CPU offload and no CUDA graphs. For mHC it also requires
 the Triton fused read. P2–P4 are experimental. Different reduction orders may
 change gradients. Compare step time, peak allocation and numerical parity
 before enabling these options for a long run.
-
-For a launch preview with the usual Ladder data and output environment, run
-
-```bash
-CONFIG=llama3_r2 RESID=ihc4 MHC_FUSED=1 MHC_RECOMPUTE=0 HC4_P1=1 HC4_P3=1 \
-    RUN=llama3_r2_ihc4_p013 DRY_RUN=1 bash ladder/train.sh
-```

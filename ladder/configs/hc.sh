@@ -10,8 +10,8 @@
 #   MHC_RECOMPUTE  1: recompute mHC activations (--recompute-modules mhc), for when MBS does not fit
 #   MHC_FUSED      1 (default for mHC): --use-fused-mhc, the Triton kernels for every width (2026-12-17,
 #                     llama3_r2 on 4 H200: mHC-4 3.5 s/iter fused vs 5.6 s native, Pre-Norm 2.5 s);
-#                     0: the native torch.compile path. The fused path holds more activation memory:
-#                     qwen3_r2 needs MBS=4 (ladder/chains/dahc_r2.sh sets it).
+#                     0: the native PyTorch path.
+#   HC4_P0..HC4_P4  Override individual four-stream training defaults below (0 or 1).
 #
 # Initialization and transition variants (ladder/DAHC/README.md, "Blueprints and learned transitions"):
 #   MHC_TRANSITIONS       fixed (default) | learned: DA-mHC width transitions as learned mean-preserving maps
@@ -91,3 +91,30 @@ if [ "$RESID" != prenorm ]; then
 elif [ "$MHC_RECOMPUTE${MHC_FUSED:-0}" != 00 ]; then
     echo "MHC_RECOMPUTE / MHC_FUSED need an mHC RESID" >&2; exit 1
 fi
+
+# Called only by train.sh, after the model config has resolved MBS. Keep the
+# environment of sweep, chain and export drivers clean between different runs.
+configure_hc4_training() {
+    HC4_ENV=()
+    [[ $RESID == ihc4 || $RESID == mhc4 ]] || return 0
+    [[ $MHC_FUSED == 1 && $MHC_RECOMPUTE == 0 && ${EVAL_ONLY:-0} != 1 ]] || return 0
+
+    local reconstruct=0 sinkhorn=0
+    case "$CONFIG:$MBS" in
+        # Both variants needed activation reconstruction at MBS 12 on H200.
+        llama3_r3:12) reconstruct=1 ;;
+        llama3_r[12]:8|qwen3_r[12]:8|qwen3_r3:4)
+            if [[ $RESID == mhc4 ]]; then sinkhorn=1; fi ;;
+        *) return 0 ;;
+    esac
+    HC4_ENV=(HC4_P0="${HC4_P0:-1}" HC4_P1="${HC4_P1:-$reconstruct}"
+             HC4_P2="${HC4_P2:-$sinkhorn}" HC4_P3="${HC4_P3:-0}" HC4_P4="${HC4_P4:-$reconstruct}")
+    local setting
+    for setting in "${HC4_ENV[@]}"; do
+        case "${setting#*=}" in
+            0|1) ;;
+            *) echo "Expected 0 or 1 for $setting" >&2; exit 1 ;;
+        esac
+    done
+    export "${HC4_ENV[@]}"
+}
