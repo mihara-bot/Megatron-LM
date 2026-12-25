@@ -186,6 +186,15 @@ SCHED_ARGS=(
     --lr-wsd-decay-style minus_sqrt
 )
 PRETRAIN=(pretrain_gpt.py)
+if [ -n "${MARGIN_DATA:-}" ]; then
+    if [[ $CONFIG != qwen3_r2 || $RUN != *"_${MARGIN_DATA}" ||
+          -n "${REGMIX_V21_PLAN:-}${PHASE_PLAN:-}${FORK_CKPT:-}${MHC_PROBE_OUT:-}" ||
+          ! ( ( $MODE = stable && ${STOP_TPP:-} = 50 ) || ( $MODE = branch && ${TPP:-} = 50 ) ) ]]; then
+        echo "MARGIN_DATA requires its own Qwen3 R2 TPP50 run (ladder/margin/run_pretrain_data.py)" >&2
+        exit 1
+    fi
+    PRETRAIN=(-m ladder.margin.pretrain_data)
+fi
 if [ -n "${REGMIX_V21_PLAN:-}" ]; then
     if [ "$MODE" != stable ] || [ -n "${PHASE_PLAN:-}${FORK_CKPT:-}${MHC_PROBE_OUT:-}${STOP_TPP:-}" ]; then
         echo "RegMix v2.1 requires a full static run" >&2; exit 1
