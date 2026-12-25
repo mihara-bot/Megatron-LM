@@ -60,7 +60,9 @@ def _offload_interface(enabled, value, tag):
     return _NormContext(value)
 
 
-def _make_layer(stages="both", *, layer_type=None, cuda_graph_impl="none", **submodule_overrides):
+def _make_layer(
+    stages="both", *, layer_type=None, cuda_graph_impl="none", variant="mhc", **submodule_overrides
+):
     layer_type = layer_type or HyperConnectionTransformerLayer
     is_mhc = issubclass(layer_type, HyperConnectionTransformerLayer)
     is_wide = issubclass(layer_type, WideResidualTransformerLayer)
@@ -70,6 +72,7 @@ def _make_layer(stages="both", *, layer_type=None, cuda_graph_impl="none", **sub
         num_attention_heads=2,
         use_cpu_initialization=True,
         enable_mhc_connections=is_mhc,
+        mhc_connection_variant=variant,
         wide_residual=WideResidualConfig(num_streams=4) if is_wide else None,
         mhc_num_residual_streams=4,
         mhc_sinkhorn_iterations=3,
@@ -518,10 +521,13 @@ def _assert_mhc_replay_matches_eager(actual, expected):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Output-discard replay needs CUDA")
 @pytest.mark.parametrize("stages", ["attention", "mlp", "both"])
+@pytest.mark.parametrize("variant", ["mhc", "ihc"])
 @torch.compiler.set_stance("force_eager")
-def test_optional_stages_replay_matches_eager_at_a_block_boundary(stages, gpu_model_parallel):
-    eager = _make_layer(stages)
-    replay = _make_layer(stages)
+def test_optional_stages_replay_matches_eager_at_a_block_boundary(
+    stages, gpu_model_parallel, variant
+):
+    eager = _make_layer(stages, variant=variant)
+    replay = _make_layer(stages, variant=variant)
     replay.load_state_dict(eager.state_dict(), strict=True)
     context = ResidualStreamRecomputeContext(CheckpointWithoutOutputManager(), is_block_end=True)
     context.manager.is_last_layer_in_recompute_block = False

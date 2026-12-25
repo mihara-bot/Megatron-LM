@@ -884,6 +884,12 @@ def test_fit_leaves_out_rung_variants(tmp_path):
 # ---- residual connection: Pre-Norm / mHC / DA-mHC (ladder/configs/hc.sh) --------------------------
 HC_CASES = [
     ({}, [], ""),
+    ({"RESID": "ihc4"},
+     ["--enable-mhc-connections", "--mhc-num-residual-streams", "4", "--mhc-connection-variant", "ihc",
+      "--use-fused-mhc"], "_ihc4"),
+    ({"RESID": "ihc3", "MHC_FUSED": "0", "MHC_RECOMPUTE": "1"},
+     ["--enable-mhc-connections", "--mhc-num-residual-streams", "3", "--mhc-connection-variant", "ihc",
+      "--recompute-granularity", "selective", "--recompute-modules", "mhc"], "_ihc3"),
     ({"RESID": "mhc4"},
      ["--enable-mhc-connections", "--mhc-num-residual-streams", "4", "--use-fused-mhc"], "_mhc4"),
     ({"RESID": "mhc3", "MHC_FUSED": "0"},
@@ -902,7 +908,7 @@ HC_CASES = [
       f"spread{offset}", "--use-fused-mhc"], f"_da_spread{offset}")
     for offset in (0, 4, 8, 12)
 ]
-HC_FLAGS = ("--enable-mhc-connections", "--mhc-num-residual-streams", "--mhc-depth-layout",
+HC_FLAGS = ("--mhc-connection-variant", "--enable-mhc-connections", "--mhc-num-residual-streams", "--mhc-depth-layout",
             "--recompute-granularity", "--recompute-modules", "--use-fused-mhc")
 
 
@@ -938,6 +944,9 @@ def test_train_resid_args_and_run_name(tmp_path, config, env, flags, tag):
 
 
 @pytest.mark.parametrize("env", [
+    {"RESID": "ihc1"},
+    {"RESID": "ihc4", "MHC_BLUEPRINT": "/tmp/example.json", "MHC_BLUEPRINT_TAG": "test"},
+    {"RESID": "ihc4", "EVAL_ONLY": "1", "MHC_PROBE_OUT": "/tmp/probe"},
     {"RESID": "da_sideways"},
     {"RESID": "da_spread6"},
     {"RESID": "mhc"},

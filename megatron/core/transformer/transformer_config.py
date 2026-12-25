@@ -1461,7 +1461,16 @@ class TransformerConfig(ModelParallelConfig):
     # Hyper-Connection Configuration
     ####################
     enable_mhc_connections: bool = False
-    """Enable mHC residual connections."""
+    """Enable hyper-connections using mhc_connection_variant."""
+
+    mhc_connection_variant: Literal["mhc", "ihc"] = "mhc"
+    """Use Sinkhorn stream mixing (mhc) or identity transport with Hy4 gates (ihc)."""
+
+    hc_magnitude: float = 2.0
+    """Multiplier on the iHC sigmoid write gate."""
+
+    mhc_epsilon: float = 1e-6
+    """Additive iHC gate epsilon. RMS normalization uses layernorm_epsilon."""
 
     mhc_num_residual_streams: int = 4
     """Number of residual streams (n in paper); the peak width for a non-uniform
@@ -1515,8 +1524,8 @@ class TransformerConfig(ModelParallelConfig):
     """Keep mHC coefficients and stream mixing in FP32 until the output cast."""
 
     mhc_learned_output_contract: bool = True
-    """Contract residual streams to the ordinary hidden width using token-dependent gating;
-    otherwise average the streams."""
+    """Use token-dependent exit gates for iHC, Hybrid and MTP. Otherwise average streams.
+    Standard GPT mHC always uses the existing mean contraction."""
 
     use_fused_mhc: bool = False
     """Use fused kernels for mHC operations when supported.
@@ -3497,6 +3506,21 @@ class TransformerConfig(ModelParallelConfig):
                 "recompute_modules with selective recompute to reduce activation memory."
             )
 
+        if self.mhc_connection_variant not in ("mhc", "ihc"):
+            raise ValueError("mhc_connection_variant must be 'mhc' or 'ihc'.")
+        if self.mhc_connection_variant == "ihc":
+            if not self.enable_mhc_connections:
+                raise ValueError("iHC requires enable_mhc_connections=True.")
+            if self.mhc_num_residual_streams < 2:
+                raise ValueError("iHC requires at least two residual streams.")
+            if not math.isfinite(self.hc_magnitude) or self.hc_magnitude <= 0:
+                raise ValueError("iHC requires a finite positive hc_magnitude.")
+            if not math.isfinite(self.mhc_epsilon) or self.mhc_epsilon < 0:
+                raise ValueError("iHC requires a finite non-negative mhc_epsilon.")
+            if self.mhc_depth_layout != "uniform" or self.mhc_blueprint_path is not None:
+                raise ValueError("iHC requires uniform streams and does not use mHC blueprints.")
+            if self.mhc_fused_backend == "cutile":
+                raise ValueError("iHC supports auto, native or triton backends.")
         if self.use_fused_mhc and not self.enable_mhc_connections:
             raise ValueError("use_fused_mhc requires enable_mhc_connections=True.")
         if self.use_fused_mhc and (self.mhc_norm_eps_inside_sqrt or self.mhc_keep_mappings_in_fp32):

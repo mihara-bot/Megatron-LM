@@ -43,9 +43,10 @@ from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.cuda_graphs import annotate_first_last_layer
 from megatron.core.transformer.hyper_connection import (
     HyperConnectionModule,
-    learned_output_contract,
+    build_hc_head_params,
+    hc_head_contract,
 )
-from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
+from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.residual_recompute import (
     build_recompute_block_end_plan,
     build_recompute_layer_managers,
@@ -425,18 +426,13 @@ class HybridStack(MegatronModule):
                 eps=self.config.layernorm_epsilon,
             )
 
-        if self.config.enable_mhc_connections and self.post_process and not self.is_mtp_layer:
-            hc_mult = self.config.mhc_num_residual_streams
-            hc_dim = self.config.hidden_size * hc_mult
-            if self.config.mhc_learned_output_contract:
-                self.hc_head_fn = mark_keep_in_fp32(nn.Parameter(torch.randn(hc_mult, hc_dim)))
-                self.hc_head_base = mark_keep_in_fp32(nn.Parameter(torch.zeros(hc_mult)))
-                self.hc_head_scale = mark_keep_in_fp32(nn.Parameter(torch.ones(1)))
-                nn.init.xavier_uniform_(self.hc_head_fn)
-                if self.config.sequence_parallel:
-                    setattr(self.hc_head_fn, 'sequence_parallel', True)
-                    setattr(self.hc_head_base, 'sequence_parallel', True)
-                    setattr(self.hc_head_scale, 'sequence_parallel', True)
+        if (
+            self.config.enable_mhc_connections
+            and self.post_process
+            and not self.is_mtp_layer
+            and self.config.mhc_learned_output_contract
+        ):
+            build_hc_head_params(self, self.config)
 
         self._execution_layer_indices = list(range(len(self.layers)))
         if self.config.moe_shortcut_connection:
@@ -936,14 +932,7 @@ class HybridStack(MegatronModule):
             if (self.config.mtp_num_layers or 0) > 0:
                 mhc_multistream = hidden_states
             if self.config.mhc_learned_output_contract:
-                hidden_states = learned_output_contract(
-                    hidden_states,
-                    self.hc_head_fn,
-                    self.hc_head_base,
-                    self.hc_head_scale,
-                    self.config.mhc_num_residual_streams,
-                    self.config.layernorm_epsilon,
-                )
+                hidden_states = hc_head_contract(self, hidden_states, self.config)
             else:
                 n = self.config.mhc_num_residual_streams
                 hidden_states = (

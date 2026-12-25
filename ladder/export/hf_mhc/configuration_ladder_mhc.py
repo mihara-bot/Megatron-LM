@@ -17,6 +17,8 @@ class LadderMHCConfig(LlamaConfig):
     mhc_layer_widths: residual streams of each layer (n; DA-mHC varies it per layer). The block expands the
         embedding to the first layer's width, a layer whose width differs from the previous one resizes the
         residual at its attention entry, and the block contracts the last width by the stream mean.
+    mhc_connection_variant: ihc uses identity transport, hc_magnitude for writes and mhc_epsilon
+        for gates. ihc_learned_exit selects its gated output contraction.
     mhc_sinkhorn_iterations / mhc_sinkhorn_eps: Sinkhorn-Knopp projection of H_res.
     mhc_norm_eps: h = alpha * (x W^T) / (rms(x) + eps) + bias.
     mhc_compute_h_eps: h_pre = sigmoid(h_pre) + eps.
@@ -28,6 +30,10 @@ class LadderMHCConfig(LlamaConfig):
     model_type = "ladder_mhc"
 
     mhc_layer_widths: list[int] | None = None
+    mhc_connection_variant: str = "mhc"
+    hc_magnitude: float = 2.0
+    mhc_epsilon: float = 1e-6
+    ihc_learned_exit: bool = False
     mhc_sinkhorn_iterations: int = 20
     mhc_sinkhorn_eps: float = 1e-6
     mhc_norm_eps: float = 1e-6

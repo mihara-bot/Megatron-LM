@@ -38,7 +38,7 @@ def model_parallel():
     torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = tf32
 
 
-def _build(n, layout, qk_layernorm):
+def _build(n, layout, qk_layernorm, variant):
     from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
     from megatron.core.models.gpt.gpt_model import GPTModel
     from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
@@ -65,6 +65,7 @@ def _build(n, layout, qk_layernorm):
         enable_mhc_connections=True,
         mhc_num_residual_streams=n,
         mhc_depth_layout=layout,
+        mhc_connection_variant=variant,
         mhc_sinkhorn_iterations=7,
     )
     spec = with_hyper_connections(get_gpt_layer_with_transformer_engine_spec(qk_layernorm=qk_layernorm))
@@ -100,19 +101,24 @@ def _spec(model, qk_layernorm):
         num_layers=LAYERS, hidden_size=64, num_attention_heads=4, num_query_groups=2, head_dim=16,
         ffn_hidden_size=128, vocab_size=VOCAB, norm_eps=1e-5, rope_theta=10000.0, max_position_embeddings=SEQ,
         qk_layernorm=qk_layernorm, mhc_widths=widths, mhc_sinkhorn_iterations=7,
+        mhc_connection_variant=model.config.mhc_connection_variant,
+        ihc_learned_exit=model.config.mhc_connection_variant == "ihc",
     )
 
 
 @needs_cuda
-@pytest.mark.parametrize("n,layout,widths", [(4, "uniform", (4, 4, 4, 4)), (3, "uniform", (3, 3, 3, 3)),
-                                             (4, "middle", (3, 3, 4, 3)), (4, "front", (4, 3, 3, 3))])
+@pytest.mark.parametrize("n,layout,widths,variant", [
+    (4, "uniform", (4, 4, 4, 4), "mhc"), (3, "uniform", (3, 3, 3, 3), "mhc"),
+    (4, "middle", (3, 3, 4, 3), "mhc"), (4, "front", (4, 3, 3, 3), "mhc"),
+    (4, "uniform", (4, 4, 4, 4), "ihc"),
+])
 @pytest.mark.parametrize("qk_layernorm", [False, True])
-def test_mhc_export_matches_megatron(model_parallel, tmp_path, n, layout, widths, qk_layernorm):
+def test_mhc_export_matches_megatron(model_parallel, tmp_path, n, layout, widths, qk_layernorm, variant):
     transformers = pytest.importorskip("transformers")
     pytest.importorskip("safetensors")
     from hf_mapping import hf_config, is_hyper_connection, megatron_to_hf, save_safetensors, write_remote_code
 
-    model = _build(n, layout, qk_layernorm)
+    model = _build(n, layout, qk_layernorm, variant)
     spec = _spec(model, qk_layernorm)
     assert spec.mhc_widths == widths
     gen = torch.Generator(device="cuda").manual_seed(7)
@@ -123,7 +129,7 @@ def test_mhc_export_matches_megatron(model_parallel, tmp_path, n, layout, widths
 
     state = {k: v.detach().cpu() for k, v in model.state_dict().items() if torch.is_tensor(v)}
     hf_sd = megatron_to_hf(state, spec)
-    assert sum(is_hyper_connection(k) for k in hf_sd) == LAYERS * 2 * 5
+    assert sum(is_hyper_connection(k) for k in hf_sd) == (LAYERS * 2 * 3 + 3 if variant == "ihc" else LAYERS * 2 * 5)
     cfg = hf_config(spec, bos_token_id=None, eos_token_id=None, dtype="float32")
     assert cfg["architectures"] == ["LadderMHCForCausalLM"] and cfg["mhc_layer_widths"] == list(widths)
 

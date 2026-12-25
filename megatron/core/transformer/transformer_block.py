@@ -26,7 +26,11 @@ from megatron.core.recompute import checkpointed_forward
 from megatron.core.tensor_observation import observe_layer_residuals
 from megatron.core.transformer.cuda_graphs import annotate_first_last_layer
 from megatron.core.transformer.enums import InferenceCudaGraphScope, LayerType
-from megatron.core.transformer.hyper_connection import HyperConnectionModule
+from megatron.core.transformer.hyper_connection import (
+    HyperConnectionModule,
+    build_hc_head_params,
+    hc_head_contract,
+)
 from megatron.core.transformer.mhc_depth import mhc_stream_width, specialize_compiled_widths
 from megatron.core.transformer.module import GraphableMegatronModule, MegatronModule
 from megatron.core.transformer.residual_recompute import build_residual_stream_recompute_plan
@@ -36,7 +40,11 @@ from megatron.core.transformer.transformer_layer import (
     BaseTransformerLayer,
     get_transformer_layer_offset,
 )
-from megatron.core.transformer.utils import sharded_state_dict_default
+from megatron.core.transformer.utils import (
+    ensure_metadata_has_dp_cp_group,
+    make_sharded_tensors_for_checkpoint,
+    sharded_state_dict_default,
+)
 from megatron.core.typed_torch import apply_module, not_none
 from megatron.core.utils import (
     WrappedTensor,
@@ -422,6 +430,12 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
         # In pipeline parallelism, we want to add this LN only to the last stage of the pipeline
         # self.post_process and self.post_layer_norm guide this behavior
         if self.has_final_layernorm_in_this_stage():
+            if (
+                self.config.enable_mhc_connections
+                and self.config.mhc_connection_variant == "ihc"
+                and self.config.mhc_learned_output_contract
+            ):
+                build_hc_head_params(self, self.config)
             self.final_layernorm = not_none(self.submodules.layer_norm)(
                 config=self.config,
                 hidden_size=self.config.hidden_size,
@@ -786,9 +800,12 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
 
         # Only contract if the final layer norm is in this stage
         if self.config.enable_mhc_connections and self.has_final_layernorm_in_this_stage():
-            hidden_states = HyperConnectionModule.output_contract(
-                hidden_states, self.mhc_output_residual_streams
-            )  # [s, b, n*C] -> [s, b, C]
+            if hasattr(self, "hc_head_fn"):
+                hidden_states = hc_head_contract(self, hidden_states, self.config)
+            else:
+                hidden_states = HyperConnectionModule.output_contract(
+                    hidden_states, self.mhc_output_residual_streams
+                )  # [s, b, n*C] -> [s, b, C]
 
         # Final layer norm.
         if self.final_layernorm is not None:
@@ -904,4 +921,18 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                     )
                 )
 
+        # Direct exit parameters are not visited by named_children().
+        if hasattr(self, "hc_head_fn"):
+            local_state = {}
+            self._save_to_state_dict(local_state, "", keep_vars=True)
+            metadata = ensure_metadata_has_dp_cp_group(metadata)
+            sharded_state_dict.update(
+                make_sharded_tensors_for_checkpoint(
+                    local_state,
+                    prefix,
+                    sharded_offsets=sharded_offsets,
+                    tp_group=self.tp_group,
+                    dp_cp_group=metadata["dp_cp_group"],
+                )
+            )
         return sharded_state_dict

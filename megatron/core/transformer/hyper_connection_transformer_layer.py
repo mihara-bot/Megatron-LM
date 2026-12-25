@@ -15,6 +15,7 @@ from megatron.core.transformer.hyper_connection import (
     HyperConnectionExecutionContext,
     HyperConnectionResidualConnection,
 )
+from megatron.core.transformer.identity_hyper_connection import resolve_hyper_connection_spec
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.mhc_depth import (
     MHCStreamTransition,
@@ -143,7 +144,9 @@ class HyperConnectionTransformerLayer(
         self.residual_write_self_attn = None
         if has_attention:
             self.self_attention_hyper_connection = build_module(
-                submodules.self_attention_hyper_connection,
+                resolve_hyper_connection_spec(
+                    submodules.self_attention_hyper_connection, self.config
+                ),
                 config=self.config,
                 layer_number=self.layer_number,
             )
@@ -159,7 +162,9 @@ class HyperConnectionTransformerLayer(
         self.residual_write_mlp = None
         if has_mlp:
             self.mlp_hyper_connection = build_module(
-                submodules.mlp_hyper_connection, config=self.config, layer_number=self.layer_number
+                resolve_hyper_connection_spec(submodules.mlp_hyper_connection, self.config),
+                config=self.config,
+                layer_number=self.layer_number,
             )
             self.residual_read_mlp = HyperConnectionResidualConnection(
                 self.config, operation="read", use_input_residual=True, num_residual_streams=width

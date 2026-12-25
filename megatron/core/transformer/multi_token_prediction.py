@@ -9,7 +9,6 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Callable, List, Optional, Sequence, Union
 
 import torch
-import torch.nn as nn
 from torch import Tensor
 
 from megatron.core import InferenceParams, parallel_state, tensor_parallel
@@ -41,8 +40,8 @@ from megatron.core.tensor_parallel.inference_layers import (
     is_inference_column_parallel_linear,
 )
 from megatron.core.transformer.enums import AttnMaskType, LayerType
-from megatron.core.transformer.hyper_connection import learned_output_contract
-from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
+from megatron.core.transformer.hyper_connection import build_hc_head_params, hc_head_contract
+from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_block import TransformerBlockSubmodules
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -1830,18 +1829,8 @@ class MultiTokenPredictionLayer(MegatronModule):
             hidden_size=self.config.hidden_size,
             eps=self.config.layernorm_epsilon,
         )
-        if self.mhc_enabled:
-            hc_mult = self.config.mhc_num_residual_streams
-            hc_dim = self.config.hidden_size * hc_mult
-            if self.config.mhc_learned_output_contract:
-                self.hc_head_fn = mark_keep_in_fp32(nn.Parameter(torch.randn(hc_mult, hc_dim)))
-                self.hc_head_base = mark_keep_in_fp32(nn.Parameter(torch.zeros(hc_mult)))
-                self.hc_head_scale = mark_keep_in_fp32(nn.Parameter(torch.ones(1)))
-                nn.init.xavier_uniform_(self.hc_head_fn)
-                if self.config.sequence_parallel:
-                    setattr(self.hc_head_fn, "sequence_parallel", True)
-                    setattr(self.hc_head_base, "sequence_parallel", True)
-                    setattr(self.hc_head_scale, "sequence_parallel", True)
+        if self.mhc_enabled and self.config.mhc_learned_output_contract:
+            build_hc_head_params(self, self.config)
         self.offload_context = nullcontext()
 
     def get_inner_quantization_context(self) -> AbstractContextManager:
@@ -2150,14 +2139,7 @@ class MultiTokenPredictionLayer(MegatronModule):
 
         if self.mhc_enabled:
             if self.config.mhc_learned_output_contract:
-                hidden_states = learned_output_contract(
-                    hidden_states,
-                    self.hc_head_fn,
-                    self.hc_head_base,
-                    self.hc_head_scale,
-                    self.config.mhc_num_residual_streams,
-                    self.config.layernorm_epsilon,
-                )
+                hidden_states = hc_head_contract(self, hidden_states, self.config)
             else:
                 n = self.config.mhc_num_residual_streams
                 # fp32 accumulation for the stream-average contract (slime-align;

@@ -38,7 +38,7 @@
 #   HEAD, MARGIN_D, MARGIN_REVERSE, HEAD_SCALE, SFN_WEIGHT
 #                 LM head + token margin, see ladder/configs/head.sh (default: plain head)
 #   RESID, MHC_RECOMPUTE, MHC_FUSED
-#                 residual connection: Pre-Norm (default), mHC or DA-mHC, see ladder/configs/hc.sh
+#                 residual connection: Pre-Norm (default), iHC, mHC or DA-mHC, see ladder/configs/hc.sh
 #   LR, MBS, SEED, RUN (run directory name, default <CONFIG>_<OPT>_lr<LR><HEAD_TAG><HC_TAG><SEED_TAG>), WANDB_PROJECT, VENV
 #   INIT_SEED     weight-initialization seed (--init-seed); SEED keeps the data order, so the run pairs with the
 #                 one without INIT_SEED batch for batch (a seed-noise control). Run tag _is<INIT_SEED>
@@ -73,6 +73,7 @@ source ladder/configs/head.sh
 if [ -n "${MHC_PROBE_OUT:-}" ]; then MHC_FUSED=${MHC_FUSED:-0}; fi   # the fused read does not return H_pre
 source ladder/configs/hc.sh
 if [ -n "${MHC_PROBE_OUT:-}" ]; then
+    if [[ "$RESID" == ihc* ]]; then echo "MHC_PROBE_OUT needs H_res and cannot probe iHC" >&2; exit 1; fi
     if [ "${EVAL_ONLY:-0}" != 1 ] || [ "$RESID" = prenorm ] || [ "$MHC_FUSED" != 0 ]; then
         echo "MHC_PROBE_OUT needs EVAL_ONLY=1, an mHC RESID and MHC_FUSED=0" >&2; exit 1
     fi

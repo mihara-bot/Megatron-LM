@@ -1,8 +1,9 @@
-# Residual connection: Pre-Norm, mHC or depth-aware mHC (DA-mHC). Sourced by ladder/train.sh and
+# Residual connection: Pre-Norm, iHC, mHC or depth-aware mHC (DA-mHC). See ladder/IHC.md. Sourced by ladder/train.sh and
 # ladder/sweep.sh; reads the environment:
 #
-#   RESID          prenorm (default) | mhc4 | mhc3 | da_front | da_middle | da_back | da_spread
+#   RESID          prenorm (default) | mhc4 | mhc3 | ihc4 | ihc3 | da_front | da_middle | da_back | da_spread
 #                  | da_spread0 | da_spread4 | da_spread8 | da_spread12
+#                    ihc<n>   : Hy4 iHC with n residual streams and a learned exit head
 #                    mhc<n>   : mHC with n residual streams in every layer
 #                    da_<lay> : 4 streams in one quarter of the layers, 3 in the others, fixed
 #                               mean-preserving 3<->4 transitions (megatron/core/transformer/mhc_depth.py)
@@ -34,6 +35,10 @@ HC_ARGS=()
 HC_TAG=""
 case "$RESID" in
 prenorm) ;;
+ihc[2-8])
+    HC_ARGS=(--enable-mhc-connections --mhc-num-residual-streams "${RESID#ihc}" --mhc-connection-variant ihc)
+    HC_TAG="_${RESID}"
+    ;;
 mhc[2-8])
     HC_ARGS=(--enable-mhc-connections --mhc-num-residual-streams "${RESID#mhc}")
     HC_TAG="_${RESID}"
@@ -43,7 +48,7 @@ da_front|da_middle|da_back|da_spread|da_spread0|da_spread4|da_spread8|da_spread1
     HC_TAG="_${RESID}"
     ;;
 *)
-    echo "RESID must be prenorm, mhc<n>, da_front, da_middle, da_back, da_spread or da_spread{0,4,8,12}, got $RESID" >&2; exit 1 ;;
+    echo "RESID must be prenorm, mhc<n>, ihc<n>, da_front, da_middle, da_back, da_spread or da_spread{0,4,8,12}, got $RESID" >&2; exit 1 ;;
 esac
 MHC_TRANSITIONS=${MHC_TRANSITIONS:-fixed}
 case "$MHC_TRANSITIONS" in
@@ -56,6 +61,7 @@ learned)
 *) echo "MHC_TRANSITIONS must be fixed or learned, got $MHC_TRANSITIONS" >&2; exit 1 ;;
 esac
 if [ -n "${MHC_BLUEPRINT:-}" ]; then
+    if [[ "$RESID" == ihc* ]]; then echo "iHC does not support MHC_BLUEPRINT" >&2; exit 1; fi
     if [ "$RESID" = prenorm ]; then echo "MHC_BLUEPRINT needs an mHC RESID" >&2; exit 1; fi
     if ! [[ ${MHC_BLUEPRINT_TAG:-} =~ ^[A-Za-z0-9.-]+$ ]]; then
         echo "MHC_BLUEPRINT needs MHC_BLUEPRINT_TAG (letters, digits, . and -), got '${MHC_BLUEPRINT_TAG:-}'" >&2; exit 1

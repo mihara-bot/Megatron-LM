@@ -549,6 +549,33 @@ def _mhc_rand(*shape, dtype=torch.bfloat16, grad=True):
     return t.requires_grad_(grad)
 
 
+@pytest.mark.parametrize("split", [False, True])
+def test_ihc_replays_fwd_bwd(split):
+    from megatron.core.fusions import fused_ihc_kernels as ihc
+
+    seeded()
+    n, c = 3, 256
+    x = _mhc_rand(33, 2, n * c)
+    if not ihc._use_triton(x):
+        pytest.skip("Triton iHC backend unavailable")
+    fn = _mhc_rand(2 * n, n * c, dtype=torch.float32)
+    scale = _mhc_rand(2, dtype=torch.float32)
+    base = _mhc_rand(2 * n, dtype=torch.float32)
+    bias = _mhc_rand(c)
+
+    def run(x, fn, scale, base, bias):
+        args = (fn, scale, base, n, 1e-5, 1e-6, 2.0)
+        if split:
+            pre, post = ihc.ihc_mappings(x.flatten(0, 1), *args)
+            y = ihc.ihc_aggregate(x.unflatten(-1, (n, c)), pre.view(33, 2, n))
+            residual, post = x, post.view(33, 2, n)
+        else:
+            y, post, residual = ihc.ihc_pre_fused(x, *args)
+        return ihc.ihc_post(residual, post, y, bias)
+
+    assert_replays_bit_exact(run, (x, fn, scale, base, bias), replays=3, what="iHC")
+
+
 @pytest.mark.parametrize("backend", _MHC_BACKENDS)
 def test_mhc_sinkhorn_replays_fwd_bwd(backend):
     if backend == "triton" and not fused_mhc_kernels.is_triton_available():

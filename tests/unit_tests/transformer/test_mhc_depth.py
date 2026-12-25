@@ -282,6 +282,15 @@ class TestDepthAwareBlock:
             ref = block.final_layernorm(HyperConnectionModule.output_contract(h, widths[-1]))
             torch.testing.assert_close(out.detach(), ref, rtol=1e-4, atol=1e-4)
 
+    def test_ihc_sharded_state_dict(self):
+        block = self._block(num_layers=2, mhc_connection_variant="ihc")
+        sd = block.sharded_state_dict(prefix="decoder.")
+        for key, shape in (("fn", (4, 256)), ("base", (4,)), ("scale", (1,))):
+            assert sd[f"decoder.hc_head_{key}"].global_shape == shape
+        gates = sd["decoder.layers.0.self_attention_hyper_connection.ihc_fn"]
+        assert gates.global_shape == (2, 8, 256)
+        assert not any("mapping_proj" in key or "alpha_res" in key for key in sd)
+
     @pytest.mark.parametrize("layout", ["uniform", "back"])
     def test_sharded_state_dict(self, layout):
         """DA-mHC layers have their own keys; uniform mHC keeps the stacked layout."""

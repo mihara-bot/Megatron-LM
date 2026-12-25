@@ -1,6 +1,9 @@
 """Hugging Face model of a ladder mHC / DA-mHC checkpoint (remote code written next to the export).
 
-The math is that of Megatron's HyperConnectionModule (megatron/core/transformer/hyper_connection.py) and
+For iHC, each branch adds its gated output directly to every stream. A learned read
+combines the streams at the decoder exit by default.
+
+The mHC math is that of Megatron's HyperConnectionModule (megatron/core/transformer/hyper_connection.py) and
 HyperConnectionTransformerLayer, for one layer of width n and streams x = [x_1, ..., x_n] (hidden size C each):
 
     read   proj = x W^T (FP32), rms = ||x|| / sqrt(nC), h = alpha * proj / (rms + eps) + bias
@@ -120,6 +123,51 @@ class LadderHyperConnection(nn.Module):
         return self.read(x)
 
 
+class LadderIdentityHyperConnection(nn.Module):
+    """Hy4 read and write gates with identity residual transport."""
+
+    def __init__(self, config, n):
+        super().__init__()
+        self.n = n
+        self.ihc_fn = nn.Parameter(torch.zeros(2 * n, n * config.hidden_size))
+        self.ihc_base = nn.Parameter(torch.zeros(2 * n))
+        self.ihc_scale = nn.Parameter(torch.zeros(2))
+        self.rms_eps = config.rms_norm_eps
+        self.eps = config.mhc_epsilon
+        self.magnitude = config.hc_magnitude
+
+    def read(self, x):
+        xf = x.float()
+        norm = torch.rsqrt(xf.square().mean(-1, keepdim=True) + self.rms_eps)
+        pre, post = ((xf @ self.ihc_fn.float().T) * norm).chunk(2, dim=-1)
+        pre = torch.sigmoid(pre * self.ihc_scale[0] + self.ihc_base[:self.n]) + self.eps
+        post = self.magnitude * torch.sigmoid(post * self.ihc_scale[1] + self.ihc_base[self.n:]) + self.eps
+        return (xf.unflatten(-1, (self.n, -1)) * pre.unsqueeze(-1)).sum(-2).to(x.dtype), post
+
+    def write(self, residual, branch_output, post):
+        delta = post.unsqueeze(-1) * branch_output.float().unsqueeze(-2)
+        return (residual.float() + delta.flatten(-2)).to(residual.dtype)
+
+
+class LadderIdentityExit(nn.Module):
+    """Learned stream contraction before the final norm."""
+
+    def __init__(self, config):
+        super().__init__()
+        self.n = config.mhc_layer_widths[-1]
+        self.fn = nn.Parameter(torch.zeros(self.n, self.n * config.hidden_size))
+        self.base = nn.Parameter(torch.zeros(self.n))
+        self.scale = nn.Parameter(torch.zeros(1))
+        self.rms_eps = config.rms_norm_eps
+        self.eps = config.mhc_epsilon
+
+    def forward(self, x):
+        xf = x.float()
+        norm = torch.rsqrt(xf.square().mean(-1, keepdim=True) + self.rms_eps)
+        gates = torch.sigmoid((xf @ self.fn.float().T) * norm * self.scale + self.base) + self.eps
+        return (xf.unflatten(-1, (self.n, -1)) * gates.unsqueeze(-1)).sum(-2).to(x.dtype)
+
+
 class LadderMHCDecoderLayer(nn.Module):
     def __init__(self, config: LadderMHCConfig, layer_idx: int):
         super().__init__()
@@ -132,8 +180,9 @@ class LadderMHCDecoderLayer(nn.Module):
         self.mlp = LlamaMLP(config)
         self.input_layernorm = LlamaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = LlamaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.attn_hyper_connection = LadderHyperConnection(config, self.num_streams)
-        self.mlp_hyper_connection = LadderHyperConnection(config, self.num_streams)
+        connection = LadderIdentityHyperConnection if config.mhc_connection_variant == "ihc" else LadderHyperConnection
+        self.attn_hyper_connection = connection(config, self.num_streams)
+        self.mlp_hyper_connection = connection(config, self.num_streams)
 
     def forward(
         self,
@@ -185,6 +234,7 @@ class LadderMHCModel(LadderMHCPreTrainedModel):
         self.layers = nn.ModuleList(
             [LadderMHCDecoderLayer(config, i) for i in range(config.num_hidden_layers)]
         )
+        self.exit_hyper_connection = LadderIdentityExit(config) if config.ihc_learned_exit else None
         self.norm = LlamaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.rotary_emb = LlamaRotaryEmbedding(config=config)
         self.post_init()
@@ -233,9 +283,12 @@ class LadderMHCModel(LadderMHCPreTrainedModel):
                 position_embeddings=position_embeddings,
                 **kwargs,
             )
-        # Block exit: the stream mean (accumulated in FP32), then the final norm.
-        streams = hidden_states.unflatten(-1, (widths[-1], self.config.hidden_size))
-        hidden_states = self.norm(streams.float().mean(dim=-2).to(hidden_states.dtype))
+        if self.exit_hyper_connection is not None:
+            hidden_states = self.exit_hyper_connection(hidden_states)
+        else:
+            streams = hidden_states.unflatten(-1, (widths[-1], self.config.hidden_size))
+            hidden_states = streams.float().mean(dim=-2).to(hidden_states.dtype)
+        hidden_states = self.norm(hidden_states)
         if not return_dict:
             return (hidden_states,)
         return BaseModelOutputWithPast(last_hidden_state=hidden_states, past_key_values=past_key_values)

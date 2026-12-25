@@ -52,6 +52,10 @@ class DenseSpec:
     mhc_widths: Optional[Tuple[int, ...]] = None  # residual streams per layer (mHC / DA-mHC); None = plain residual
     mhc_sinkhorn_iterations: int = 20
     mhc_maps_in_fp32: bool = False   # mhc_keep_mappings_in_fp32
+    mhc_connection_variant: str = "mhc"
+    hc_magnitude: float = 2.0
+    mhc_epsilon: float = 1e-6
+    ihc_learned_exit: bool = False
 
 
 # Megatron hyper-connection module of a layer -> its name in modeling_ladder_mhc.LadderMHCDecoderLayer.
@@ -142,13 +146,20 @@ def megatron_to_hf(sd: Dict[str, torch.Tensor], spec: DenseSpec) -> Dict[str, to
             n = spec.mhc_widths[i]
             shapes = {"mapping_weight": (n * n + 2 * n, n * spec.hidden_size), "alpha_pre": (1,), "alpha_post": (1,),
                       "alpha_res": (1,), "bias": (n * n + 2 * n,)}
+            params = HC_PARAMS
+            if spec.mhc_connection_variant == "ihc":
+                shapes = {"ihc_fn": (2 * n, n * spec.hidden_size), "ihc_scale": (2,), "ihc_base": (2 * n,)}
+                params = tuple((key, key) for key in shapes)
             for src, dst in HC_MODULES:
-                for p_src, p_dst in HC_PARAMS:
+                for p_src, p_dst in params:
                     t = sd.pop(f"{m}{src}.{p_src}")
                     if tuple(t.shape) != shapes[p_dst]:
                         raise ValueError(f"{m}{src}.{p_src} has shape {tuple(t.shape)}, expected {shapes[p_dst]} "
                                          f"for {n} streams")
                     out[f"{h}{dst}.{p_dst}"] = t
+    if spec.ihc_learned_exit:
+        for suffix in ("fn", "base", "scale"):
+            out[f"model.exit_hyper_connection.{suffix}"] = sd.pop(f"decoder.hc_head_{suffix}")
     final_norm = sd.pop("decoder.final_layernorm.weight")
     out["model.norm.weight"] = final_norm
     if spec.tie_word_embeddings:
@@ -231,6 +242,10 @@ def hf_config(spec: DenseSpec, *, bos_token_id, eos_token_id, dtype: str = "bflo
                 "AutoModelForCausalLM": f"{names[1]}.LadderMHCForCausalLM",
             },
             mhc_layer_widths=list(spec.mhc_widths),
+            mhc_connection_variant=spec.mhc_connection_variant,
+            hc_magnitude=spec.hc_magnitude,
+            mhc_epsilon=spec.mhc_epsilon,
+            ihc_learned_exit=spec.ihc_learned_exit,
             mhc_sinkhorn_iterations=spec.mhc_sinkhorn_iterations,
             mhc_sinkhorn_eps=1e-6,       # hyper_connection._MHC_SINKHORN_EPS
             mhc_norm_eps=1e-6,           # the mapping norm epsilon without mhc_norm_eps_inside_sqrt

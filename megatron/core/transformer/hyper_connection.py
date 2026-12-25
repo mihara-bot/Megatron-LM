@@ -5,7 +5,7 @@ import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
-from typing import Optional, Tuple
+from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -31,6 +31,9 @@ from megatron.core.transformer.residual_recompute import (
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.typed_torch import apply_module
 from megatron.core.utils import ensure_params_ready, nvtx_decorator
+
+if TYPE_CHECKING:
+    from megatron.core.transformer.identity_hyper_connection import IdentityHyperConnectionModule
 
 _MHC_SINKHORN_EPS = 1e-6
 _MHC_COMPUTE_H_EPS = 1e-6
@@ -228,7 +231,13 @@ class BroadcastTensorFused(torch.autograd.Function):
 
 @torch.compile
 def learned_output_contract(
-    hidden_states: Tensor, head_fn: Tensor, base: Tensor, scale: Tensor, n: int, eps: float
+    hidden_states: Tensor,
+    head_fn: Tensor,
+    base: Tensor,
+    scale: Tensor,
+    n: int,
+    eps: float,
+    gate_eps: Optional[float] = None,
 ) -> Tensor:
     """Learned output contraction: n-stream → 1-stream via sigmoid-gated weighted sum."""
     dtype = hidden_states.dtype
@@ -238,9 +247,37 @@ def learned_output_contract(
     scale = scale.to(torch.float32)
     rsqrt = torch.rsqrt(hidden_states.square().mean(-1, keepdim=True) + eps)
     mixes = F.linear(hidden_states, head_fn) * rsqrt
-    pre = torch.sigmoid(mixes * scale + base) + eps
+    pre = torch.sigmoid(mixes * scale + base) + (eps if gate_eps is None else gate_eps)
     y = torch.sum(pre.unsqueeze(-1) * hidden_states.view(*hidden_states.shape[:-1], n, -1), dim=-2)
     return y.to(dtype)
+
+
+def build_hc_head_params(owner: nn.Module, config: TransformerConfig) -> None:
+    """Register the learned exit gates on the owning block, preserving mHC initialization."""
+    n = config.mhc_num_residual_streams
+    owner.hc_head_fn = mark_keep_in_fp32(nn.Parameter(torch.randn(n, n * config.hidden_size)))
+    owner.hc_head_base = mark_keep_in_fp32(nn.Parameter(torch.zeros(n)))
+    owner.hc_head_scale = mark_keep_in_fp32(nn.Parameter(torch.ones(1)))
+    if config.mhc_connection_variant == "ihc":
+        nn.init.normal_(owner.hc_head_fn, std=config.init_method_std)
+        nn.init.constant_(owner.hc_head_base, -math.log(n - 1))
+        nn.init.constant_(owner.hc_head_scale, config.mhc_init_gating_factor)
+    else:
+        nn.init.xavier_uniform_(owner.hc_head_fn)
+    if config.sequence_parallel:
+        for param in (owner.hc_head_fn, owner.hc_head_base, owner.hc_head_scale):
+            param.sequence_parallel = True
+
+
+def hc_head_contract(owner: nn.Module, hidden_states: Tensor, config: TransformerConfig) -> Tensor:
+    """Read the block's FP32 output gates after any outstanding parameter gather."""
+    params = (owner.hc_head_fn, owner.hc_head_base, owner.hc_head_scale)
+    args = (hidden_states, *params, config.mhc_num_residual_streams, config.layernorm_epsilon)
+    if config.mhc_connection_variant == "ihc":
+        ensure_params_ready(params)
+        with torch.autocast(device_type=hidden_states.device.type, enabled=False):
+            return learned_output_contract(*args, gate_eps=config.mhc_epsilon)
+    return learned_output_contract(*args)
 
 
 # ============================================================================
@@ -1024,7 +1061,7 @@ class HyperConnectionModule(MegatronModule):
 class HyperConnectionExecutionContext:
     """Current mHC parameter owner and BDA fusion setting for one residual operation."""
 
-    owner: HyperConnectionModule
+    owner: "HyperConnectionModule | IdentityHyperConnectionModule"
     bias_dropout_fusion: bool = False
 
 
@@ -1088,6 +1125,12 @@ class HyperConnectionResidualConnection(ResidualConnection):
         """Share owner invocation and state packing without choosing a replay policy."""
 
         owner = execution_context.owner
+        # iHC always carries the owner's residual alias for gradient accumulation.
+        if getattr(owner, "identity_residual", False):
+            branch_input, _, h_post, residual = apply_module(owner)(
+                hidden_states, return_residual=True, checkpoint_fn=checkpoint_fn
+            )
+            return branch_input, (residual, h_post)
         if self.use_input_residual and not (
             isinstance(owner, HyperConnectionModule)
             and owner.fuses_read_residual(hidden_states, checkpoint_fn)
@@ -1136,9 +1179,13 @@ class HyperConnectionResidualConnection(ResidualConnection):
     ) -> Tensor:
         """Invoke the owner's write without changing its output dtype."""
 
-        if len(state) != 3:
-            raise ValueError("mHC residual write requires the selected residual and both maps.")
-        residual, h_res, h_post = state
+        if getattr(execution_context.owner, "identity_residual", False):
+            residual, h_post = state
+            h_res = None
+        else:
+            if len(state) != 3:
+                raise ValueError("mHC residual write requires the selected residual and both maps.")
+            residual, h_res, h_post = state
         value = branch_output if isinstance(branch_output, tuple) else (branch_output, None)
         return execution_context.owner.fused_h_res_h_post_bda(
             h_res,

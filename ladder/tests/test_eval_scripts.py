@@ -306,7 +306,7 @@ def test_remote_code_args(tmp_path):
 
 
 def test_mhc_runs_export_and_evaluate(tmp_path):
-    for resid, layout_flag in (("mhc4", "--mhc-num-residual-streams 4"), ("da_front", "--mhc-depth-layout front"),
+    for resid, layout_flag in (("ihc4", "--mhc-connection-variant ihc"), ("mhc4", "--mhc-num-residual-streams 4"), ("da_front", "--mhc-depth-layout front"),
                                ("da_spread4", "--mhc-depth-layout spread4")):
         run_dir = tmp_path / "runs" / f"llama3_r2_muon_lr2e-3_{resid}"
         make_tag(run_dir, "tpp20", 11000, "--train-iters 55000 --exit-interval 11000", iters=(11000,))

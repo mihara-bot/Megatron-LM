@@ -119,6 +119,10 @@ def dense_spec(model, args) -> DenseSpec:
         mhc_widths=mhc_widths,
         mhc_sinkhorn_iterations=c.mhc_sinkhorn_iterations,
         mhc_maps_in_fp32=bool(c.mhc_keep_mappings_in_fp32),
+        mhc_connection_variant=c.mhc_connection_variant,
+        hc_magnitude=c.hc_magnitude,
+        mhc_epsilon=c.mhc_epsilon,
+        ihc_learned_exit=c.mhc_connection_variant == "ihc" and c.mhc_learned_output_contract,
     )
 
 

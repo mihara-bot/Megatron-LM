@@ -11,6 +11,7 @@ from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.ssm.context_parallel.chunkwise import PackedSequenceCPMetadata
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.hyper_connection import HyperConnectionModule
+from megatron.core.transformer.identity_hyper_connection import resolve_hyper_connection_spec
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.module import (
     MegatronModule,
@@ -36,7 +37,8 @@ class HyperConnectionHybridLayer(MegatronModule):
         super().__init__(config=config)
         self.inner_layer = layer
         self.layer_number = layer.layer_number
-        self.hyper_connection = HyperConnectionModule(config=config, layer_number=self.layer_number)
+        owner = resolve_hyper_connection_spec(HyperConnectionModule, config)
+        self.hyper_connection = owner(config=config, layer_number=self.layer_number)
         if config.params_dtype is not None:
             convert_module_to_dtype_except_fp32_marked(self.hyper_connection, config.params_dtype)
         if hasattr(layer, 'tp_group'):

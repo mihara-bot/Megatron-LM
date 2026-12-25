@@ -268,6 +268,19 @@ KERNELS: Tuple[KernelEntry, ...] = (
         notes="Elementwise rotations under timing-based triton.autotune; fwd+bwd replay in sbhd and thd.",
     ),
     KernelEntry(
+        name="fused_ihc_kernels",
+        sources=(
+            "megatron/core/fusions/fused_ihc_kernels.py",
+            "megatron/core/transformer/identity_hyper_connection.py",
+        ),
+        tests=(
+            K + "test_fused_triton_kernels.py",
+            "tests/unit_tests/transformer/test_identity_hyper_connection.py",
+        ),
+        kind="triton",
+        notes="Identity hyper-connection read, split read for recompute and write-back.",
+    ),
+    KernelEntry(
         name="fused_mhc_kernels",
         sources=(
             "megatron/core/fusions/fused_mhc_kernels.py",
