@@ -346,6 +346,10 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
             and 'mhc' in config.recompute_modules
         )
         self._build_layers()
+        if config.mhc_ticket_path is not None:
+            from megatron.core.transformer.mhc_ticket import apply_ticket
+
+            apply_ticket(self.layers, config)
         if (
             config.enable_mhc_connections
             and config.mhc_blueprint_path is not None

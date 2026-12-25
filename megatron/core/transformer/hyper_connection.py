@@ -494,6 +494,13 @@ class HyperConnectionModule(MegatronModule):
         """
         s, b, _ = x.shape
 
+        if hasattr(self, "ticket_matrix"):
+            from megatron.core.transformer.mhc_ticket import ticket_mappings
+
+            proj, r = self._projection_and_get_norm(x)
+            dtype = torch.float32 if self.config.mhc_keep_mappings_in_fp32 else x.dtype
+            return ticket_mappings(self, proj, r, dtype)
+
         if self._proj_rms_compute_h_op is not None:
             # Fused path: proj_rms + compute_h in one kernel launch sequence
             x_2d = x.reshape(s * b, self.n * self.hidden_size)

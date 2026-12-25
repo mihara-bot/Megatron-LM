@@ -1491,6 +1491,9 @@ class TransformerConfig(ModelParallelConfig):
     on the stream differences is free up to spectral norm sqrt(target/source), starting at the fixed
     map. Needs a non-uniform mhc_depth_layout."""
 
+    mhc_ticket_path: Optional[str] = None
+    """Path to an hres-ticket-v1 JSON for fixed or scalar-gated residual transport."""
+
     mhc_blueprint_path: Optional[str] = None
     """Initialize the static mHC biases (H_pre, H_post, H_res) from a blueprint file: the
     token-averaged mappings of a trained model with the same layer count and stream widths
@@ -3606,6 +3609,19 @@ class TransformerConfig(ModelParallelConfig):
                 )
         if self.mhc_learned_transitions and self.mhc_depth_layout == "uniform":
             raise ValueError("mhc_learned_transitions needs a non-uniform mhc_depth_layout.")
+        if self.mhc_ticket_path is not None and (
+            not self.enable_mhc_connections
+            or self.mhc_connection_variant != "mhc"
+            or self.mhc_depth_layout != "uniform"
+            or self.mhc_blueprint_path is not None
+            or self.use_fused_mhc
+            or self.tensor_model_parallel_size != 1
+            or self.pipeline_model_parallel_size != 1
+            or self.mtp_num_layers
+        ):
+            raise ValueError(
+                "H_res tickets require native uniform mHC with TP=PP=1, no blueprint or MTP."
+            )
         if self.mhc_blueprint_path is not None:
             if not self.enable_mhc_connections:
                 raise ValueError("mhc_blueprint_path requires enable_mhc_connections=True.")

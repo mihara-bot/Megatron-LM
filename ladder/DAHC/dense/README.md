@@ -92,3 +92,33 @@ bash ladder/DAHC/dense/submit.sh --dry-run --veit full
 - 同层注意力和 MLP 的 share 相加，和同一批块上的逐层 PCA、Read 压缩 ΔNLL 分别计算 Spearman 相关。高参与度与高压缩代价同时出现，才支持进一步检查该层的流宽需求。相关性不证明增加流数会带来训练收益。检查 max_nll_difference 以排查单块有梯度前向与原批量推理的数值差异。
 
 默认结果在前向目录的 `veit/` 下。上面的汇总命令会自动识别已完成的反向实验，并额外写出 `veit.csv`、`veit_sites.csv`、`veit_layers.csv` 和 `veit_paths.csv`。CPU 回归测试见 `ladder/tests/test_dense_veit.py`。
+
+## H_res 置换探针
+
+独立脚本 `hres.sh` 在一张 Polaris idle GPU 上顺序跑已校验的均匀 mHC-3/4 HF 导出。覆盖 Llama3 R2 的初始化种子 1234、5678 和 Qwen3 R2 的 1234，每组使用 TPP 20、50、100 的终点。只读验证集，不做训练或干预。每个模型复用上文留出块抽样规则。TPP20 和 TPP50 是单独退火的分支，不能当作 main 的中间快照。
+
+在仓库根目录提交，默认输出目录为 `$HOME/runs/hres_r2_v1`，可用 `HRES_OUT` 指向新目录。若只测一个 checkpoint，在已分配 GPU 的环境中单独执行下方 Python 命令。两种方式任选一种。
+
+```bash
+sbatch ladder/DAHC/dense/hres.sh
+
+export CONFIG=llama3_r2
+source ladder/launch/job_env.sh
+python -m ladder.DAHC.dense.hres --family llama3 --width 4 --tpp 100 \
+    --init-seed 1234 --valid "$VALID_DATA" --out "$HOME/runs/hres_example"
+```
+
+绘图仅依赖 NumPy 和 Matplotlib ≥ 3.6。将各 checkpoint 的 JSON 放在同一个目录，传入本地路径。
+
+```bash
+out=logs/Hres_lottery_ticket
+python -m ladder.DAHC.dense.hres_report "$out/raw" --out "$out"
+python -m unittest discover -s ladder/tests -p test_hres.py
+```
+
+- `Hres_atlas.pdf` 每页显示一个 checkpoint 所有子层的 token 平均 Hres，按 TPP 从大到小排版。`Hres_atlas.md` 按相同顺序引用高清 PNG，行是源流，列是目标流，统一色标为 0–1。
+- `raw/*.json` 保存样本偏移与哈希、模型与脚本哈希、每个子层的 H_res 均值和主导源联合直方图。第 j 列的主导源是编码的第 j 个 n 进制数位，最低位对应第 0 列。并列最大时选择最小编号，`tie_fraction` 单列报告存在并列的 token 比例。
+- `sites.csv` 与 `summary.csv` 分别按子层、checkpoint 汇总。按目标列取主导源的众数，来源互异且全列一致率下界 ≥ 0.90 记作 shared。再要求平均 H_res 每列最大值的均值 ≥ 0.90 记作 near。无合法众数置换时 agreement_low 仅指全列匹配众数向量的下界，agreement_exact 留空。`figures/overview.png` 展示全部预算，`overview_tpp*.png` 分预算展示。所有非灰色格子的众数都构成置换，橙色和青色满足共享条件，青色还满足锐度条件。单模型详情见 `*_maps.png` 与 `*_depth.png`。
+- 逐 token 先判断主导源互异、各列最大值的均值 ≥ 0.90。满足条件的 token 占全体的比例为 token_sharp90。再要求同一子层共用同一个置换，覆盖率最高的置换占全部 token 的比例为 token_fixed90。两者见 `figures/tokens_tpp*.png`。这两个阈值在采集时生效，调整时需要重新采集。
+
+后续的冻结替换、逐子层扫描和固定置换训练见 [Hres lottery ticket 实验](../ticket/README.md)。
