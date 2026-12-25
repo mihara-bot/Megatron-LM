@@ -268,6 +268,13 @@ KERNELS: Tuple[KernelEntry, ...] = (
         notes="Elementwise rotations under timing-based triton.autotune; fwd+bwd replay in sbhd and thd.",
     ),
     KernelEntry(
+        name="mhc_depth",
+        sources=("megatron/core/transformer/mhc_depth.py",),
+        tests=(K + "test_fused_triton_kernels.py",),
+        kind="torch.compile",
+        notes="Fixed and learned residual stream width transitions.",
+    ),
+    KernelEntry(
         name="fused_ihc_kernels",
         sources=(
             "megatron/core/fusions/fused_ihc_kernels.py",
@@ -284,11 +291,14 @@ KERNELS: Tuple[KernelEntry, ...] = (
         name="fused_mhc_kernels",
         sources=(
             "megatron/core/fusions/fused_mhc_kernels.py",
+            "megatron/core/fusions/fused_mhc_read.py",
+            "megatron/core/fusions/hc_four.py",
             "megatron/core/transformer/hyper_connection.py",
         ),
         tests=(
             K + "test_fused_triton_kernels.py",
             "tests/unit_tests/fusions/test_fused_mhc_kernels.py",
+            "tests/unit_tests/fusions/test_fused_mhc_read.py",
         ),
         kind="triton",
         notes="Sinkhorn / h_aggregate / h_post_bda / proj_rms_compute_h on the triton, native (torch.compile) and cuTile backends.",

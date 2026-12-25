@@ -106,6 +106,44 @@ def _make_layer(
     return layer.to("cuda" if torch.cuda.is_available() else "cpu")
 
 
+@pytest.mark.parametrize("variant", ["ihc", "mhc"])
+@torch.compiler.set_stance("force_eager")
+def test_hc4_boundary_consumes_mlp_read_once(variant, monkeypatch):
+    """Exercise scheduling independently of Hopper, using the native write and read as a pair."""
+    from megatron.core.fusions import hc_four
+
+    layer = _make_layer(variant=variant)
+    layer.hidden_dropout = 0.0
+    x = torch.randn(7, 2, 32, device=next(layer.parameters()).device, requires_grad=True)
+    grad = torch.randn_like(x)
+
+    def run():
+        out, _ = layer(x, attention_mask=None)
+        return (out.detach(), *torch.autograd.grad(out, (x, *layer.parameters()), grad))
+
+    expected = run()
+    owner = layer.mlp_hyper_connection
+    read = owner.forward
+    calls = []
+
+    def combined(residual, *, previous_write, return_residual):
+        calls.append(True)
+        hp, y = previous_write[-2:]
+        hr = previous_write[0] if variant == "mhc" else None
+        updated = layer.self_attention_hyper_connection.fused_h_res_h_post_bda(
+            hr, residual, hp, (y, None), 0.0, True, False
+        )
+        return read(updated, return_residual=return_residual)
+
+    monkeypatch.setattr(hc_four, "WRITE_READ", True)
+    monkeypatch.setattr(layer, "_can_combine_hc4", lambda state, y: True)
+    monkeypatch.setattr(owner, "forward", combined)
+    for got, ref in zip(run(), expected):
+        torch.testing.assert_close(got, ref)
+    assert len(calls) == 1
+    assert layer._hc4_read is None and layer._hc4_replay is None
+
+
 def test_dedicated_inherits_dispatch_and_parameter_layout():
     layer = _make_layer()
     for name in (

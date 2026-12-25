@@ -48,6 +48,8 @@ from typing import Optional, Tuple
 import torch
 from torch import Tensor
 
+from megatron.core.fusions import hc_four
+
 try:
     import triton
     import triton.language as tl
@@ -145,6 +147,11 @@ if _HAVE_TRITON:
         BLOCK_M: tl.constexpr,
         BLOCK_K: tl.constexpr,
         W_BF16_PARTS: tl.constexpr,
+        previous=None,
+        transport=None,
+        write_gate=None,
+        branch=None,
+        WRITE: tl.constexpr = False,
     ):
         """Projection, RMS and gates for BLOCK_M rows of the [M, N*C] streams.
 
@@ -161,25 +168,54 @@ if _HAVE_TRITON:
 
         acc = tl.zeros([BLOCK_M, NOUT_P2], dtype=tl.float32)
         ss2 = tl.zeros([BLOCK_M, BLOCK_K], dtype=tl.float32)
-        for k0 in range(0, K, BLOCK_K):
-            ks = k0 + tl.arange(0, BLOCK_K)
-            k_mask = ks < K
-            x_raw = tl.load(
-                x_ptr + rows64[:, None] * K + ks[None, :],
-                mask=row_mask[:, None] & k_mask[None, :],
-                other=0.0,
-            )
-            x = x_raw.to(tl.float32)
-            ss2 += x * x
-            w_off = cols[None, :] * K + ks[:, None]
-            w_mask = k_mask[:, None] & col_mask[None, :]
-            if W_BF16_PARTS:
-                acc = tl.dot(x_raw, tl.load(w1_ptr + w_off, mask=w_mask, other=0.0), acc)
-                acc = tl.dot(x_raw, tl.load(w2_ptr + w_off, mask=w_mask, other=0.0), acc)
-                acc = tl.dot(x_raw, tl.load(w3_ptr + w_off, mask=w_mask, other=0.0), acc)
-            else:
-                wt = tl.load(w1_ptr + w_off, mask=w_mask, other=0.0)
-                acc = tl.dot(x, wt, acc, input_precision="tf32x3")
+        if WRITE:
+            tl.static_assert(N == 4 and W_BF16_PARTS)
+            tl.static_assert(C % BLOCK_K == 0)
+            # All four output streams share the same four inputs and branch.
+            for c0 in range(0, C, BLOCK_K):
+                cs = c0 + tl.arange(0, BLOCK_K)
+                offs = rows64[:, None] * K + cs[None, :]
+                y = tl.load(
+                    branch + rows64[:, None] * C + cs[None, :], mask=row_mask[:, None], other=0.0
+                ).to(tl.float32)
+                old = ()
+                for j in tl.static_range(4):
+                    old += (tl.load(previous + offs + j * C, mask=row_mask[:, None], other=0.0),)
+                for dst in tl.static_range(4):
+                    hp = tl.load(write_gate + rows64 * 4 + dst, mask=row_mask, other=0.0)
+                    value = hp[:, None].to(tl.float32) * y
+                    for src in tl.static_range(4):
+                        hr = tl.load(
+                            transport + rows64 * 16 + src * 4 + dst, mask=row_mask, other=0.0
+                        )
+                        value += hr[:, None].to(tl.float32) * old[src].to(tl.float32)
+                    raw = value.to(tl.bfloat16)
+                    tl.store(x_ptr + offs + dst * C, raw, mask=row_mask[:, None])
+                    ss2 += raw.to(tl.float32) * raw.to(tl.float32)
+                    wi = cols[None, :] * K + dst * C + cs[:, None]
+                    acc = tl.dot(raw, tl.load(w1_ptr + wi, mask=col_mask[None, :], other=0.0), acc)
+                    acc = tl.dot(raw, tl.load(w2_ptr + wi, mask=col_mask[None, :], other=0.0), acc)
+                    acc = tl.dot(raw, tl.load(w3_ptr + wi, mask=col_mask[None, :], other=0.0), acc)
+        else:
+            for k0 in range(0, K, BLOCK_K):
+                ks = k0 + tl.arange(0, BLOCK_K)
+                k_mask = ks < K
+                x_raw = tl.load(
+                    x_ptr + rows64[:, None] * K + ks[None, :],
+                    mask=row_mask[:, None] & k_mask[None, :],
+                    other=0.0,
+                )
+                x = x_raw.to(tl.float32)
+                ss2 += x * x
+                w_off = cols[None, :] * K + ks[:, None]
+                w_mask = k_mask[:, None] & col_mask[None, :]
+                if W_BF16_PARTS:
+                    acc = tl.dot(x_raw, tl.load(w1_ptr + w_off, mask=w_mask, other=0.0), acc)
+                    acc = tl.dot(x_raw, tl.load(w2_ptr + w_off, mask=w_mask, other=0.0), acc)
+                    acc = tl.dot(x_raw, tl.load(w3_ptr + w_off, mask=w_mask, other=0.0), acc)
+                else:
+                    wt = tl.load(w1_ptr + w_off, mask=w_mask, other=0.0)
+                    acc = tl.dot(x, wt, acc, input_precision="tf32x3")
         rms = tl.sqrt(tl.sum(ss2, axis=1) / K)
 
         is_pre, is_post, is_res, alpha, bias = _mhc_gate_vectors(
@@ -360,6 +396,7 @@ if _HAVE_TRITON:
         HAS_AGG: tl.constexpr,
         HAS_GRES: tl.constexpr,
         X_16BIT: tl.constexpr,
+        BROADCAST_GATE: tl.constexpr = False,
     ):
         """Stream gradient and per-split partial projection-weight gradient for a K block.
 
@@ -375,8 +412,13 @@ if _HAVE_TRITON:
         k_mask = ks < K
         cols = tl.arange(0, NOUT_P2)
         col_mask = cols < NOUT
-        stream_of_k = ks // C
-        chan_of_k = ks % C
+        if BROADCAST_GATE:
+            tl.static_assert(C % BLOCK_K == 0)
+            stream = (pid_k * BLOCK_K) // C
+            chan_of_k = (pid_k * BLOCK_K) % C + tl.arange(0, BLOCK_K)
+        else:
+            stream_of_k = ks // C
+            chan_of_k = ks % C
         w = tl.load(
             w_ptr + cols[:, None] * K + ks[None, :],
             mask=col_mask[:, None] & k_mask[None, :],
@@ -405,9 +447,12 @@ if _HAVE_TRITON:
             else:
                 dx = coef[:, None] * x + tl.dot(dproj, w, input_precision="tf32x3")
             if HAS_AGG:
-                pre = tl.load(
-                    pre_ptr + rows64[:, None] * N + stream_of_k[None, :], mask=mask2, other=0.0
-                )
+                if BROADCAST_GATE:
+                    pre = tl.load(pre_ptr + rows64 * N + stream, mask=row_mask, other=0.0)[:, None]
+                else:
+                    pre = tl.load(
+                        pre_ptr + rows64[:, None] * N + stream_of_k[None, :], mask=mask2, other=0.0
+                    )
                 g = tl.load(
                     g_agg_ptr + rows64[:, None] * C + chan_of_k[None, :], mask=mask2, other=0.0
                 ).to(tl.float32)
@@ -445,7 +490,7 @@ def _bf16_parts(w: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
     return p1, p2, (r - p2.float()).to(torch.bfloat16)
 
 
-def _launch_fwd(x2d, w, alpha_pre, alpha_post, alpha_res, bias, n, eps, compute_h_eps):
+def _launch_fwd(x2d, w, alpha_pre, alpha_post, alpha_res, bias, n, eps, compute_h_eps, write=()):
     M, K = x2d.shape
     C = K // n
     nout = n * n + 2 * n
@@ -459,7 +504,8 @@ def _launch_fwd(x2d, w, alpha_pre, alpha_post, alpha_res, bias, n, eps, compute_
     agg = torch.empty(M, C, device=dev, dtype=x2d.dtype)
     bf16_parts = x2d.dtype == torch.bfloat16
     ws = _bf16_parts(w) if bf16_parts else (w, w, w)
-    _mhc_read_proj_kernel[(triton.cdiv(M, _PROJ_BLOCK_M),)](
+    block_m = 32 if write else _PROJ_BLOCK_M
+    _mhc_read_proj_kernel[(triton.cdiv(M, block_m),)](
         x2d,
         *ws,
         alpha_pre,
@@ -477,11 +523,16 @@ def _launch_fwd(x2d, w, alpha_pre, alpha_post, alpha_res, bias, n, eps, compute_
         N=n,
         C=C,
         NOUT_P2=max(_next_pow2(nout), 16),
-        BLOCK_M=_PROJ_BLOCK_M,
+        BLOCK_M=block_m,
+        previous=write[0] if write else None,
+        transport=write[1] if write else None,
+        write_gate=write[2] if write else None,
+        branch=write[3] if write else None,
+        WRITE=bool(write),
         BLOCK_K=_PROJ_BLOCK_K_BF16 if bf16_parts else _PROJ_BLOCK_K_TF32,
         W_BF16_PARTS=bf16_parts,
         num_warps=4,
-        num_stages=_PROJ_STAGES,
+        num_stages=2 if write else _PROJ_STAGES,
     )
     _mhc_read_agg_kernel[(triton.cdiv(M, _AGG_BLOCK_M), triton.cdiv(C, _AGG_BLOCK_C))](
         x2d, pre, agg, M, N=n, C=C, BLOCK_M=_AGG_BLOCK_M, BLOCK_C=_AGG_BLOCK_C, num_warps=4
@@ -542,12 +593,21 @@ def _launch_bwd(
         num_warps=_ROWS_WARPS,
     )
 
-    num_k_blocks = triton.cdiv(K, _COLS_BLOCK_K)
-    num_m_blocks = triton.cdiv(M, _COLS_BLOCK_M)
-    split = max(
-        1, min(num_m_blocks, triton.cdiv(_COLS_PROGRAMS_PER_SM * _num_sms(dev.index), num_k_blocks))
+    tuned = (
+        hc_four.TUNE_COLUMNS
+        and g_agg is not None
+        and g_res is not None
+        and hc_four.supported(x2d, n)
     )
-    rows_per_split = triton.cdiv(num_m_blocks, split) * _COLS_BLOCK_M
+    block_m = 16 if tuned else _COLS_BLOCK_M
+    programs = 24 if tuned and C in (1024, 1280) else _COLS_PROGRAMS_PER_SM
+    if hc_four.LOW_MEMORY and C == 1536 and hc_four.supported(x2d, n):
+        # Limit the temporary FP32 partial-weight buffer, retaining ordered reduction.
+        programs = 8
+    num_k_blocks = triton.cdiv(K, _COLS_BLOCK_K)
+    num_m_blocks = triton.cdiv(M, block_m)
+    split = max(1, min(num_m_blocks, triton.cdiv(programs * _num_sms(dev.index), num_k_blocks)))
+    rows_per_split = triton.cdiv(num_m_blocks, split) * block_m
     split = triton.cdiv(M, rows_per_split)
     dx = torch.empty_like(x2d)
     ws = torch.empty(split, nout, K, device=dev, dtype=torch.float32)
@@ -566,12 +626,13 @@ def _launch_bwd(
         N=n,
         C=C,
         NOUT_P2=nout_p2,
-        BLOCK_M=_COLS_BLOCK_M,
+        BLOCK_M=block_m,
         BLOCK_K=_COLS_BLOCK_K,
         HAS_AGG=g_agg is not None,
         HAS_GRES=g_res is not None,
         X_16BIT=x2d.dtype in (torch.bfloat16, torch.float16),
-        num_warps=4,
+        BROADCAST_GATE=tuned and C in (1024, 1280),
+        num_warps=2 if tuned else 4,
         num_stages=_COLS_STAGES,
     )
     d_w = ws.sum(dim=0)
@@ -592,7 +653,9 @@ class _FusedMHCRead(torch.autograd.Function):
     """(aggregated, h_post, h_res_logits, residual alias) from [M, n*C] streams."""
 
     @staticmethod
-    def forward(ctx, x2d, weight, alpha_pre, alpha_post, alpha_res, bias, n, eps, compute_h_eps):
+    def forward(
+        ctx, x2d, weight, alpha_pre, alpha_post, alpha_res, bias, n, eps, compute_h_eps, *write
+    ):
         M, K = x2d.shape
         nout = n * n + 2 * n
         if K % n != 0:
@@ -605,19 +668,32 @@ class _FusedMHCRead(torch.autograd.Function):
             p.detach().to(torch.float32).contiguous()
             for p in (alpha_pre, alpha_post, alpha_res, bias)
         ]
-        agg, post, logits, proj, rms, pre = _launch_fwd(x_c, w, *params, n, eps, compute_h_eps)
-        ctx.save_for_backward(x_c, w, *params, proj, rms, pre)
+        if write:
+            write = (x_c, *(v.contiguous() for v in write))
+            x_c = torch.empty_like(x_c)
+        agg, post, logits, proj, rms, pre = _launch_fwd(
+            x_c, w, *params, n, eps, compute_h_eps, write
+        )
+        ctx.replay_write = bool(write) and hc_four.LOW_MEMORY and K == 4 * 1536
+        ctx.save_for_backward(None if ctx.replay_write else x_c, w, *params, proj, rms, pre, *write)
         # Outputs without a gradient (e.g. the residual alias when the caller keeps its own
         # residual) skip their term instead of streaming zeros.
         ctx.set_materialize_grads(False)
         ctx.n, ctx.eps = n, eps
         ctx.param_dtypes = tuple(p.dtype for p in (weight, alpha_pre, alpha_post, alpha_res, bias))
-        return agg, post, logits, x2d.view_as(x2d)
+        return agg, post, logits, x_c.view_as(x2d) if write else x2d.view_as(x2d)
 
     @staticmethod
     def backward(ctx, g_agg, g_post, g_logits, g_res):
-        x2d, w, ap, apo, ar, bias, proj, rms, pre = ctx.saved_tensors
+        x2d, w, ap, apo, ar, bias, proj, rms, pre, *write = ctx.saved_tensors
         n = ctx.n
+        if write:
+            from megatron.core.fusions import fused_mhc_kernels as kernels
+
+            original, hr, hp, y = write
+            original4 = original.view(*y.shape[:2], n, y.shape[-1])
+            if ctx.replay_write:
+                x2d = kernels._triton_h_post_bda_fwd(hr, original4, hp, y, None).view_as(original)
         dx, d_w, d_alpha, d_bias = _launch_bwd(
             x2d,
             w,
@@ -635,6 +711,13 @@ class _FusedMHCRead(torch.autograd.Function):
             _contig(g_logits, torch.float32),
             _contig(g_res, x2d.dtype),
         )
+        extra = ()
+        if write:
+            dhr, dr, dhp, dy, _ = kernels._triton_h_post_bda_bwd(
+                dx.view_as(original4), hr, original4, hp, y, None
+            )
+            dx = dr.view_as(original)
+            extra = (dhr, dhp, dy)
         w_dt, ap_dt, apo_dt, ar_dt, b_dt = ctx.param_dtypes
         return (
             dx,
@@ -646,6 +729,7 @@ class _FusedMHCRead(torch.autograd.Function):
             None,
             None,
             None,
+            *extra,
         )
 
 
@@ -659,6 +743,8 @@ def fused_mhc_read(
     n: int,
     eps: float = 1e-6,
     compute_h_eps: float = 1e-6,
+    *,
+    previous_write=(),
 ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
     """Fused mHC read: returns ``(aggregated, h_post, h_res_logits, residual)``.
 
@@ -669,6 +755,36 @@ def fused_mhc_read(
     """
     if not _HAVE_TRITON:
         raise RuntimeError("fused_mhc_read requires Triton")
+    if previous_write:
+        hc_four.validate_write(x2d, n, previous_write, identity=False)
     return _FusedMHCRead.apply(
-        x2d, weight, alpha_pre, alpha_post, alpha_res, bias, n, eps, compute_h_eps
+        x2d, weight, alpha_pre, alpha_post, alpha_res, bias, n, eps, compute_h_eps, *previous_write
     )
+
+
+class _ReplayMHCPost(torch.autograd.Function):
+    """Do not retain the 4C attention result for the MLP write's backward."""
+
+    @staticmethod
+    def forward(ctx, residual, hr, hp, y, old, old_hr, old_hp, old_y):
+        from megatron.core.fusions.fused_mhc_kernels import _triton_h_post_bda_fwd
+
+        ctx.save_for_backward(hr, hp, y, old, old_hr, old_hp, old_y)
+        streams = residual.unflatten(-1, (4, y.shape[-1]))
+        return _triton_h_post_bda_fwd(hr, streams, hp, y, None).view_as(residual)
+
+    @staticmethod
+    def backward(ctx, grad):
+        from megatron.core.fusions import fused_mhc_kernels as kernels
+
+        hr, hp, y, old, old_hr, old_hp, old_y = ctx.saved_tensors
+        original = old.unflatten(-1, (4, y.shape[-1]))
+        streams = kernels._triton_h_post_bda_fwd(old_hr, original, old_hp, old_y, None)
+        dhr, dr, dhp, dy, _ = kernels._triton_h_post_bda_bwd(
+            grad.reshape_as(streams), hr, streams, hp, y, None
+        )
+        # The combined read already propagates dr into the preceding attention write.
+        return dr.view_as(grad), dhr, dhp, dy, None, None, None, None
+
+
+replay_mhc_post = _ReplayMHCPost.apply

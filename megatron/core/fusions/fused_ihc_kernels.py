@@ -9,7 +9,7 @@ Each iHC connection is memory bound: the dominant traffic is the n-stream tensor
 streams as few times as possible:
 
 * ``ihc_pre_fused``: one kernel reads the streams once for the RMS statistic and the
-  2n gate projections (exact FP32 FMAs on CUDA cores -- only 2n output columns, so no MMA)
+  2n gate projections (FP32 FMAs by default, optionally BF16 MMA with split weights)
   and writes the read-gated aggregate. Its backward computes the
   gate gradients per row and then, in a single column-blocked pass, the stream gradient
   (aggregate + projection + RMS terms, plus the identity-residual gradient) and
@@ -33,6 +33,7 @@ import torch
 from torch import Tensor
 
 from megatron.core._rank_utils import log_single_rank
+from megatron.core.fusions import hc_four
 from megatron.core.fusions.fused_mhc_kernels import is_triton_available
 
 logger = logging.getLogger(__name__)
@@ -63,7 +64,7 @@ _ELEM_BLOCK_C = 256
 
 @functools.lru_cache(maxsize=None)
 def _device_supported(device_index: int) -> bool:
-    # The column-pass GEMMs use 3xTF32 tensor-core dots (Ampere or newer).
+    # Generic column-pass GEMMs use 3xTF32 tensor-core dots (Ampere or newer).
     return torch.cuda.get_device_capability(device_index)[0] >= 8
 
 
@@ -184,6 +185,13 @@ if _HAVE_TRITON:
         BLOCK_K: tl.constexpr,
         BLOCK_C: tl.constexpr,
         WRITE_AGG: tl.constexpr,
+        previous=None,
+        write_gate=None,
+        branch=None,
+        w2=None,
+        w3=None,
+        WRITE: tl.constexpr = False,
+        MMA: tl.constexpr = False,
     ):
         """Gates (and optionally the aggregate) for BLOCK_M rows of the [M, N*C] streams."""
         K: tl.constexpr = N * C
@@ -195,26 +203,50 @@ if _HAVE_TRITON:
         cols = tl.arange(0, NOUT_P2)
         col_mask = cols < NOUT
 
-        # Elementwise partial sums inside the loop; one reduction afterwards.
         ss2 = tl.zeros([BLOCK_M, BLOCK_K], dtype=tl.float32)
-        acc3 = tl.zeros([BLOCK_M, NOUT_P2, BLOCK_K], dtype=tl.float32)
+        if MMA:
+            # Eight output columns padded to one MMA tile. Split FP32 weights
+            # into three BF16 parts, as in the mHC projection.
+            acc16 = tl.zeros([BLOCK_M, 16], dtype=tl.float32)
+        else:
+            acc3 = tl.zeros([BLOCK_M, NOUT_P2, BLOCK_K], dtype=tl.float32)
         for k0 in range(0, K, BLOCK_K):
             ks = k0 + tl.arange(0, BLOCK_K)
-            k_mask = ks < K
-            x = tl.load(
-                x_ptr + rows64[:, None] * K + ks[None, :],
-                mask=row_mask[:, None] & k_mask[None, :],
-                other=0.0,
-            ).to(tl.float32)
+            offsets = rows64[:, None] * K + ks[None, :]
+            mask = row_mask[:, None] & (ks < K)[None, :]
+            if WRITE:
+                tl.static_assert(C % BLOCK_K == 0)
+                old = tl.load(previous + offsets, mask=mask, other=0.0).to(tl.float32)
+                hp = tl.load(write_gate + rows64 * N + k0 // C, mask=row_mask, other=0.0)
+                y = tl.load(branch + rows64[:, None] * C + (ks % C)[None, :], mask=mask, other=0.0)
+                raw = (old + hp[:, None] * y.to(tl.float32)).to(tl.bfloat16)
+                tl.store(x_ptr + offsets, raw, mask=mask)
+            else:
+                raw = tl.load(x_ptr + offsets, mask=mask, other=0.0)
+            x = raw.to(tl.float32)
             ss2 += x * x
-            w = tl.load(
-                fn_ptr + cols[:, None] * K + ks[None, :],
-                mask=col_mask[:, None] & k_mask[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            acc3 += x[:, None, :] * w[None, :, :]
+            if MMA:
+                out_idx = tl.arange(0, 16)
+                wi = out_idx[None, :] * K + ks[:, None]
+                valid = (ks < K)[:, None] & (out_idx < 8)[None, :]
+                acc16 = tl.dot(raw, tl.load(fn_ptr + wi, mask=valid, other=0.0), acc16)
+                acc16 = tl.dot(raw, tl.load(w2 + wi, mask=valid, other=0.0), acc16)
+                acc16 = tl.dot(raw, tl.load(w3 + wi, mask=valid, other=0.0), acc16)
+            else:
+                w = tl.load(
+                    fn_ptr + cols[:, None] * K + ks[None, :],
+                    mask=col_mask[:, None] & (ks < K)[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                acc3 += x[:, None, :] * w[None, :, :]
         ss = tl.sum(ss2, axis=1)
-        acc = tl.sum(acc3, axis=2)
+        if MMA:
+            acc, _ = tl.split(tl.permute(tl.reshape(acc16, (BLOCK_M, 2, 8)), (0, 2, 1)))
+        else:
+            acc = tl.sum(acc3, axis=2)
+        if WRITE:
+            # The aggregate below uses a different layout from the stores above.
+            tl.debug_barrier()
         gate = _ihc_gate_epilogue(
             acc,
             ss,
@@ -357,10 +389,11 @@ if _HAVE_TRITON:
         BLOCK_K: tl.constexpr,
         HAS_AGG: tl.constexpr,
         HAS_GRES: tl.constexpr,
+        PRECISION: tl.constexpr = "tf32x3",
     ):
         """Stream gradient and per-split partial projection-weight gradient for a K block.
 
-        Both projection terms are small GEMMs on tensor cores with 3xTF32 (FP32-accurate):
+        Both projection terms are small GEMMs using 3xTF32 or IEEE FP32:
         dx += dproj [BLOCK_M, NOUT_P2] @ fn [NOUT_P2, BLOCK_K] and
         dfn += dproj^T @ x (split over M; the splits are summed on the host side).
         """
@@ -397,7 +430,7 @@ if _HAVE_TRITON:
                 other=0.0,
             )
             coef = tl.load(coef_ptr + rows64, mask=row_mask, other=0.0)
-            dx = coef[:, None] * x + tl.dot(dproj, w, input_precision="tf32x3")
+            dx = coef[:, None] * x + tl.dot(dproj, w, input_precision=PRECISION)
             if HAS_AGG:
                 pre = tl.load(
                     pre_ptr + rows64[:, None] * N + stream_of_k[None, :], mask=mask2, other=0.0
@@ -415,7 +448,7 @@ if _HAVE_TRITON:
                 dx.to(dx_ptr.dtype.element_ty),
                 mask=mask2,
             )
-            dfn += tl.dot(tl.trans(dproj), x, input_precision="tf32x3")
+            dfn += tl.dot(tl.trans(dproj), x, input_precision=PRECISION)
 
         tl.store(
             ws_ptr + pid_s.to(tl.int64) * NOUT * K + cols[:, None] * K + ks[None, :],
@@ -585,7 +618,7 @@ if _HAVE_TRITON:
 # ============================================================================
 
 
-def _launch_map_fwd(x2d, fn, scale, base, n, rms_eps, hc_eps, magnitude, agg=None):
+def _launch_map_fwd(x2d, fn, scale, base, n, rms_eps, hc_eps, magnitude, agg=None, write=()):
     M, K = x2d.shape
     C = K // n
     dev = x2d.device
@@ -593,10 +626,18 @@ def _launch_map_fwd(x2d, fn, scale, base, n, rms_eps, hc_eps, magnitude, agg=Non
     post = torch.empty(M, n, device=dev, dtype=torch.float32)
     mixes = torch.empty(M, 2 * n, device=dev, dtype=torch.float32)
     r = torch.empty(M, device=dev, dtype=torch.float32)
-    grid = (triton.cdiv(M, _MAP_BLOCK_M),)
+    mma = hc_four.IHC_PROJECTION and agg is not None and hc_four.supported(x2d, n)
+    if mma:
+        from megatron.core.fusions.fused_mhc_read import _bf16_parts
+
+        w1, w2, w3 = _bf16_parts(fn.float())
+    else:
+        w1, w2, w3 = fn, None, None
+    block_m = 32 if mma else _MAP_BLOCK_M
+    grid = (triton.cdiv(M, block_m),)
     _ihc_map_fwd_kernel[grid](
         x2d,
-        fn,
+        w1,
         scale,
         base,
         pre,
@@ -611,10 +652,17 @@ def _launch_map_fwd(x2d, fn, scale, base, n, rms_eps, hc_eps, magnitude, agg=Non
         N=n,
         C=C,
         NOUT_P2=max(_next_pow2(2 * n), 2),
-        BLOCK_M=_MAP_BLOCK_M,
+        BLOCK_M=block_m,
         BLOCK_K=_MAP_BLOCK_K,
         BLOCK_C=_AGG_BLOCK_C,
         WRITE_AGG=agg is not None,
+        previous=write[0] if write else None,
+        write_gate=write[1] if write else None,
+        branch=write[2] if write else None,
+        w2=w2,
+        w3=w3,
+        WRITE=bool(write),
+        MMA=mma,
         num_warps=4,
     )
     return pre, post, mixes, r
@@ -668,12 +716,18 @@ def _launch_map_bwd(
         num_warps=4,
     )
 
-    num_k_blocks = triton.cdiv(K, _COLS_BLOCK_K)
-    num_m_blocks = triton.cdiv(M, _COLS_BLOCK_M)
-    split = max(
-        1, min(num_m_blocks, triton.cdiv(_COLS_PROGRAMS_PER_SM * _num_sms(dev.index), num_k_blocks))
+    tuned = (
+        hc_four.TUNE_COLUMNS and compute_dpre and g_res is not None and hc_four.supported(x2d, n)
     )
-    rows_per_split = triton.cdiv(num_m_blocks, split) * _COLS_BLOCK_M
+    block_m = 16 if tuned else _COLS_BLOCK_M
+    programs = 24 if tuned else _COLS_PROGRAMS_PER_SM
+    if hc_four.LOW_MEMORY and C == 1536 and hc_four.supported(x2d, n):
+        # Limit the temporary FP32 partial-weight buffer, retaining ordered reduction.
+        programs = 8
+    num_k_blocks = triton.cdiv(K, _COLS_BLOCK_K)
+    num_m_blocks = triton.cdiv(M, block_m)
+    split = max(1, min(num_m_blocks, triton.cdiv(programs * _num_sms(dev.index), num_k_blocks)))
+    rows_per_split = triton.cdiv(num_m_blocks, split) * block_m
     split = triton.cdiv(M, rows_per_split)
     dx = torch.empty_like(x2d)
     ws = torch.empty(split, 2 * n, K, device=dev, dtype=torch.float32)
@@ -692,11 +746,12 @@ def _launch_map_bwd(
         N=n,
         C=C,
         NOUT_P2=max(nout_p2, 16),
-        BLOCK_M=_COLS_BLOCK_M,
+        BLOCK_M=block_m,
         BLOCK_K=_COLS_BLOCK_K,
         HAS_AGG=compute_dpre,
         HAS_GRES=g_res is not None,
-        num_warps=4,
+        PRECISION="ieee" if tuned else "tf32x3",
+        num_warps=2 if tuned else 4,
     )
     d_fn = ws.sum(dim=0)
     d_base = dl.sum(dim=0)
@@ -770,27 +825,37 @@ class _IHCPreFused(torch.autograd.Function):
     """Gates + aggregate in one pass; also returns an alias of the streams for the residual."""
 
     @staticmethod
-    def forward(ctx, x, fn, scale, base, n, rms_eps, hc_eps, magnitude):
+    def forward(ctx, x, fn, scale, base, n, rms_eps, hc_eps, magnitude, *write):
         _check_ihc_inputs(x, fn, n)
         lead = x.shape[:-1]
         K = x.shape[-1]
         C = K // n
         x2d = x.reshape(-1, K).contiguous()
+        if write:
+            post_in, y = write
+            write = (x2d, post_in.contiguous(), y.contiguous())
+            x2d = torch.empty_like(x2d)
         fn_c, scale_c, base_c = fn.contiguous(), scale.contiguous(), base.contiguous()
         agg = torch.empty(x2d.shape[0], C, device=x.device, dtype=x.dtype)
         pre, post, mixes, r = _launch_map_fwd(
-            x2d, fn_c, scale_c, base_c, n, rms_eps, hc_eps, magnitude, agg=agg
+            x2d, fn_c, scale_c, base_c, n, rms_eps, hc_eps, magnitude, agg=agg, write=write
         )
-        ctx.save_for_backward(x2d, fn_c, scale_c, base_c, mixes, r, pre)
+        ctx.replay_write = bool(write) and hc_four.LOW_MEMORY and C == 1536
+        # For the identity write, dx aliases the residual gradient. Its input
+        # is only needed if we elect to reconstruct the intermediate streams.
+        saved_x = write[0] if ctx.replay_write else x2d
+        ctx.save_for_backward(saved_x, fn_c, scale_c, base_c, mixes, r, pre, *write[1:])
         ctx.n, ctx.magnitude, ctx.lead = n, magnitude, lead
         ctx.param_dtypes = (fn.dtype, scale.dtype, base.dtype)
-        return agg.view(*lead, C), post.view(*lead, n), x.view_as(x)
+        return agg.view(*lead, C), post.view(*lead, n), x2d.view_as(x) if write else x.view_as(x)
 
     @staticmethod
     def backward(ctx, g_agg, g_post, g_res):
-        x2d, fn, scale, base, mixes, r, pre = ctx.saved_tensors
+        x2d, fn, scale, base, mixes, r, pre, *write = ctx.saved_tensors
         n = ctx.n
         M, K = x2d.shape
+        if ctx.replay_write:
+            x2d = ihc_post(x2d.view(*ctx.lead, K), *write, None).view(M, K)
         if g_agg is None:
             g_agg = torch.zeros(M, K // n, device=x2d.device, dtype=x2d.dtype)
         if g_post is None:
@@ -810,6 +875,13 @@ class _IHCPreFused(torch.autograd.Function):
             g_res=None if g_res is None else g_res.reshape(M, K).contiguous(),
         )
         fn_dt, scale_dt, base_dt = ctx.param_dtypes
+        extra = ()
+        if write:
+            hp, y = write
+            _, dhp, dy, _ = _post_grads(
+                dx.view(*ctx.lead, K), hp.view(M, n), y.view(M, K // n), None, hp.dtype
+            )
+            extra = (dhp, dy)
         return (
             dx.view(*ctx.lead, K),
             d_fn.to(fn_dt),
@@ -819,6 +891,7 @@ class _IHCPreFused(torch.autograd.Function):
             None,
             None,
             None,
+            *extra,
         )
 
 
@@ -899,41 +972,42 @@ class _IHCPost(torch.autograd.Function):
             num_warps=4,
         )
         ctx.save_for_backward(post2d, y2d, bias)
-        ctx.dims = (s, b, n, C)
         ctx.post_dtype = post.dtype
-        ctx.has_bias = bias is not None
         return out
 
     @staticmethod
     def backward(ctx, go):
         post2d, y2d, bias = ctx.saved_tensors
-        s, b, n, C = ctx.dims
-        M = s * b
-        go2d = go.reshape(M, n * C).contiguous()
-        gy = torch.empty_like(y2d)
-        gpost = torch.empty(M, n, device=go.device, dtype=torch.float32)
-        _ihc_post_bwd_kernel[(triton.cdiv(M, _ELEM_BLOCK_M),)](
-            go2d,
-            post2d,
-            y2d,
-            bias if ctx.has_bias else y2d,
-            gy,
-            gpost,
-            M,
-            N=n,
-            N_P2=max(_next_pow2(n), 2),
-            C=C,
-            BLOCK_M=_ELEM_BLOCK_M,
-            BLOCK_C=_ELEM_BLOCK_C,
-            HAS_BIAS=ctx.has_bias,
-            num_warps=4,
-        )
-        g_bias = None
-        if ctx.has_bias:
-            g_bias = (
-                (go2d.view(M, n, C).float() * post2d.unsqueeze(-1)).sum(dim=(0, 1)).to(bias.dtype)
-            )
-        return go, gpost.view(s, b, n).to(ctx.post_dtype), gy.view(s, b, C), g_bias
+        return _post_grads(go, post2d, y2d, bias, ctx.post_dtype)
+
+
+def _post_grads(go, post2d, y2d, bias, post_dtype):
+    s, b, _ = go.shape
+    n, C = post2d.shape[-1], y2d.shape[-1]
+    M = s * b
+    go2d = go.reshape(M, n * C).contiguous()
+    gy = torch.empty_like(y2d)
+    gpost = torch.empty(M, n, device=go.device, dtype=torch.float32)
+    _ihc_post_bwd_kernel[(triton.cdiv(M, _ELEM_BLOCK_M),)](
+        go2d,
+        post2d,
+        y2d,
+        bias if bias is not None else y2d,
+        gy,
+        gpost,
+        M,
+        N=n,
+        N_P2=max(_next_pow2(n), 2),
+        C=C,
+        BLOCK_M=_ELEM_BLOCK_M,
+        BLOCK_C=_ELEM_BLOCK_C,
+        HAS_BIAS=bias is not None,
+        num_warps=4,
+    )
+    g_bias = None
+    if bias is not None:
+        g_bias = (go2d.view(M, n, C).float() * post2d.unsqueeze(-1)).sum(dim=(0, 1)).to(bias.dtype)
+    return go, gpost.view(s, b, n).to(post_dtype), gy.view(s, b, C), g_bias
 
 
 # ============================================================================
@@ -968,10 +1042,18 @@ def ihc_pre_fused(
     rms_eps: float,
     hc_eps: float,
     magnitude: float,
+    *,
+    previous_write=(),
 ) -> Tuple[Tensor, Tensor, Tensor]:
     """``(aggregate [.., C], post [.., n], residual alias)`` from streams ``[.., n*C]``."""
     if _use_triton(x, fn):
-        return _IHCPreFused.apply(x, fn, scale, base, n, rms_eps, hc_eps, magnitude)
+        if previous_write:
+            hc_four.validate_write(x, n, previous_write, identity=True)
+        return _IHCPreFused.apply(
+            x, fn, scale, base, n, rms_eps, hc_eps, magnitude, *previous_write
+        )
+    if previous_write:
+        raise RuntimeError("Combined iHC write/read requires Triton")
     from megatron.core.transformer.identity_hyper_connection import (
         torch_ihc_aggregate,
         torch_ihc_mappings,

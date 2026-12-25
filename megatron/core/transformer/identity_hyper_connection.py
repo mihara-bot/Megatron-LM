@@ -194,6 +194,7 @@ class IdentityHyperConnectionModule(MegatronModule):
         return_residual: bool = False,
         *,
         checkpoint_fn: Callable[..., Tensor] | None = None,
+        previous_write=(),
     ) -> tuple[Tensor, None, Tensor] | tuple[Tensor, None, Tensor, Tensor]:
         """Return the read, absent transport, write gate and optional residual alias."""
         if self.config.mhc_fused_backend == "triton":
@@ -215,8 +216,11 @@ class IdentityHyperConnectionModule(MegatronModule):
                     self.rms_eps,
                     self.hc_eps,
                     self.magnitude,
+                    previous_write=previous_write,
                 )
         else:
+            if previous_write:
+                raise ValueError("Combined iHC write/read requires an eager fused read")
             gates, streams, residual = BroadcastTensorFused.apply(hidden_states, native_fused_add_3)
             pre, post = self.compute_mappings(gates)
             if mhc_recompute_manager is not None or checkpoint_fn is not None:

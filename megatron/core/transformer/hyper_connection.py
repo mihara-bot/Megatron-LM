@@ -659,6 +659,7 @@ class HyperConnectionModule(MegatronModule):
         return_residual: bool = False,
         *,
         checkpoint_fn: Callable[..., Tensor] | None = None,
+        previous_write=(),
     ) -> Tuple[Tensor, ...]:
         """
         Full mHC forward pass.
@@ -694,6 +695,13 @@ class HyperConnectionModule(MegatronModule):
         # other ranks. alpha_* and bias are this module's own parameters: its pre-hook
         # covers them.
         ensure_params_ready((self.mapping_proj.weight,))
+        if previous_write:
+            if mhc_recompute_manager is not None or not self.fuses_read_residual(
+                hidden_states, checkpoint_fn
+            ):
+                raise ValueError("Combined mHC write/read requires an eager fused read")
+            result = self._forward_read_fused(hidden_states, previous_write)
+            return result if return_residual else result[:3]
         if mhc_recompute_manager is not None or checkpoint_fn is not None:
             result = self._forward_with_checkpoint(
                 hidden_states, mhc_recompute_manager, checkpoint_fn=checkpoint_fn
@@ -748,7 +756,7 @@ class HyperConnectionModule(MegatronModule):
         return fused_mhc_read_supported(hidden_states)
 
     def _forward_read_fused(
-        self, hidden_states: Tensor
+        self, hidden_states: Tensor, previous_write=()
     ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
         """Mappings and aggregate in one Triton op; same outputs as ``_forward_normal``.
 
@@ -769,6 +777,7 @@ class HyperConnectionModule(MegatronModule):
                 n,
                 self.norm_eps,
                 self.compute_h_eps,
+                previous_write=previous_write,
             )
         h_res = self._sinkhorn_op(
             h_res_logits.view(s, b, n, n), self.sinkhorn_iterations, self.sinkhorn_eps
@@ -1085,9 +1094,7 @@ class HyperConnectionResidualConnection(ResidualConnection):
         if num_residual_streams is None:
             num_residual_streams = config.mhc_num_residual_streams
         super().__init__(
-            num_residual_streams * config.hidden_size,
-            config.hidden_size,
-            operation=operation,
+            num_residual_streams * config.hidden_size, config.hidden_size, operation=operation
         )
         if use_input_residual and operation != "read":
             raise ValueError("use_input_residual is only supported for mHC reads.")

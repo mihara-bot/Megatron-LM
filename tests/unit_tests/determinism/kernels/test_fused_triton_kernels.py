@@ -576,6 +576,120 @@ def test_ihc_replays_fwd_bwd(split):
     assert_replays_bit_exact(run, (x, fn, scale, base, bias), replays=3, what="iHC")
 
 
+@pytest.mark.parametrize("source,target", [(3, 4), (4, 3)])
+def test_mhc_depth_replay(source, target):
+    from megatron.core.transformer.mhc_depth import compiled_mix_streams, compiled_resize_streams
+
+    seeded()
+    x = _mhc_rand(32, 2, source * 128)
+    matrix = _mhc_rand(target, source, dtype=torch.float32)
+    assert_replays_bit_exact(
+        lambda v: compiled_resize_streams(v, source, target), (x,), what="mHC resize"
+    )
+    assert_replays_bit_exact(compiled_mix_streams, (x, matrix), what="mHC mix")
+
+
+def _require_hc4():
+    if torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip("HC4 fast paths require Hopper")
+
+
+def test_hc4_sinkhorn_backward(monkeypatch):
+    from megatron.core.fusions import hc_four
+
+    _require_hc4()
+    seeded()
+    x = _mhc_rand(257, 2, 4, 4, dtype=torch.float32)
+    grad = torch.randn_like(x)
+
+    def run(v):
+        return fused_mhc_kernels.fused_sinkhorn(v, 20, 1e-6, backend="triton")
+
+    monkeypatch.setattr(hc_four, "SINKHORN", False)
+    (expected,) = torch.autograd.grad(run(x), x, grad)
+    monkeypatch.setattr(hc_four, "SINKHORN", True)
+    (actual,) = torch.autograd.grad(run(x), x, grad)
+    torch.testing.assert_close(actual, expected, rtol=1e-4, atol=2e-6)
+    assert_replays_bit_exact(run, (x,), grad_outputs={"out": grad}, what="HC4 Sinkhorn")
+
+
+@pytest.mark.parametrize("identity", [True, False])
+@pytest.mark.parametrize("c", [768, 1024, 1280, 1536])
+def test_hc4_write_read(monkeypatch, identity, c):
+    """Compare the combined boundary and every input VJP to separate production kernels."""
+    from megatron.core.fusions import fused_ihc_kernels as ihc
+    from megatron.core.fusions import fused_mhc_read as mhc
+    from megatron.core.fusions import hc_four
+
+    _require_hc4()
+    seeded()
+    # Same C, much shorter sequence for CI. Exercise unaligned row tails.
+    s, b, n = 67, 2, 4
+    monkeypatch.setattr(hc_four, "SHAPES", {(s * b, c)})
+    f32 = torch.float32
+    x = _mhc_rand(s, b, n * c)
+    y = _mhc_rand(s, b, c)
+    hp = _mhc_rand(s, b, n, dtype=f32 if identity else x.dtype)
+    w = _mhc_rand(8 if identity else 24, n * c, dtype=f32)
+    if identity:
+        params = (_mhc_rand(2, dtype=f32), _mhc_rand(8, dtype=f32))
+    else:
+        params = (
+            _mhc_rand(s, b, n, n),
+            *[_mhc_rand(1, dtype=f32) for _ in range(3)],
+            _mhc_rand(24, dtype=f32),
+        )
+    inputs = (x, y, hp, w, *params)
+
+    def run(x, y, hp, w, *params):
+        combined = hc_four.WRITE_READ
+        if identity:
+            raw = x if combined else ihc.ihc_post(x, hp, y, None)
+            a, p, r = ihc.ihc_pre_fused(
+                raw, w, *params, n, 1e-5, 1e-6, 2.0, previous_write=(hp, y) if combined else ()
+            )
+            return ihc.ihc_post(r, p, a, None)
+        hr, *gates = params
+
+        def post(r, h, p, v):
+            return fused_mhc_kernels.fused_h_post_bda(
+                h, r.view(s, b, n, c), p, v, None, backend="triton"
+            ).view_as(x)
+
+        raw = x if combined else post(x, hr, hp, y)
+        a, p, logits, r = mhc.fused_mhc_read(
+            raw.flatten(0, 1), w, *gates, n, previous_write=(hr, hp, y) if combined else ()
+        )
+        h = fused_mhc_kernels.fused_sinkhorn(
+            logits.view(s, b, n, n), 20, 1e-6, backend="triton"
+        ).to(x.dtype)
+        args = (r.view_as(x), h, p.view(s, b, n).to(x.dtype), a.view_as(y))
+        if combined and hc_four.LOW_MEMORY:
+            return mhc.replay_mhc_post(*args, x, hr, hp, y)
+        return post(*args)
+
+    grad = torch.randn_like(x)
+
+    def evaluate():
+        out = run(*inputs)
+        return (out.detach(), *torch.autograd.grad(out, inputs, grad))
+
+    for flag in ("WRITE_READ", "LOW_MEMORY", "IHC_PROJECTION", "SINKHORN", "TUNE_COLUMNS"):
+        monkeypatch.setattr(hc_four, flag, False)
+    expected = evaluate()
+    monkeypatch.setattr(hc_four, "TUNE_COLUMNS", True)
+    for combined, mma in [(False, False), (True, False)] + (
+        [(False, True), (True, True)] if identity else []
+    ):
+        monkeypatch.setattr(hc_four, "WRITE_READ", combined)
+        monkeypatch.setattr(hc_four, "IHC_PROJECTION", mma)
+        monkeypatch.setattr(hc_four, "LOW_MEMORY", combined and c == 1536)
+        for got, ref in zip(evaluate(), expected):
+            error = (got.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-8)
+            assert error < 0.01, (c, combined, mma, got.shape, error)
+    assert_replays_bit_exact(run, inputs, grad_outputs={"out": grad}, what="HC4 boundary")
+
+
 @pytest.mark.parametrize("backend", _MHC_BACKENDS)
 def test_mhc_sinkhorn_replays_fwd_bwd(backend):
     if backend == "triton" and not fused_mhc_kernels.is_triton_available():

@@ -9,6 +9,7 @@ from typing import Optional
 
 from torch import Tensor
 
+from megatron.core.fusions import hc_four
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.hyper_connection import (
@@ -16,7 +17,7 @@ from megatron.core.transformer.hyper_connection import (
     HyperConnectionResidualConnection,
 )
 from megatron.core.transformer.identity_hyper_connection import resolve_hyper_connection_spec
-from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.identity_op import IdentityFuncOp, IdentityOp
 from megatron.core.transformer.mhc_depth import (
     MHCStreamTransition,
     compiled_resize_streams,
@@ -180,6 +181,7 @@ class HyperConnectionTransformerLayer(
         # local CUDA-graph capture bypasses __call__ after the block was finalized, so it sees
         # None and runs mHC eagerly, like TE capture.
         self._mhc_recompute_context: ResidualStreamRecomputeContext | None = None
+        self._hc4_read = self._hc4_replay = None
 
     def __call__(self, *args, **kwargs):
         # Remove the context from kwargs because CUDA graphs cannot accept its live manager.
@@ -205,10 +207,12 @@ class HyperConnectionTransformerLayer(
                 legacy_manager, is_block_end=legacy_manager.is_last_layer_in_recompute_block
             )
         self._mhc_recompute_context = context
+        self._hc4_read = self._hc4_replay = None
         try:
             return super().__call__(*args, **kwargs)
         finally:
             self._mhc_recompute_context = None
+            self._hc4_read = self._hc4_replay = None
 
     def _forward_attention(self, hidden_states, /, *args, **kwargs):
         """Change the residual width once, before this layer's first read (DA-mHC)."""
@@ -276,6 +280,13 @@ class HyperConnectionTransformerLayer(
                 "Pass the mHC recompute context through the layer call, not the base schedule."
             )
         owner = self.mlp_hyper_connection if is_mlp else self.self_attention_hyper_connection
+        if is_mlp and hc_four.WRITE_READ and self._hc4_read is not None:
+            value, state = self._hc4_read
+            self._hc4_read = None
+            if hidden_states is state[0]:
+                return value, state
+            # An intervening hook replaced the stream. Respect the replacement.
+            self._hc4_replay = None
         # Pass replay state to the adapter while preserving the shared schedule's
         # existing mHC norm and offload behavior.
         return apply_module(connection)(
@@ -299,6 +310,22 @@ class HyperConnectionTransformerLayer(
                 "Pass the mHC recompute context through the layer call, not the base schedule."
             )
         owner = self.mlp_hyper_connection if is_mlp else self.self_attention_hyper_connection
+        if hc_four.WRITE_READ and self._mhc_recompute_context is None:
+            y, bias = branch_output if isinstance(branch_output, tuple) else (branch_output, None)
+            if not is_mlp and bias is None and self._can_combine_hc4(state, y):
+                # Invoke the MLP owner normally so parameter-gather hooks still run.
+                value, hr, hp, residual = apply_module(self.mlp_hyper_connection)(
+                    state[0], return_residual=True, previous_write=(*state[1:], y)
+                )
+                next_state = (residual, hp) if hr is None else (residual, hr, hp)
+                self._hc4_read = value, next_state
+                if hr is not None and hc_four.LOW_MEMORY and y.shape[-1] == 1536:
+                    self._hc4_replay = (*state, y)
+                return residual
+            if is_mlp and self._hc4_replay is not None and bias is None:
+                from megatron.core.fusions.fused_mhc_read import replay_mhc_post
+
+                return replay_mhc_post(*state, y, *self._hc4_replay)
         return apply_module(connection)(
             branch_output,
             state=state,
@@ -309,6 +336,31 @@ class HyperConnectionTransformerLayer(
             ),
             recompute_context=self._residual_recompute_context(is_mlp=is_mlp),
         )
+
+    def _can_combine_hc4(self, state, y):
+        """Only the dense, bias-free, attention-to-MLP boundary within this call."""
+        owner = self.mlp_hyper_connection
+        if not (
+            owner is not None
+            and self.training
+            and not self.is_moe_layer
+            and self.config.use_fused_mhc
+            and self.hidden_dropout == 0
+            and not self.config.add_bias_linear
+            and self.config.cuda_graph_impl == "none"
+            and not self.config.cpu_offloading
+            and not getattr(self.config, "fine_grained_activation_offloading", False)
+            and self.config.mhc_depth_layout == "uniform"
+            and isinstance(self.cross_attention, IdentityOp)
+            and isinstance(self.cross_attn_bda, IdentityFuncOp)
+            and hc_four.supported(state[0], self.num_residual_streams)
+            and y.dtype == state[0].dtype
+            and y.shape == (*state[0].shape[:2], self.config.hidden_size)
+        ):
+            return False
+        if getattr(owner, "identity_residual", False):
+            return owner._pre_fused_op is not None
+        return owner.fuses_read_residual(state[0])
 
     def _run_input_layernorm(self, hidden_states):
         """Use the shared attention schedule with the call's mHC norm manager."""

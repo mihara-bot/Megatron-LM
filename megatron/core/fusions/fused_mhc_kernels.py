@@ -32,6 +32,7 @@ import torch
 from torch import Tensor
 
 from megatron.core._rank_utils import log_single_rank, safe_get_rank
+from megatron.core.fusions import hc_four
 
 logger = logging.getLogger(__name__)
 LOG2E = math.log2(math.e)
@@ -212,7 +213,7 @@ if _TRITON_AVAILABLE:
         mat_ptrs = base + offs_r[:, None] * HC + offs_c[None, :]
 
         logits = tl.load(inp_ptr + mat_ptrs, mask=valid, other=0.0).to(tl.float32)
-        logits = tl.where(valid, logits, -1e30)   # finite: padded rows must not give NaN
+        logits = tl.where(valid, logits, -1e30)  # finite: padded rows must not give NaN
         row_max = tl.max(logits, axis=1)
         # Subtract row_max before exp to keep the exponent numerically stable.
         M = tl.where(valid, tl.exp2((logits - row_max[:, None]) * TLOG2E), 0.0)
@@ -297,9 +298,7 @@ if _TRITON_AVAILABLE:
             grad = grad / (col_s[None, :] + eps)
             col_corr = tl.sum(grad * M, axis=0)
             grad = tl.where(valid, grad - col_corr[None, :], 0.0)
-            M = tl.load(ws_M_ptr + M_ws_base + (2 * t + 1) * HC_P2 * HC_P2 + ws_tile).to(
-                tl.float32
-            )
+            M = tl.load(ws_M_ptr + M_ws_base + (2 * t + 1) * HC_P2 * HC_P2 + ws_tile).to(tl.float32)
 
             row_s = tl.load(ws_rs_ptr + (v_ws_base + t) * HC_P2 + offs_r).to(tl.float32)
             if t == 0:
@@ -315,6 +314,35 @@ if _TRITON_AVAILABLE:
         M_init = tl.load(M_init_ptr + mat_ptrs, mask=valid, other=0.0).to(tl.float32)
         grad = grad * M_init
         tl.store(grad_inp_ptr + mat_ptrs, grad.to(grad_inp_ptr.dtype.element_ty), mask=valid)
+
+    @triton.jit
+    def _sinkhorn4_bwd(go, init, dx, eps):
+        """Two 4x4 matrices per warp. Keep the 20-step normalization tape local."""
+        offsets = tl.program_id(0) * 32 + tl.arange(0, 32)
+        start = tl.reshape(tl.load(init + offsets), (2, 4, 4))
+        a = start
+        tape = ()
+        for step in tl.static_range(20):
+            rows = tl.sum(a, axis=2)
+            if step == 0:
+                b = a / rows[:, :, None] + eps
+            else:
+                rows = rows + eps
+                b = a / rows[:, :, None]
+            cols = tl.sum(b, axis=1) + eps
+            a = b / cols[:, None, :]
+            tape += ((rows, b, cols, a),)
+
+        grad = tl.reshape(tl.load(go + offsets), (2, 4, 4))
+        for rev in tl.static_range(20):
+            rows, b, cols, a = tape[19 - rev]
+            grad = grad / cols[:, None, :]
+            grad = grad - tl.sum(grad * a, axis=1)[:, None, :]
+            grad = grad / rows[:, :, None]
+            if rev == 19:
+                b = b - eps
+            grad = grad - tl.sum(grad * b, axis=2)[:, :, None]
+        tl.store(dx + offsets, tl.reshape(grad * start, (32,)))
 
     def _triton_sinkhorn_fwd(
         input_logits: Tensor, num_iterations: int, eps: float = 1e-6
@@ -341,6 +369,17 @@ if _TRITON_AVAILABLE:
         grad_input = torch.empty(N_batch, hc, hc, dtype=grad_output.dtype, device=dev)
         go = grad_output.contiguous().view(N_batch, hc, hc)
         mi = M_init.contiguous().view(N_batch, hc, hc)
+        if (
+            hc_four.SINKHORN
+            and hc == 4
+            and num_iterations == 20
+            and N_batch > 0
+            and N_batch % 2 == 0
+            and mi.dtype == go.dtype == torch.float32
+            and torch.cuda.get_device_capability(dev) == (9, 0)
+        ):
+            _sinkhorn4_bwd[(N_batch // 2,)](go, mi, grad_input, eps, num_warps=1)
+            return grad_input.view(original_shape)
         hc_p2 = triton.next_power_of_2(hc)
         ws_M = torch.empty(
             N_batch * 2 * num_iterations * hc_p2 * hc_p2, dtype=torch.float32, device=dev
