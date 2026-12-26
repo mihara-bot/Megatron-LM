@@ -1,7 +1,11 @@
 """CPU checks of frozen interventions, teacher selection and training transport."""
 
 import json
+import os
+import shlex
+import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -10,7 +14,7 @@ import torch
 
 from ladder.DAHC.dense import probe, run
 from ladder.DAHC.ticket import experiment as exp
-from ladder.DAHC.ticket import p1_mean, report, submit
+from ladder.DAHC.ticket import p1_mean, pretrain, report, submit
 from ladder.DAHC.ticket.probe import evaluate, measure
 
 
@@ -129,7 +133,8 @@ def test_probe(tmp_path, qwen, n, monkeypatch):
 
 
 def test_teacher_selection(tmp_path, monkeypatch):
-    for seed in exp.SEEDS:
+    teachers = {}
+    for i, seed in enumerate(exp.SEEDS, start=1):
         tag = exp.key("llama3", 4, seed)
         d = tmp_path / "probe" / tag
         (d / "p0").mkdir(parents=True)
@@ -137,32 +142,45 @@ def test_teacher_selection(tmp_path, monkeypatch):
             d / "manifest.json",
             dict(tag=tag, seed=seed, family="llama3", width=4, stage_size="full", iteration=55000),
         )
-        run.save(d / "calibration.json", dict(matrices=dict(matched=[seed])))
+        perm = np.roll(np.arange(4), i)
+        teachers[seed] = np.tile(np.eye(4)[:, perm], (40, 1, 1))
+        counts = np.zeros((40, 4**4), dtype=int)
+        counts[:, sum(int(src) * 4**j for j, src in enumerate(perm))] = 2
+        cal = exp.calibrate(dict(mean=teachers[seed], counts=counts, sharp_counts=counts, tokens=2))
+        run.save(d / "calibration.json", cal)
         run.save(
             d / "p0/results.json",
             dict(
                 manifest=exp.digest(d / "manifest.json"),
                 calibration=exp.digest(d / "calibration.json"),
+                results={name: {} for name in exp.cases("p0", cal["stats"])},
             ),
         )
     for seed in exp.SEEDS:
         for arm in ("matched", "cross", "static", "dynamic"):
             spec = exp.training_spec(tmp_path, "llama3", 4, seed, arm)
-            assert spec["matrices"] == [seed if arm != "cross" else sum(exp.SEEDS) - seed]
+            source = seed if arm != "cross" else sum(exp.SEEDS) - seed
+            assert spec["teacher"] == exp.key("llama3", 4, source)
+            np.testing.assert_array_equal(spec["matrices"], teachers[source])
     calls = []
 
     def fake_slurm(cmd, text, env=None):
         if cmd[0] == "squeue":
             return "ht-llama3_n4_is5678-cross-20\n"
         assert cmd[0] == "sbatch" and env["CHAIN"] == "ladder/DAHC/ticket/train.sh"
+        assert "DRY_RUN" not in env
         name = cmd[cmd.index("-J") + 1]
         ticket = tmp_path / "train" / name / "ticket.json"
         assert env["TICKET_SHA256"] == exp.digest(ticket)
         calls.append(name)
         return "99\n"
 
+    other = tmp_path / "train/ht-llama3_n4_is5678-cross-20"
+    other.mkdir(parents=True)
+    run.save(other / "ticket.json", exp.training_spec(tmp_path, "llama3", 4, 5678, "cross"))
     monkeypatch.setattr(submit.subprocess, "check_output", fake_slurm)
     monkeypatch.setenv("USER", "test")
+    monkeypatch.setenv("DRY_RUN", "1")
     monkeypatch.setattr(
         sys, "argv", ["submit", "p2", "--root", str(tmp_path), "--arm", "cross", "--submit"]
     )
@@ -172,13 +190,77 @@ def test_teacher_selection(tmp_path, monkeypatch):
     (tmp_path / "train" / calls[0] / "done").touch()
     submit.main()
     assert len(calls) == 1
+    done = json.loads((d / "p0/results.json").read_text())
+    del done["results"]["all.mean"]
+    run.save(d / "p0/results.json", done)
+    with pytest.raises(ValueError, match="Incomplete P0"):
+        exp.training_spec(tmp_path, "llama3", 4, 5678, "matched")
     run.save(d / "calibration.json", {})
     with pytest.raises(ValueError, match="Modified"):
         exp.training_spec(tmp_path, "llama3", 4, 5678, "matched")
 
 
-@pytest.mark.parametrize("mode", ["fixed", "mean", "static", "dynamic"])
-def test_train_transport(tmp_path, mode):
+def test_teacher_free_check(tmp_path, monkeypatch, capsys):
+    spec = exp.training_spec(tmp_path, "llama3", 4, 5678, "learnable_static")
+    assert spec["mode"] == "learnable_static"
+    assert spec["teacher"] is spec["matrices"] is spec["calibration"] is None
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["submit", "p3", "--arm", "learnable_static", "--root", str(tmp_path), "--check"],
+    )
+    monkeypatch.setattr(submit.subprocess, "check_output", lambda *a, **kw: pytest.fail("Slurm"))
+    submit.main()
+    assert "Checked 2 jobs" in capsys.readouterr().out
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    "arm,budget,exits",
+    [
+        ("original", "20", [8800, 11000]),
+        ("mean", "50", [22000, 27500]),
+        ("dynamic", "100", [None]),
+        ("learnable_static", "smoke", [10, 20]),
+    ],
+)
+def test_train_chain(tmp_path, arm, budget, exits):
+    env = dict(os.environ, CHAIN="ladder/DAHC/ticket/train.sh", DRY_RUN="1", NNODES="2")
+    for name in list(env):
+        if name.startswith("SLURM_"):
+            del env[name]
+    out = subprocess.check_output(
+        ["bash", "ladder/launch/chain.sbatch", "llama3", "4", "5678", arm, budget, str(tmp_path)],
+        cwd=Path(__file__).resolve().parents[2],
+        env=env,
+        text=True,
+    )
+    cmds = [
+        shlex.split(s) for s in out.splitlines() if s.startswith("-m ladder.DAHC.ticket.pretrain ")
+    ]
+    assert len(cmds) == len(exits)
+    for i, (cmd, stop) in enumerate(zip(cmds, exits)):
+        for flag, expected in [
+            ("--seed", "1234"),
+            ("--init-seed", "5678"),
+            ("--optimizer", "muon"),
+            ("--mhc-num-residual-streams", "4"),
+            ("--global-batch-size", "256"),
+        ]:
+            assert cmd[cmd.index(flag) + 1] == expected
+        assert "--use-fused-mhc" not in cmd
+        assert ("--mhc-ticket-path" in cmd) == (arm != "original")
+        assert ("--exit-on-missing-checkpoint" in cmd) == (i == 1)
+        if stop is not None:
+            assert cmd[cmd.index("--exit-interval") + 1] == str(stop)
+        else:
+            assert "--exit-interval" not in cmd
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("n", [3, 4])
+@pytest.mark.parametrize("mode", ["fixed", "mean", "static", "dynamic", "learnable_static"])
+def test_train_transport(tmp_path, mode, n):
     try:
         from megatron.core.transformer.hyper_connection import (
             HyperConnectionModule,
@@ -187,7 +269,6 @@ def test_train_transport(tmp_path, mode):
         from megatron.core.transformer.mhc_ticket import apply_ticket
         from megatron.core.transformer.transformer_config import TransformerConfig
 
-        n = 3
         path = tmp_path / "ticket.json"
         cfg = TransformerConfig(
             num_layers=1,
@@ -202,10 +283,12 @@ def test_train_transport(tmp_path, mode):
         if error.name == "triton":
             pytest.skip("Megatron imports GPU-only MoE and SSM modules")
         raise
-    matrix = torch.eye(n)[:, [1, 2, 0]]
+    matrix = torch.eye(n).roll(1, 0)
     if mode == "mean":
         matrix = 0.6 * matrix + 0.4 / n
     doc = dict(format="hres-ticket-v1", depth=1, width=n, mode=mode, matrices=[matrix.tolist()] * 2)
+    if mode == "learnable_static":
+        doc["matrices"] = None
     run.save(path, doc)
     hc = HyperConnectionModule(cfg, 1)
     layer = SimpleNamespace(
@@ -225,8 +308,10 @@ def test_train_transport(tmp_path, mode):
     torch.testing.assert_close(pre, old_pre)
     torch.testing.assert_close(post, old_post)
     target = matrix if mode in ("fixed", "mean") else 0.5 * matrix + 0.5 / n
+    if mode == "learnable_static":
+        target = torch.full_like(matrix, 1 / n)
     torch.testing.assert_close(h, target.expand_as(h))
-    assert h.requires_grad == (mode in ("static", "dynamic"))
+    assert h.requires_grad == (mode in ("static", "dynamic", "learnable_static"))
     streams = x.view(5, 2, n, 8)
     branch = torch.randn_like(streams[:, :, 0, :])
     y = native_h_post_bda(h, streams, post, branch, None)
@@ -244,21 +329,56 @@ def test_train_transport(tmp_path, mode):
         with torch.no_grad():
             hc.mapping_proj.weight[-1].fill_(1)
         assert hc.compute_mappings(x)[2][..., 0, 0].std() > 0
-    assert torch.equal(hc.ticket_matrix, matrix)
-    assert "ticket_matrix" in hc.state_dict()
+    if mode == "learnable_static":
+        assert "ticket_matrix" not in hc.state_dict()
+        assert hc.bias[2 * n :].count_nonzero() == 0
+        assert hc.bias.grad[2 * n :].norm() > 0
+        torch.optim.AdamW(hc.parameters(), lr=1e-2).step()
+        updated = hc.compute_mappings(x)[2]
+        assert not torch.allclose(h, updated)
+        torch.testing.assert_close(updated, updated[0, 0].expand_as(updated))
+        for axis in (-1, -2):
+            torch.testing.assert_close(updated.sum(axis), torch.ones_like(pre))
+    else:
+        assert torch.equal(hc.ticket_matrix, matrix)
+        assert "ticket_matrix" in hc.state_dict()
     restored = HyperConnectionModule(cfg, 1)
     layer.self_attention_hyper_connection = restored
     layer.mlp_hyper_connection = HyperConnectionModule(cfg, 1)
     apply_ticket([layer], cfg)
     restored.load_state_dict(hc.state_dict(), strict=True)
     torch.testing.assert_close(restored.compute_mappings(x), hc.compute_mappings(x))
+    model = torch.nn.Module()
+    model.self_attention_hyper_connection = restored
+    model.mlp_hyper_connection = layer.mlp_hyper_connection
+    path = tmp_path / "diagnostics/main/train_0000000.json"
+    state = torch.get_rng_state()
+    outputs = pretrain.snapshot(model, lambda: [m(x) for m in model.children()], path, 0)
+    assert torch.equal(state, torch.get_rng_state())
+    assert not any(m._forward_hooks for m in model.children())
+    assert outputs[0][0].requires_grad
+    attn, mlp = json.loads(path.read_text())["sites"]
+    assert 0 < attn["difference_energy"] < 1
+    np.testing.assert_allclose(attn["mean"], outputs[0][1].detach().mean((0, 1)), atol=1e-6)
+    if mode in ("static", "dynamic"):
+        assert mlp["alpha_mean"] == pytest.approx(0.5)
+        assert mlp["alpha_std"] == pytest.approx(0, abs=1e-6)
+        if mode == "dynamic":
+            assert attn["alpha_std"] > 0
+    else:
+        assert "alpha_mean" not in attn
     cfg.use_fused_mhc = True
     with pytest.raises(ValueError, match="native uniform"):
         cfg.__post_init__()
 
 
 def test_endpoints(tmp_path):
-    for arm, loss in [("matched", 2.5), ("cross", 2.55)]:
+    for arm, loss in [
+        ("matched", 2.5),
+        ("cross", 2.55),
+        ("mean", 2.51),
+        ("learnable_static", 2.49),
+    ]:
         d = tmp_path / f"train/ht-llama3_n4_is1234-{arm}-20"
         d.mkdir(parents=True)
         (d / "done").write_text("56 tpp20 11000")
@@ -266,6 +386,8 @@ def test_endpoints(tmp_path):
         (d / "test-tpp20-56.1.out").write_text(
             "== llama3_r2 + muon_mhc4: N_eff 586927360, 1048576 tokens/iter, warmup 500, LR 2e-3\n"
             "== run /abc, mode branch (tpp20), target iteration 11000\n"
+            " iteration 10500/ 55000 | elapsed time per iteration (ms): 500.0 |"
+            " learning rate: 1e-3 | lm loss: 3.3 | grad norm: 0.7 |\n"
             " validation loss at iteration 10500 | lm loss value: 3.1\n"
             f" validation-all loss at iteration 11000 | lm loss value: {loss}\n"
             " validation-science loss at iteration 11000 | lm loss value: 2.2\n"
@@ -273,11 +395,24 @@ def test_endpoints(tmp_path):
     rows = {r["arm"]: r for r in report.training(tmp_path, 20)}
     assert rows["cross"]["vs_matched"] == pytest.approx(0.05)
     assert rows["matched"]["vs_original"] is None
+    assert rows["learnable_static"]["vs_mean"] == pytest.approx(-0.02)
+    series = list(report.curves(tmp_path, 20))
+    assert len(series) == 8
+    assert series[0]["grad_norm"] == 0.7 and series[0]["tokens_per_s"] == 2097152
+    assert series[0]["train_loss"] == 3.3 and series[0]["valid_loss"] == 3.1
+    assert series[1]["valid_loss"] == 2.55
+    path = d / "diagnostics/main/valid_0000500.json"
+    path.parent.mkdir(parents=True)
+    sample = dict(tokens=128, sharpness=0.4, token_rms=0, difference_energy=0.1)
+    run.save(path, dict(iteration=500, sites=[sample, sample]))
+    attn, mlp = list(report.diagnostics(tmp_path, 20))
+    assert attn["step"] == 500 and attn["split"] == "valid"
+    assert mlp["site"] == 1 and mlp["alpha_mean"] is None
     assert list(report.training(tmp_path, 50)) == []
 
 
 @pytest.mark.parametrize(
-    "phase,num_jobs", [("p0", 6), ("p1", 6), ("p1-mean", 6), ("p2", 14), ("p3", 4)]
+    "phase,num_jobs", [("p0", 6), ("p1", 6), ("p1-mean", 6), ("p2", 14), ("p3", 6)]
 )
 def test_default_plan(tmp_path, phase, num_jobs):
     args = SimpleNamespace(

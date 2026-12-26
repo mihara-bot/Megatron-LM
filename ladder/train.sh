@@ -354,6 +354,9 @@ if [ -n "${MHC_PROBE_OUT:-}" ]; then
     PRETRAIN=(-m ladder.DAHC.mhc_probe)
     TB_DIR=$MHC_PROBE_OUT/tb
     CMD_DIR=$MHC_PROBE_OUT
+elif [ -n "${HRES_TICKET_DIAGNOSTICS:-}" ]; then
+    PRETRAIN=(-m ladder.DAHC.ticket.pretrain)
+    export HRES_TICKET_DIAGNOSTICS="$HRES_TICKET_DIAGNOSTICS/$TAG"
 fi
 LOG_ARGS=(
     --log-interval 10

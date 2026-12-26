@@ -96,7 +96,7 @@ def plan(args):
                     )
 
 
-def prepare(args, job):
+def prepare(args, job, *, write=True):
     name, target, _, family, width, seed, arm = job
     if arm == "probe":
         if not (
@@ -107,18 +107,21 @@ def prepare(args, job):
         if prior and not (target.parents[1] / prior / "results.json").is_file():
             raise ValueError(f"Complete {prior.upper()} first: {name}")
         return
-    spec = exp.training_spec(args.root, family, width, seed, arm)
+    source = getattr(args, "probe_root", None) or args.root
+    spec = exp.training_spec(source, family, width, seed, arm)
     directory = target.parent
-    directory.mkdir(parents=True, exist_ok=True)
     path = directory / "ticket.json"
     if path.exists():
         if json.loads(path.read_text()) != spec:
             raise ValueError(f"Ticket changed for {name}, use a new root")
     else:
-        if (directory / "runs").exists():
+        if target.exists() or (directory / "runs").exists():
             raise ValueError(f"Refusing to resume without the original ticket: {name}")
-        with path.open("x") as f:
-            json.dump(spec, f, allow_nan=False, sort_keys=True)
+        if write:
+            directory.mkdir(parents=True, exist_ok=True)
+            with path.open("x") as f:
+                json.dump(spec, f, allow_nan=False, sort_keys=True)
+    return spec
 
 
 def main():
@@ -131,11 +134,23 @@ def main():
     p.add_argument("--budget", type=int, choices=[20, 50, 100], default=20)
     p.add_argument("--smoke", action="store_true")
     p.add_argument("--root", type=Path, default=Path.home() / "runs/hres_ticket_v1")
+    p.add_argument(
+        "--probe-root", type=Path, help="P2/P3 source containing probe/ (default: --root)"
+    )
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--submit", action="store_true")
     mode.add_argument("--dry-run", action="store_true")
+    mode.add_argument(
+        "--check",
+        action="store_true",
+        help="Validate all training tickets locally without writing or contacting Slurm",
+    )
     args = p.parse_args()
     args.root = args.root.resolve()
+    if args.stage not in exp.ARMS and (args.probe_root or args.check):
+        p.error("--probe-root and --check apply only to P2/P3")
+    if args.probe_root:
+        args.probe_root = args.probe_root.resolve()
     if any(c.isspace() for c in str(args.root)):
         p.error("Training EXTRA_ARGS requires a path without whitespace")
     os.chdir(Path(__file__).resolve().parents[3])
@@ -143,6 +158,13 @@ def main():
     if len({j[0] for j in jobs}) != len(jobs):
         p.error("Duplicate jobs")
     env = dict(os.environ, CHAIN=str(HERE / "train.sh"))
+    env.pop("DRY_RUN", None)
+    if args.check:
+        for job in jobs:
+            spec = prepare(args, job, write=False)
+            print(f"{job[0]}  mode={spec['mode']}  teacher={spec['teacher'] or '-'}")
+        print(f"Checked {len(jobs)} jobs. No files written or jobs submitted.")
+        return
     if not args.submit:
         for name, _, cmd, *_ in jobs:
             print(f"CHAIN={env['CHAIN']} {shlex.join(cmd)}")
@@ -154,6 +176,10 @@ def main():
     for job in jobs:
         name, target = job[:2]
         if name in queue or target.exists():
+            if args.stage in exp.ARMS:
+                if not (target.parent / "ticket.json").is_file():
+                    raise ValueError(f"Queued or complete job has no ticket in this root: {name}")
+                prepare(args, job, write=False)
             print(f"Queued or complete: {name}")
             continue
         prepare(args, job)

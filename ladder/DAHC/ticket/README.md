@@ -8,7 +8,7 @@
 | P1 | 冻结模型，每次只替换一个子层 | 同上，共 272 个子层 | 哪些子层对固定置换敏感 |
 | P1 Mean | 冻结模型，逐个子层改用训练集平均矩阵 | 复用已有 P1 的 272 个 Matched 结果 | 静态均值与硬置换在哪些子层有差异 |
 | P2 | 从初始化训练，比较七组 | Llama3 mHC-4，两个种子，TPP20 | 同种子下 cross、随机、打乱等相对 matched 的损失差 |
-| P3 | 固定置换方向，训练混合强度 | 同 P2，复用原始和 matched 基线 | 静态 α、逐 token α 相对固定置换的损失差 |
+| P3 | 学习混合强度，或从零学习静态软矩阵 | 同 P2，复用 original、matched 和 mean | 逐 token 调节强度的收益，以及无教师静态矩阵与完整动态 mHC 的差距 |
 
 ## 先定义置换
 
@@ -65,25 +65,44 @@ python -m ladder.DAHC.ticket.report p1-mean
 
 P2 的 original 保留可训练 mHC。matched、identity、random、shuffle、mean 固定为 P0 的对应矩阵。cross 对调两个初始化种子的置换，例如以 1234 初始化并使用 5678 提取的置换。其余参数正常训练。比较两个方向的 cross − matched，再与 random、shuffle、identity 对照。固定置换可能只改变流编号，只有 matched 稳定优于对照时才有理由继续检验种子特异性。两个种子仅用于初筛。
 
-P3 使用 matched 的 P，令 Hres = αP + (1 − α)U，U 的元素均为 1/n。static 每子层学一个标量 b，α = sigmoid(b)。dynamic 额外用归一化输入计算一个投影，α = sigmoid(b + 0.01 wᵀx̃)。b 和 w 均从 0 开始，初始 α = 0.5。α 接近 1 时趋向硬置换，接近 0 时趋向流平均。
+P3 每个子层分别训练。前两组共用同种子 matched 的置换 P，令 Hres = αP + (1 − α)U，U 的元素均为 1/n。α 接近 1 时趋向硬置换，接近 0 时趋向流平均。
 
-所有训练组使用 R2 Muon、GBS 256、MBS 8、数据种子 1234、初始化种子 1234 或 5678。Llama3 峰值 LR 为 2e-3，Qwen3 为 2.8e-3。先完成原始 block 初始化，再裁去 Hres 投影和偏置，保留 Hpre/Hpost。这样能对齐本次各组的初始化随机数序列。没有加载历史 step 0 权重，无法保证与历史模型逐位相同。动态 α 的投影与读写门共享投影矩阵，Muon 对整个矩阵的更新可能随行数变化。
+| 组别 | 训练参数与初始状态 | 优先比较 |
+|---|---|---|
+| `static` | 每子层一个标量 b，α = sigmoid(b)，b 初始为 0 | 与 matched 比较，允许软混合是否有收益 |
+| `dynamic` | α = sigmoid(b + 0.01 wᵀx̃)，x̃ 为归一化输入，b 和 w 初始为 0。两种 α 初始均为 0.5 | 与 static 比较，逐 token 调节强度是否有收益 |
+| `learnable_static` | 每子层独立学习 n×n 的 B，Hres = Sinkhorn(B)。B 全零初始化，起始为均匀混合，所有 token 共享。无需教师 | 与 original、mean 比较，直接学静态矩阵能否接近动态基线及冻结教师均值 |
+
+所有训练组使用 R2 Muon、GBS 256、MBS 8、数据种子 1234、初始化种子 1234 或 5678。Llama3 峰值 LR 为 2e-3，Qwen3 为 2.8e-3。先完成原始 block 初始化，再裁去各组不需要的 Hres 投影行和偏置，保留动态 Hpre/Hpost。`learnable_static` 把 B 保留在原 FP32 偏置向量中，走 Adam 参数组。这样能对齐本次各组的初始化随机数序列。没有加载历史 step 0 权重，无法保证与历史模型逐位相同。动态 α 的投影与读写门共享投影矩阵，Muon 对整个矩阵的更新可能随行数变化。
 
 采用原生均匀 mHC，TP=PP=1，所有组关闭 fused mHC。固定矩阵作为 buffer 写入 Megatron checkpoint，恢复时仍需要同一份 ticket.json。现有标准 mHC HF 导出器未支持裁剪后的投影。P2/P3 用 Megatron 全验证集的同预算终点 loss 做配对，不能直接和 P0/P1 的抽样 NLL 比数值。
 
 ## 提交与恢复
+
+在仓库根目录用已有 Dense P0 文件检查训练计划。下面两行只读本地文件，核对模型、种子、正式 TPP100 终点、文件哈希、P0 条件和矩阵，不写 ticket，也不连接 Slurm。
+
+```bash
+python -m ladder.DAHC.ticket.submit p2 --check --probe-root logs/Hres_lottery_ticket/ticket
+python -m ladder.DAHC.ticket.submit p3 --check --probe-root logs/Hres_lottery_ticket/ticket
+```
+
+`--probe-root` 指向包含 `probe/` 的目录，默认与 `--root` 相同。P2/P3 可直接使用旧版 P0 的完整产物，P1 不参与选取训练矩阵。如果需要续跑旧版 P0/P1 或 P1 Mean，须在生成原清单的代码版本上执行，清单中包含 `experiment.py` 的哈希。
 
 在 Polaris 的仓库根目录激活 `~/envs/megatron/bin/activate`。下列命令只打印计划。正式使用时每次给当前阶段加 `--submit`，检查结果后再进行下一阶段。不要直接复制打印的 sbatch 行，提交器会额外生成并校验 ticket。
 
 ```bash
 python -m ladder.DAHC.ticket.submit p0
 python -m ladder.DAHC.ticket.submit p1
+# 先覆盖所有训练路径的保存与恢复，cross、identity、random、shuffle 与 matched 共用固定置换路径
+python -m ladder.DAHC.ticket.submit p2 --smoke --seed 1234 --arm original matched mean
+python -m ladder.DAHC.ticket.submit p3 --smoke --seed 1234
+# 正式训练
 python -m ladder.DAHC.ticket.submit p2
 python -m ladder.DAHC.ticket.submit p3
 ```
 
 - P0、P1 每个模型一张 polaris_idle GPU，支持抢占重排。P1 检查同模型的 P0 已完成。先小跑可给两阶段分别加 `--smoke --family llama3 --width 4 --seed 1234`，将校准和验证都缩到 2 × 256，输出独立放在 smoke 子目录。
-- P2、P3 每个训练作业用 polaris_std_zhuangxinlin 的 2 节点共 16 卡。默认分别 14 和 4 个作业。先用 `p2 --smoke --seed 1234 --arm matched` 和 `p3 --smoke --seed 1234 --arm dynamic` 检查分布式训练，在第 10 步保存再恢复到 20 步。训练 smoke 也必须使用正式 P0 的矩阵。
+- P2、P3 每个训练作业用 polaris_std_zhuangxinlin 的 2 节点共 16 卡。默认分别为 7 × 2 = 14 个和 3 × 2 = 6 个作业。训练 smoke 在第 10 步保存，再恢复到 20 步。`learnable_static` 可单独运行，其他组含 original 都会核对正式 P0 的来源，original 保留全动态模型。
 - `--budget 20` 从第 8800 步开始衰减到 11000。可单独设置 50 或 100，分别到 27500 和 55000 步。各预算目录独立。选择其他系列或宽度可用 `--family qwen3 --width 3`。cross 需要同架构同宽度两个种子的完整 P0。
 - 结果根目录默认 `~/runs/hres_ticket_v1`，用 `--root` 覆盖。重复提交会跳过同名排队作业和已完成目标，未完成的探针按条件恢复，训练走已有 checkpoint。更换代码、数据或权重时使用新根目录。作业号记录在 jobs.tsv，主日志在仓库 logs 下，训练分步日志、ticket 和 checkpoint 在根目录 train 下。无需上传本地热力图或 raw JSON。
 
@@ -95,4 +114,10 @@ python -m ladder.DAHC.ticket.report p1
 python -m ladder.DAHC.ticket.report train --budget 20
 ```
 
-只汇总已有完成标记的模型和组。reports 下的 p0.csv、p1.csv 和每个模型的 PNG 展示干预结果。P1 的 agreement 图只画有合法众数置换的子层。train_tpp20.csv 中 vs_matched 等列为当前组减对应基线的验证损失，缺少配对基线时留空。汇总冻结 smoke 时传 `--root "$HOME/runs/hres_ticket_v1/smoke"`。
+只汇总已有完成标记的模型和组。reports 下的 p0.csv、p1.csv 和每个模型的 PNG 展示干预结果。P1 的 agreement 图只画有合法众数置换的子层。汇总冻结 smoke 时传 `--root "$HOME/runs/hres_ticket_v1/smoke"`。
+
+训练汇总按模型、宽度、初始化种子和预算配对，排除 smoke。以 TPP20 为例，`reports/` 下输出以下文件。
+
+- `train_tpp20.csv` 只取第 11000 步的全验证集 loss。各 `vs_*` 列为当前组减对应基线，正值表示当前组更差，缺少配对基线时留空。
+- `curves_tpp20.csv` 合并稳定段和衰减段的训练日志，保留步数、学习率、训练和验证 loss、梯度范数、每步时间、全局 tokens/s。显存记录在各阶段的 TensorBoard 中。
+- `diagnostics_tpp20.csv` 来自 rank 0 每次启动的首个训练 microbatch 和每次验证的首个 microbatch。在默认配置下每个子层等距采样 128 个 token，记录平均 Hres 的锐度、各元素相对均值的 RMS、流间差异能量占比 `‖X − mean_stream(X)‖² / ‖X‖²`，以及两个 α 组在前向精度下的 α 均值和标准差。完整平均矩阵保存在每个作业的 `diagnostics/<main 或 tpp20>/` 下。跨步比较优先使用 `split=valid`，这些抽样统计仅用于观察训练动态。

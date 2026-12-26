@@ -14,7 +14,7 @@ LR = {"llama3": "2e-3", "qwen3": "2.8e-3"}
 DEPTH = {"llama3": 20, "qwen3": 28}
 ARMS = {
     "p2": ("original", "matched", "cross", "random", "identity", "shuffle", "mean"),
-    "p3": ("static", "dynamic"),
+    "p3": ("static", "dynamic", "learnable_static"),
 }
 CONTROLS = ("mean", "matched", "identity", "random", "shuffle", "uniform")
 
@@ -93,9 +93,31 @@ def cases(stage, stats):
 
 
 def training_spec(root, family, width, seed, arm):
-    """Materialize a fixed, immutable training specification from a completed P0."""
-    if arm not in ARMS["p2"] + ARMS["p3"] or seed not in SEEDS:
+    """Build one training specification, resolving any teacher before allocation."""
+    if (
+        arm not in ARMS["p2"] + ARMS["p3"]
+        or seed not in SEEDS
+        or family not in DEPTH
+        or width not in (3, 4)
+    ):
         raise ValueError((arm, seed))
+    spec = dict(
+        format="hres-ticket-v1",
+        mode=(
+            arm if arm in ("original", "static", "dynamic", "learnable_static", "mean") else "fixed"
+        ),
+        family=family,
+        depth=DEPTH[family],
+        width=width,
+        seed=seed,
+        arm=arm,
+        teacher=None,
+        calibration=None,
+        matrices=None,
+    )
+    if arm == "learnable_static":
+        return spec
+
     source = (sum(SEEDS) - seed) if arm == "cross" else seed
     tag = key(family, width, source)
     path = root / "probe" / tag
@@ -115,17 +137,21 @@ def training_spec(root, family, width, seed, arm):
     ):
         raise ValueError(f"Modified source: {path}")
     calibration = json.loads((path / "calibration.json").read_text())
-    mode = arm if arm in ("original", "static", "dynamic", "mean") else "fixed"
+    stats = calibration["stats"]
+    if len(stats) != 2 * DEPTH[family] or done["results"].keys() != cases("p0", stats).keys():
+        raise ValueError(f"Incomplete P0 for {tag}")
+    spec.update(teacher=tag, calibration=done["calibration"])
+    if arm == "original":
+        return spec
     matrix_key = "matched" if arm in ("static", "dynamic", "cross") else arm
-    return dict(
-        format="hres-ticket-v1",
-        mode=mode,
-        family=family,
-        depth=DEPTH[family],
-        width=width,
-        seed=seed,
-        arm=arm,
-        teacher=tag,
-        calibration=done["calibration"],
-        matrices=None if mode == "original" else calibration["matrices"][matrix_key],
-    )
+    spec["matrices"] = calibration["matrices"][matrix_key]
+    h = np.asarray(spec["matrices"], dtype=np.float32)
+    if (
+        h.shape != (len(stats), width, width)
+        or not np.isfinite(h).all()
+        or (h < 0).any()
+        or np.max(np.abs(h.sum(-2) - 1)) > 0.005
+        or (arm != "mean" and (not np.array_equal(h, h.round()) or not (h.sum(-1) == 1).all()))
+    ):
+        raise ValueError(f"Invalid {matrix_key} matrices for {tag}")
+    return spec

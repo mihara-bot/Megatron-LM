@@ -494,7 +494,7 @@ class HyperConnectionModule(MegatronModule):
         """
         s, b, _ = x.shape
 
-        if hasattr(self, "ticket_matrix"):
+        if hasattr(self, "ticket_mode"):
             from megatron.core.transformer.mhc_ticket import ticket_mappings
 
             proj, r = self._projection_and_get_norm(x)

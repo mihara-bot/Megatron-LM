@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ladder.analysis.lr_fit import parse_log
+from ladder.analysis.lr_fit import TRAIN, parse_log
 from ladder.DAHC.ticket import experiment as exp
 
 
@@ -38,11 +38,10 @@ def frozen(root, stage):
             yield row
 
 
-def training(root, budget):
-    """Read only the requested terminal validation, never a nearby step or another budget."""
+def completed(root, budget):
+    """Verify the budget, endpoint and paired model identity before pooling runs."""
     tag = "main" if budget == 100 else f"tpp{budget}"
     target = 550 * budget
-    losses = {}
     for done in sorted(root.glob(f"train/ht-*-{budget}/done")):
         directory = done.parent
         if done.read_text().split()[1:] != [tag, str(target)]:
@@ -52,6 +51,13 @@ def training(root, budget):
         arm = spec["arm"]
         if directory.name != f"ht-{model}-{arm}-{budget}":
             raise ValueError(f"Unexpected ticket: {directory}")
+        yield directory, dict(model=model, tpp=budget, arm=arm), tag, target
+
+
+def training(root, budget):
+    """Read only the requested terminal validation, never a nearby step or another budget."""
+    losses = {}
+    for directory, key, tag, target in completed(root, budget):
         endpoints = set()
         for log in directory.glob(f"*-{tag}-*.out"):
             info = parse_log(log)
@@ -59,13 +65,91 @@ def training(root, budget):
                 endpoints.add(info["valid"][target])
         if len(endpoints) != 1 or not np.isfinite(next(iter(endpoints))):
             raise ValueError(f"Missing or conflicting validation at {target}: {directory}")
-        losses.setdefault(model, {})[arm] = endpoints.pop()
+        losses.setdefault(key["model"], {})[key["arm"]] = endpoints.pop()
     for model, values in losses.items():
         for arm, nll in values.items():
             row = dict(model=model, tpp=budget, arm=arm, nll=nll)
-            for baseline in ("original", "matched", "static"):
+            for baseline in (
+                "original",
+                "matched",
+                "identity",
+                "mean",
+                "static",
+                "learnable_static",
+            ):
                 row[f"vs_{baseline}"] = nll - values[baseline] if baseline in values else None
             yield row
+
+
+def curves(root, budget):
+    """Merge resumed stable and decay logs, keeping the latest record for each step."""
+    for directory, key, tag, target in completed(root, budget):
+        steps = {}
+        for log in sorted(directory.glob("*.out"), key=lambda p: p.stat().st_mtime_ns):
+            info = parse_log(log)
+            if not info or info["tag"] not in ("main", tag):
+                continue
+            phase = info["tag"]
+            for step in info["train"].keys() | info["valid"].keys():
+                if step > target:
+                    continue
+                row = steps.setdefault(
+                    (step, phase),
+                    dict(
+                        **key,
+                        phase=phase,
+                        step=step,
+                        lr=None,
+                        train_loss=None,
+                        valid_loss=None,
+                        grad_norm=None,
+                        ms_per_iter=None,
+                        tokens_per_s=None,
+                    ),
+                )
+                if step in info["valid"]:
+                    row["valid_loss"] = info["valid"][step]
+                if step in info["train"]:
+                    row["lr"], row["train_loss"] = info["train"][step]
+            with log.open(errors="ignore") as f:
+                for line in f:
+                    match = TRAIN.search(line)
+                    if not match or int(match[1]) > target:
+                        continue
+                    row = steps[int(match[1]), phase]
+                    for field in line.split("|"):
+                        name, _, value = field.strip().partition(":")
+                        if name == "grad norm":
+                            row["grad_norm"] = float(value)
+                        if name == "elapsed time per iteration (ms)":
+                            ms = row["ms_per_iter"] = float(value)
+                            if ms > 0:
+                                row["tokens_per_s"] = info["tok_per_iter"] * 1000 / ms
+        yield from (steps[k] for k in sorted(steps))
+
+
+def diagnostics(root, budget):
+    """Flatten rank-zero snapshots. Keep the full mean matrices in the source JSON."""
+    for directory, key, tag, target in completed(root, budget):
+        for path in sorted(directory.glob("diagnostics/*/*.json")):
+            phase = path.parent.name
+            doc = json.loads(path.read_text())
+            if phase not in ("main", tag) or doc["iteration"] > target:
+                continue
+            for site, stats in enumerate(doc["sites"]):
+                yield dict(
+                    **key,
+                    phase=phase,
+                    step=doc["iteration"],
+                    split=path.stem.split("_")[0],
+                    site=site,
+                    tokens=stats["tokens"],
+                    sharpness=stats["sharpness"],
+                    token_rms=stats["token_rms"],
+                    difference_energy=stats["difference_energy"],
+                    alpha_mean=stats.get("alpha_mean"),
+                    alpha_std=stats.get("alpha_std"),
+                )
 
 
 def write_csv(path, rows):
@@ -143,6 +227,10 @@ def main():
     out.mkdir(exist_ok=True, parents=True)
     if args.stage == "train":
         write_csv(out / f"train_tpp{args.budget}.csv", list(training(args.root, args.budget)))
+        write_csv(out / f"curves_tpp{args.budget}.csv", list(curves(args.root, args.budget)))
+        samples = list(diagnostics(args.root, args.budget))
+        if samples:
+            write_csv(out / f"diagnostics_tpp{args.budget}.csv", samples)
         return
     rows = list(frozen(args.root, args.stage))
     write_csv(out / f"{args.stage}.csv", rows)

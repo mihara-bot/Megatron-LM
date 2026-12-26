@@ -13,9 +13,11 @@ fi
 unset DATA_ROOT TRAIN_DATA VALID_DATA VALID_SETS TOKENIZER VAL_GROUPS VALID_NAMES VENV
 unset FORK_CKPT FORK_ITER MHC_PROBE_OUT MHC_BLUEPRINT MHC_BLUEPRINT_TAG MHC_BLUEPRINT_PARTS
 unset MHC_BLUEPRINT_T MHC_BLUEPRINT_SHUFFLE MARGIN_DATA REGMIX_V21_PLAN PHASE_PLAN EVAL_ONLY
-unset EXTRA_ARGS WANDB_PROJECT ENTRY
+unset EXTRA_ARGS WANDB_PROJECT ENTRY SKIP_TOKENIZER_CHECK
+unset HC4_P0 HC4_P1 HC4_P2 HC4_P3 HC4_P4
 export CONFIG=${family}_r2 OPT=muon SEED=1234 INIT_SEED=$init RESID=mhc$width
-export MBS=8 GPUS_PER_NODE=8 HEAD=plain MHC_FUSED=0 MHC_RECOMPUTE=0 MHC_TRANSITIONS=fixed
+export MBS=8 MIN_LR=0 GPUS_PER_NODE=8 HEAD=plain MHC_FUSED=0 MHC_RECOMPUTE=0 MHC_TRANSITIONS=fixed
+export HRES_TICKET_DIAGNOSTICS=$dir/diagnostics
 export OUT_ROOT=$dir SAVE_KEEP=starts PRETRAIN_DATA_CACHE=$HOME/ckpts/data_cache
 case "$family" in llama3) export LR=2e-3 ;; qwen3) export LR=2.8e-3 ;; *) exit 1 ;; esac
 export CHAIN_LOGS=$dir
@@ -39,7 +41,8 @@ case "$budget" in
 
     20|50)
         step stable - RUN="$name" MODE=stable STOP_TPP="$budget" || exit 1
-        step decay stable RUN="$name" MODE=branch TPP="$budget" || exit 1
+        step decay stable RUN="$name" MODE=branch TPP="$budget" \
+            EXTRA_ARGS="${EXTRA_ARGS:-} --exit-on-missing-checkpoint" || exit 1
         final=tpp$budget; target=$((550*budget)) ;;
     100)
         step stable - RUN="$name" MODE=stable || exit 1

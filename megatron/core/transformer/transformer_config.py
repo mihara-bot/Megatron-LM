@@ -1492,7 +1492,7 @@ class TransformerConfig(ModelParallelConfig):
     map. Needs a non-uniform mhc_depth_layout."""
 
     mhc_ticket_path: Optional[str] = None
-    """Path to an hres-ticket-v1 JSON for fixed or scalar-gated residual transport."""
+    """Path to an hres-ticket-v1 JSON for fixed, scalar-gated or learned static transport."""
 
     mhc_blueprint_path: Optional[str] = None
     """Initialize the static mHC biases (H_pre, H_post, H_res) from a blueprint file: the
