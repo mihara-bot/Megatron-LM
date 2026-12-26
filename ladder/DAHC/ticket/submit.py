@@ -13,7 +13,7 @@ HERE = Path("ladder/DAHC/ticket")
 
 
 def plan(args):
-    frozen = args.stage in ("p0", "p1")
+    frozen = args.stage in ("p0", "p1", "p1-mean")
     families = args.family or (list(exp.LR) if frozen else ["llama3"])
     widths = args.width or ([4, 3] if frozen else [4])
     arms = args.arm or (["probe"] if frozen else exp.ARMS[args.stage])
@@ -103,8 +103,9 @@ def prepare(args, job):
             Path.home() / "ckpts/runs" / exp.export_dir(family, width, seed) / "model.safetensors"
         ).is_file():
             raise FileNotFoundError(f"Missing HF export for {name}")
-        if args.stage == "p1" and not (target.parents[1] / "p0/results.json").is_file():
-            raise ValueError(f"Complete P0 first: {name}")
+        prior = {"p1": "p0", "p1-mean": "p1"}.get(args.stage)
+        if prior and not (target.parents[1] / prior / "results.json").is_file():
+            raise ValueError(f"Complete {prior.upper()} first: {name}")
         return
     spec = exp.training_spec(args.root, family, width, seed, arm)
     directory = target.parent
@@ -122,7 +123,7 @@ def prepare(args, job):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("stage", choices=("p0", "p1", "p2", "p3"))
+    p.add_argument("stage", choices=("p0", "p1", "p1-mean", "p2", "p3"))
     p.add_argument("--family", choices=exp.LR, nargs="+")
     p.add_argument("--width", type=int, choices=[3, 4], nargs="+")
     p.add_argument("--seed", type=int, choices=exp.SEEDS, nargs="+")

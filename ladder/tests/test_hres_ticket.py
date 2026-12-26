@@ -1,5 +1,6 @@
 """CPU checks of frozen interventions, teacher selection and training transport."""
 
+import json
 import sys
 from types import SimpleNamespace
 
@@ -9,7 +10,7 @@ import torch
 
 from ladder.DAHC.dense import probe, run
 from ladder.DAHC.ticket import experiment as exp
-from ladder.DAHC.ticket import report, submit
+from ladder.DAHC.ticket import p1_mean, report, submit
 from ladder.DAHC.ticket.probe import evaluate, measure
 
 
@@ -32,7 +33,7 @@ def test_fallback_and_orientation():
 
 
 @pytest.mark.parametrize("qwen,n", [(False, 4), (True, 3)])
-def test_probe(tmp_path, qwen, n):
+def test_probe(tmp_path, qwen, n, monkeypatch):
     pytest.importorskip("transformers")
     from ladder.export.hf_mhc.modeling_ladder_mhc import LadderMHCConfig, LadderMHCForCausalLM
 
@@ -61,7 +62,8 @@ def test_probe(tmp_path, qwen, n):
     assert not np.allclose(evaluate(model, blocks, 2, 0 * perm, [3]), base)
     assert not any(hasattr(h, "_probe_read") for h in probe.connections(model))
     root = tmp_path
-    tmp_path = root / "probe" / "tiny"
+    tag = exp.key("qwen3" if qwen else "llama3", n, 1234)
+    tmp_path = root / "probe" / tag
     tmp_path.mkdir(parents=True)
     meta = dict(width=n, seed=1234)
     p0 = measure(model, "p0", blocks[:2], blocks[2:], 2, tmp_path, meta)
@@ -71,14 +73,57 @@ def test_probe(tmp_path, qwen, n):
     assert p1["s03"]["sites"] == [3]
     assert p1["s00"]["delta"] == pytest.approx(0, abs=2e-5)
     assert p1 == measure(model, "p1", blocks[:2], blocks[2:], 2, tmp_path, meta)
+    before = {p: exp.digest(p) for p in tmp_path.rglob("*.json")}
+    calls = []
+
+    def record(model, blocks, batch, matrices, sites):
+        calls.append(sites)
+        return evaluate(model, blocks, batch, matrices, sites)
+
+    monkeypatch.setattr(p1_mean.probe, "evaluate", record)
+    results = p1_mean.measure(model, blocks[2:], 2, tmp_path)
+    assert calls == [[], [0], [1], [2], [3]]
+    assert all(exp.digest(k) == v for k, v in before.items())
+    means = json.loads((tmp_path / "calibration.json").read_text())["matrices"]["mean"]
+    for i in range(4):
+        name = f"s{i:02d}"
+        row = results[name]
+        soft = evaluate(model, blocks[2:], 2, torch.tensor(means), [i])
+        hard = json.loads((tmp_path / "p1" / f"{name}.json").read_text())["nll"]
+        assert row["mean_nll"] == pytest.approx(np.mean(soft))
+        assert row["matched_minus_original"] == p1[name]["delta"]
+        assert row["mean_minus_original"] + row["matched_minus_mean"] == pytest.approx(
+            p1[name]["delta"]
+        )
+        diff = np.array(hard) - soft
+        # For two validation blocks, the 95% bootstrap interval spans both observed differences.
+        assert row["matched_minus_mean_lo"] == pytest.approx(diff.min())
+        assert row["matched_minus_mean_hi"] == pytest.approx(diff.max())
+    calls.clear()
+    (tmp_path / "p1-mean/results.json").unlink()
+    (tmp_path / "p1-mean/s02.json").unlink()
+    assert p1_mean.measure(model, blocks[2:], 2, tmp_path) == results
+    assert calls == [[], [2]]
+    with pytest.raises(ValueError, match="Original NLL"):
+        p1_mean.measure(model, blocks[2:].flip(0), 2, tmp_path)
     assert torch.equal(base, run.score(model, blocks, 2))
-    for phase, size in (("p0", 37), ("p1", 4)):
+    for phase, size in (("p0", 37), ("p1", 4), ("p1-mean", 4)):
         rows = list(report.frozen(root, phase))
         assert len(rows) == size
         report.write_csv(root / f"{phase}.csv", rows)
         if not qwen:
             pytest.importorskip("matplotlib")
-            report.plot(phase, "tiny", rows, root / f"{phase}.png")
+            report.plot(phase, tag, rows, root / f"{phase}.png")
+    if not qwen:
+        monkeypatch.setattr(sys, "argv", ["report", "p1-mean", "--root", str(root)])
+        report.main()
+        assert (root / "reports/p1-mean_overview.png").stat().st_size > 0
+    old = tmp_path / "p1/s01.json"
+    data = json.loads(old.read_text())
+    data["nll"][0] += 1.0
+    run.save(old, data)
+    with pytest.raises(ValueError, match="Changed P1 losses"):
+        p1_mean.measure(model, blocks[2:], 2, tmp_path)
     with pytest.raises(ValueError, match="Changed"):
         measure(model, "p1", blocks[:2], blocks[2:], 2, tmp_path, dict(meta, seed=42))
 
@@ -231,7 +276,9 @@ def test_endpoints(tmp_path):
     assert list(report.training(tmp_path, 50)) == []
 
 
-@pytest.mark.parametrize("phase,num_jobs", [("p0", 6), ("p1", 6), ("p2", 14), ("p3", 4)])
+@pytest.mark.parametrize(
+    "phase,num_jobs", [("p0", 6), ("p1", 6), ("p1-mean", 6), ("p2", 14), ("p3", 4)]
+)
 def test_default_plan(tmp_path, phase, num_jobs):
     args = SimpleNamespace(
         stage=phase,
@@ -246,9 +293,67 @@ def test_default_plan(tmp_path, phase, num_jobs):
     jobs = list(submit.plan(args))
     assert len({j[0] for j in jobs}) == len(jobs) == num_jobs
     for name, target, cmd, *_ in jobs:
-        if phase in ("p0", "p1"):
+        if phase in ("p0", "p1", "p1-mean"):
+            assert target.parent.name == phase
             assert "--qos=polaris_idle" in cmd and "--gpus-per-node=1" in cmd
             assert target.name == "results.json"
         else:
             assert "--qos=polaris_std_zhuangxinlin" in cmd and "-N2" in cmd
             assert target == tmp_path / "train" / name / "done"
+
+
+def test_mean_prior_required(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    args = SimpleNamespace(
+        stage="p1-mean",
+        root=tmp_path,
+        smoke=True,
+        budget=20,
+        family=["llama3"],
+        width=[4],
+        seed=[1234],
+        arm=None,
+    )
+    (job,) = submit.plan(args)
+    hf = tmp_path / "ckpts/runs" / exp.export_dir("llama3", 4, 1234)
+    hf.mkdir(parents=True)
+    (hf / "model.safetensors").touch()
+    assert (
+        job[1].relative_to(tmp_path).as_posix()
+        == "smoke/probe/llama3_n4_is1234/p1-mean/results.json"
+    )
+    with pytest.raises(ValueError, match="Complete P1 first"):
+        submit.prepare(args, job)
+    prior = job[1].parents[1] / "p1/results.json"
+    prior.parent.mkdir(parents=True)
+    prior.touch()
+    submit.prepare(args, job)
+
+
+def test_mean_relocated_checkout(tmp_path):
+    # Distinguish both probe.py files even with a new checkout prefix.
+    repo = tmp_path / "new"
+    hf = tmp_path / "hf"
+    hf.mkdir()
+    hashes = {}
+    for name in ("config.json", "model.safetensors", "export_meta.json"):
+        (hf / name).write_text(name)
+        hashes[str(hf / name)] = exp.digest(hf / name)
+    for path in (
+        "DAHC/dense/run.py",
+        "DAHC/dense/probe.py",
+        "DAHC/dense/hres.py",
+        "DAHC/dense/hres_report.py",
+        "DAHC/ticket/probe.py",
+        "DAHC/ticket/experiment.py",
+        "export/hf_mhc/configuration_ladder_mhc.py",
+        "export/hf_mhc/modeling_ladder_mhc.py",
+    ):
+        file = repo / "ladder" / path
+        file.parent.mkdir(exist_ok=True, parents=True)
+        file.write_text(path)
+        hashes[f"/old/ladder/{path}"] = exp.digest(file)
+    p1_mean.check_hashes(hashes, repo, hf)
+    (repo / "ladder/DAHC/ticket/probe.py").write_text("changed")
+    with pytest.raises(ValueError, match="probe code changed"):
+        p1_mean.check_hashes(hashes, repo, hf)

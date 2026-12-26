@@ -19,12 +19,19 @@ def frozen(root, stage):
             if doc[field] != exp.digest(model / f"{field}.json"):
                 raise ValueError(f"Modified {field}: {model}")
         stats = json.loads((model / "calibration.json").read_text())["stats"]
-        for name, (arm, sites) in exp.cases(stage, stats).items():
+        if stage == "p1-mean" and doc["p1"] != exp.digest(model / "p1/results.json"):
+            raise ValueError(f"Modified P1: {model}")
+        plan = exp.cases("p1" if stage == "p1-mean" else stage, stats)
+        if stage == "p1-mean":
+            del plan["original"]
+            if doc["results"].keys() != plan.keys():
+                raise ValueError(f"Incomplete Mean results: {file}")
+        for name, (arm, sites) in plan.items():
             result = doc["results"][name].copy()
             if result.pop("sites") != sites:
                 raise ValueError(f"Unexpected intervention: {file} {name}")
             row = dict(model=model.name, case=name, count=len(sites), **result)
-            if stage == "p1":
+            if stage in ("p1", "p1-mean"):
                 if arm is None:
                     continue
                 row.update(stats[sites[0]])
@@ -74,6 +81,11 @@ def write_csv(path, rows):
 def plot(stage, model, rows, path):
     import matplotlib.pyplot as plt
 
+    if stage == "p1-mean":
+        from ladder.DAHC.ticket.mean_plots import profile
+
+        profile(model, rows, path)
+        return
     if stage == "p0":
         groups = list(dict.fromkeys(r["case"].split(".")[0] for r in rows[1:]))
         fig, axes = plt.subplots(2, 3, figsize=(13, 6), layout="constrained")
@@ -123,7 +135,7 @@ def plot(stage, model, rows, path):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("stage", choices=["p0", "p1", "train"])
+    p.add_argument("stage", choices=["p0", "p1", "p1-mean", "train"])
     p.add_argument("--root", type=Path, default=Path.home() / "runs/hres_ticket_v1")
     p.add_argument("--budget", type=int, choices=(20, 50, 100), default=20)
     args = p.parse_args()
@@ -134,6 +146,10 @@ def main():
         return
     rows = list(frozen(args.root, args.stage))
     write_csv(out / f"{args.stage}.csv", rows)
+    if args.stage == "p1-mean":
+        from ladder.DAHC.ticket.mean_plots import overview
+
+        overview(rows, out / "p1-mean_overview.png")
     for model in sorted({r["model"] for r in rows}):
         plot(
             args.stage,
