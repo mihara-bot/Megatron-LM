@@ -45,10 +45,10 @@ def baseline():
     return scores
 
 
-def effects(condition, clean, current):
+def effects(condition, clean, current, *, sft_zero_only=False):
     for task in TASKS:
         for metric in METRICS:
-            for fin in omi.STAGES:
+            for fin in sweep.sft_directions(sft_zero_only):
                 for left, right in (("R", "F"), ("R", "0"), ("F", "0")):
                     a, b = left + fin, right + fin
                     base, now = (v[a, task][metric] - v[b, task][metric] for v in (clean, current))
@@ -63,14 +63,13 @@ def effects(condition, clean, current):
                     )
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("condition", choices=(*sweep.REPEATS, *sweep.NOISE))
-    condition = parser.parse_args().condition
-    root = Path(os.environ["EVAL_ROOT"])
+def report(root, condition, *, sft_zero_only=False):
     clean = baseline()
     current, rows = {}, []
+    directions = sweep.sft_directions(sft_zero_only)
     for pair in omi.PAIRS:
+        if pair[1] not in directions:
+            continue
         run = run_name(condition, pair)
         for tasks in (TASKS[:2], TASKS[2:]):
             _, result = read_scores(root, run, "iter_2500", tasks, "0.6")
@@ -80,9 +79,20 @@ def main():
                 scores = current[pair, task] = {m: v * 100 for m, v in metrics.items()}
                 rows.append(dict(condition=condition, pair=pair, task=task, run=run, **scores))
     out = root.parent / "reports" / condition
+    if sft_zero_only:
+        out /= "sft0"
     out.mkdir(parents=True, exist_ok=True)
     write_table(out / "scores_pct.csv", rows)
-    write_table(out / "contrasts_pp.csv", list(effects(condition, clean, current)))
+    contrasts = effects(condition, clean, current, sft_zero_only=sft_zero_only)
+    write_table(out / "contrasts_pp.csv", list(contrasts))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("condition", choices=(*sweep.REPEATS, *sweep.NOISE))
+    parser.add_argument("--sft-zero-only", action="store_true", help="report only 00, F0 and R0")
+    args = parser.parse_args()
+    report(Path(os.environ["EVAL_ROOT"]), args.condition, sft_zero_only=args.sft_zero_only)
 
 
 if __name__ == "__main__":

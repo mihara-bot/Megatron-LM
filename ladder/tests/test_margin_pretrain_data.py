@@ -1,8 +1,12 @@
 """Check the training data views and the R2 pretrain -> SFT -> evaluation graph."""
 
+import csv
+import hashlib
 import json
 import shlex
 import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -30,7 +34,8 @@ def test_replay_prefix_and_resume(epochs):
         data.repeat_order(original, 201, epochs, 1234)
 
 
-def test_noise_is_document_local_nested_and_lookahead_consistent():
+@pytest.mark.parametrize("low,high", [(10, 30), (30, 50)])
+def test_noise_is_document_local_nested_and_lookahead_consistent(low, high):
     original = np.arange(128 * 400 + 37, dtype=np.int32)
     original[183] = 151645
     original.flags.writeable = False
@@ -38,8 +43,8 @@ def test_noise_is_document_local_nested_and_lookahead_consistent():
         sequence_lengths=[len(original)],
         get=lambda idx, offset, length: original[offset : offset + length],
     )
-    lower = data.NoisyDocuments(source, 10, 1234).get(0)
-    reader = data.NoisyDocuments(source, 30, 1234)
+    lower = data.NoisyDocuments(source, low, 1234).get(0)
+    reader = data.NoisyDocuments(source, high, 1234)
     higher = reader.get(0)
     assert np.any(lower != original) and np.any(higher != lower)
     for left, right in ((0, 4097), (4096, 8193), (113, 291), (127, 128), (50000, len(original))):
@@ -59,7 +64,9 @@ def test_noise_is_document_local_nested_and_lookahead_consistent():
 @pytest.mark.parametrize("cache_id", [data.CACHE_ID, data.PUBLIC_CACHE_ID])
 def test_frozen_sampler_accepts_both_locations_only(cache_id):
     train = SimpleNamespace(
-        unique_description_hash=cache_id, dataset=object(), shuffle_index=range(data.SAMPLES),
+        unique_description_hash=cache_id,
+        dataset=object(),
+        shuffle_index=range(data.SAMPLES),
         config=SimpleNamespace(add_extra_token_to_sequence=True),
     )
     data.install(train, "noise10")
@@ -67,6 +74,44 @@ def test_frozen_sampler_accepts_both_locations_only(cache_id):
     train.unique_description_hash = "other-sampler"
     with pytest.raises(ValueError, match="original Qwen3"):
         data.install(train, "noise10")
+
+
+def test_private_indices_are_verified_before_publication(tmp_path, monkeypatch):
+    monkeypatch.setattr(sweep, "ROOT", tmp_path)
+    env = sweep.environment()
+    source = tmp_path / "ckpts/data_cache"
+    source.mkdir(parents=True)
+    target = Path(env["PRETRAIN_DATA_CACHE"])
+    ids, hashes = {}, {}
+    for split in ("train", "valid"):
+        info = {"dataset_path": "old", "tokenizer": {"tokenizer_path": "old"}}
+        prefix = source / f"old-GPTDataset-{split}"
+        Path(f"{prefix}-description.txt").write_text(json.dumps(info))
+        info["dataset_path"] = env[split.upper() + "_DATA"]
+        info["tokenizer"]["tokenizer_path"] = env["TOKENIZER"]
+        public = hashlib.md5(json.dumps(info, indent=4).encode(), usedforsecurity=False).hexdigest()
+        ids[split] = ("old", public)
+        hashes[split] = {"sample": hashlib.sha256(split.encode()).hexdigest()}
+        Path(f"{prefix}-sample_index.npy").write_text(split)
+    monkeypatch.setattr(sweep, "CACHE_IDS", ids)
+    monkeypatch.setattr(sweep, "INDEX_HASHES", hashes)
+
+    sweep.prepare_indices(env)
+    assert not target.exists()
+    original = source / "old-GPTDataset-train-sample_index.npy"
+    original.write_text("wrong")
+    with pytest.raises(ValueError, match="Changed historical input"):
+        sweep.prepare_indices(env, publish=True)
+    assert not target.exists()
+    original.write_text("train")
+    sweep.prepare_indices(env, publish=True)
+    sweep.prepare_indices(env, publish=True)
+    private = target / f"{ids['train'][1]}-GPTDataset-train-sample_index.npy"
+    assert private.read_text() == "train"
+    private.write_text("wrong")
+    assert original.read_text() == "train"
+    with pytest.raises(ValueError, match="Changed historical input"):
+        sweep.prepare_indices(env)
 
 
 def test_matrix_and_deps(monkeypatch):
@@ -96,7 +141,36 @@ def test_matrix_and_deps(monkeypatch):
     assert len(paths) == 63
 
 
-@pytest.mark.parametrize("condition,pair", [("noise30", "FR"), ("rep10", "R0"), ("rep5", "0F")])
+def test_followup_graph_and_cli():
+    def preview(*args):
+        cmd = [sys.executable, "-m", "ladder.margin.run_pretrain_data", *args]
+        lines = subprocess.check_output(cmd, cwd=sweep.REPO, text=True).splitlines()
+        return [line.split("\t")[0] for line in lines]
+
+    conditions = ("rep2", "rep5", "rep20", "noise10", "noise50")
+    jobs = list(sweep.jobs(conditions, sft_zero_only=True))
+    assert len(jobs) == len({job[0] for job in jobs}) == 65
+    assert preview("--sft-zero-only") == [job[0] for job in jobs]
+    assert len(preview("--sft-zero-only", "--conditions", "rep5", "rep5")) == 13
+    assert len(preview()) == 50
+    full = {job[0]: job for job in sweep.jobs(conditions)}
+    for name, deps, env, opts in jobs:
+        if name.startswith("report-"):
+            _, condition, suffix = name.split("-")
+            assert suffix == "sft0" and name not in full
+            assert deps == [f"eval-{condition}-{p}" for p in ("00", "F0", "R0")]
+            assert f"report_pretrain_data {condition} --sft-zero-only" in opts[-1]
+        else:
+            assert full[name] == (name, deps, env, opts)
+            if name.startswith(("sft-", "eval-")):
+                assert env["SFT_MARGIN_D"] == env["SFT_MARGIN_REVERSE"] == "0"
+                assert env["EXPECTED_STEP"] == "2500"
+
+
+@pytest.mark.parametrize(
+    "condition,pair",
+    [("noise30", "FR"), ("rep10", "R0"), ("rep5", "0F"), ("rep20", "F0"), ("noise50", "R0")],
+)
 def test_train_commands_and_checkpoint_handoff(tmp_path, condition, pair):
     env = sweep.environment()
     env.update(VENV="", DRY_RUN="1", OUT_ROOT=str(tmp_path))
@@ -128,6 +202,7 @@ def test_train_commands_and_checkpoint_handoff(tmp_path, condition, pair):
         assert cmd[:2] == ["-m", "ladder.margin.pretrain_data"]
         assert cmd[cmd.index("--exit-interval") + 1] == end
         assert cmd[cmd.index("--train-iters") + 1] == "55000"
+        assert cmd[cmd.index("--data-cache-path") + 1] == env["PRETRAIN_DATA_CACHE"]
         assert ("--token-margin-reverse" in cmd) == (pair[0] == "R")
     assert branch[branch.index("--load") + 1] == main[main.index("--save") + 1]
     assert sft[sft.index("--pretrained-checkpoint") + 1] == branch[branch.index("--save") + 1]
@@ -149,3 +224,51 @@ def test_fixed_sft_interaction():
     rows = list(report.effects("rep10", scores(-1), scores(2)))
     assert {r["interaction_pp"] for r in rows if r["contrast"] == "R0-F0"} == {3}
     assert {r["interaction_pp"] for r in rows if r["contrast"] == "RF-FF"} == {0}
+
+
+def test_followup_report_only_requires_three_arms(tmp_path, monkeypatch):
+    clean = {(p, t): {m: 40 for m in report.METRICS} for p in sweep.omi.PAIRS for t in report.TASKS}
+    monkeypatch.setattr(report, "baseline", lambda: clean)
+    root = tmp_path / "evals"
+    for pair, value in (("00", 0.2), ("F0", 0.3), ("R0", 0.4)):
+        run = report.run_name("rep2", pair)
+        for tasks in (["gsm8k", "math"], ["harp_multi"]):
+            folder = root / run / ("iter_2500_" + "_".join(tasks) + "_T0.6")
+            folder.mkdir(parents=True)
+            metrics = {}
+            for task in tasks:
+                (folder / (task + ".jsonl")).touch()
+                metrics[task + "/num_problems"] = dict(gsm8k=1319, math=5000, harp_multi=154)[task]
+                metrics.update({task + "/" + m: value for m in report.METRICS})
+            summary = dict(
+                tasks=tasks,
+                num_samples=64,
+                seed=1234,
+                max_problems=0,
+                top_p=0.95,
+                temperature=0.6,
+                greedy=True,
+                model=run + "/hf/iter_2500",
+                metrics=metrics,
+            )
+            (folder / "summary.json").write_text(json.dumps(summary))
+
+    report.report(root, "rep2", sft_zero_only=True)
+    out = tmp_path / "reports/rep2/sft0"
+    with (out / "scores_pct.csv").open() as f:
+        scores = list(csv.DictReader(f))
+    with (out / "contrasts_pp.csv").open() as f:
+        contrasts = list(csv.DictReader(f))
+    assert len(scores) == 9 and {r["pair"] for r in scores} == {"00", "F0", "R0"}
+    assert len(contrasts) == 36
+    assert {r["contrast"]: float(r["interaction_pp"]) for r in contrasts} == {
+        "R0-F0": 10,
+        "R0-00": 20,
+        "F0-00": 10,
+    }
+    assert not (out.parent / "scores_pct.csv").exists()
+    with pytest.raises(FileNotFoundError):
+        report.report(root, "rep2")
+    (folder / "harp_multi.jsonl").unlink()
+    with pytest.raises(ValueError, match="Incomplete harp_multi"):
+        report.report(root, "rep2", sft_zero_only=True)

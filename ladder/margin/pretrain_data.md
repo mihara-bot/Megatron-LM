@@ -1,7 +1,33 @@
 # Qwen3 R2 · pretraining repetition and Noise A
 
-From the Megatron-LM checkout on Polaris, preview, check the frozen inputs, then
-submit the first two conditions to the idle queue.
+## Follow-up with zero SFT margin
+
+From the updated Megatron-LM checkout on Polaris, preview the jobs, check
+the frozen inputs, then submit to the idle queue.
+
+```bash
+python3 -m ladder.margin.run_pretrain_data --sft-zero-only
+python3 -m ladder.margin.run_pretrain_data --sft-zero-only --check
+python3 -m ladder.margin.run_pretrain_data --sft-zero-only --submit
+```
+
+This selects `rep2 rep5 rep20 noise10 noise50`. Each condition compares
+`00`, `F0` and `R0` with the pretraining margin on the left and protocol B
+SFT margin fixed at zero on the right. Clean, `rep10` and `noise30` already
+have these results. The five new conditions add 15 pretraining endpoints
+(432,537,600,000 input positions), 15 SFT runs and 15 evaluations.
+
+Each condition has 13 jobs, for 65 in total. Three stable jobs feed three
+TPP50 branches, then three SFTs and three evaluations. A CPU report waits
+only for those three evaluations and writes `scores_pct.csv` (9 rows) and
+`contrasts_pp.csv` (36 rows) under
+`logs/qwen3_r2_margin_data_v1/reports/<condition>/sft0/`. The contrasts
+are R0−F0, R0−00 and F0−00. To run a subset, add e.g.
+`--conditions rep2 noise10` while keeping `--sft-zero-only`.
+
+## Full 3 × 3 matrix
+
+Omit `--sft-zero-only` for the original nine arms per condition.
 
 ```bash
 python3 -m ladder.margin.run_pretrain_data
@@ -9,20 +35,27 @@ python3 -m ladder.margin.run_pretrain_data --check
 python3 -m ladder.margin.run_pretrain_data --submit
 ```
 
-The default is `rep10 noise30`. To preview the intermediate conditions use
-`python3 -m ladder.margin.run_pretrain_data --conditions rep5 noise10`.
-Add `--submit` to submit just those conditions. Other optional levels are
-`rep2 rep20 noise50`. These are independent experiments, with no combined
-noise and repetition. There is no new clean training job.
+The default is `rep10 noise30`. To expand a follow-up condition to all
+nine arms, use e.g. `python3 -m ladder.margin.run_pretrain_data --conditions rep5`.
+Add `--submit` in the same checkout to reuse the recorded training and
+evaluation jobs. Each mode has a separate report job and output directory.
+Repetition and noise are independent experiments. Both use historical clean results.
 
 ## Frozen control
 
 Seed 1234 uses the original ClimbMix v1 m1 GPTDataset cache and the pure
 [OMI2 scaling](omi2_scaling.md) 500k × 1 split. Both `--check` and `--submit`
-verify the three historical training index files and the train/valid Parquet
+verify all six historical train/valid index files and the train/valid Parquet
 hashes, check metadata, and require all nine historical baseline arms under
 `/fast/users/zhuangxinlin/Megatron-LM/logs/qwen3_r2_omi2_scaling_v1/reports/1234/main-3x3/`.
 The cluster checkout containing the new code may be a separate worktree.
+
+Megatron includes the corpus and tokenizer paths in its dataset cache keys.
+`--check` is read-only. On first submission, the runner copies the frozen
+indices from `~/ckpts/data_cache/` into a private cache under
+`~/ckpts/qwen3_r2_margin_data_v1/data_cache/` (about 0.94 GB). It updates
+the descriptions for the `/fast/public` paths and verifies the copies
+before any job is queued. Later submissions verify and reuse this cache.
 
 The 55,000-step index defines the historical sample order. TPP50 consumes
 only its first 27,500 × 256 packed samples of length 4,096, or 28,835,840,000
@@ -50,14 +83,15 @@ Both jobs use two nodes with eight GPUs each. Validation stays clean.
   written. Document windows can span a sample boundary, so a partial view
   need not preserve the token histogram of that individual packed sample.
 - SFN scale 60, penalty 0.001, Muon. Each condition has three pretraining
-  directions (F/0/R, magnitude 0.02 or zero). Each endpoint feeds three
-  protocol B SFTs (4 GPUs, GBS 200, 2,500 updates, 156,853,144 supervised
-  tokens) and each SFT feeds a one-GPU export and evaluation. GSM8K, full
+  directions (F/0/R, magnitude 0.02 or zero). Each endpoint feeds one
+  protocol B SFT in the follow-up or three in the full matrix (4 GPUs,
+  GBS 200, 2,500 updates, 156,853,144 supervised tokens per run). Each
+  SFT feeds a one-GPU export and evaluation. GSM8K, full
   MATH and HARP use 64 samples at T=0.6, top-p=0.95 and greedy decoding.
 
 ## Jobs and outputs
 
-The default graph has 50 jobs, including two CPU reports. Each report waits
+The original full matrix has 50 jobs, including two CPU reports. Each report waits
 for its own nine evaluations. Checkpoints and TensorBoard logs are under
 `/fast/users/zhuangxinlin/ckpts/qwen3_r2_margin_data_v1/{runs,sft}/`.
 Keep `logs/qwen3_r2_margin_data_v1/jobs.tsv` in this checkout. The shared
@@ -65,7 +99,7 @@ submission helper skips recorded active/completed jobs and retries failed or
 cancelled jobs. Wait for invalid dependencies to finish cancelling before
 retrying. No checkpoint cleanup is scheduled.
 
-Under `logs/qwen3_r2_margin_data_v1/`, see `evals/` and
+Under `logs/qwen3_r2_margin_data_v1/`, see `evals/` and the full matrix at
 `reports/<condition>/{scores_pct,contrasts_pp}.csv`. For each metric and SFT
 direction, the contrasts report R−F, R−0, F−0 in percentage points. The
 interaction is the new contrast minus the historical clean contrast. For
