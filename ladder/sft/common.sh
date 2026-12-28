@@ -77,7 +77,7 @@ if [ "$SFT_OPT" != muon ]; then SFT_NAME+="_${SFT_OPT}"; fi
 SFT_DIR=$OUT_ROOT/sft/$SFT_NAME
 
 case "$CONFIG" in
-    qwen3_*) _TOKENIZER_DEFAULT=/fast/users/zhuangxinlin/tokenizers/qwen3 ;;
+    qwen3_*) _TOKENIZER_DEFAULT=/fast/public/tokenizers/qwen3 ;;
     *)       _TOKENIZER_DEFAULT=/fast/users/zhuangxinlin/tokenizers/llama-3 ;;
 esac
 TOKENIZER=${TOKENIZER:-$_TOKENIZER_DEFAULT}

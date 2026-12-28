@@ -322,7 +322,7 @@ fi
 # ---- data, logging ------------------------------------------------------------------------------
 read -r -a VALID_LIST <<< "$VALID_DATA"
 # Frozen cohort TSVs may contain the old M1 prefixes. Keep the TSVs unchanged.
-if [[ $VALID_DATA == *"/fast/users/zhuangxinlin/megatron_data/llama3/climbmix_v1_m1/"* ]]; then
+if [[ $VALID_DATA == *"/fast/users/zhuangxinlin/megatron_data/"*"/climbmix_v1_m1/"* ]]; then
     VALID_DATA=$(python3 -m ladder.polaris_archive --map "${VALID_LIST[@]}")
     read -r -a VALID_LIST <<< "$VALID_DATA"
 fi

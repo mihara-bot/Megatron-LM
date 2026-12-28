@@ -54,7 +54,7 @@ tracked_iter() {   # latest iteration in a Megatron checkpoint directory, empty 
     if [ -f "$f" ]; then cat "$f"; fi
 }
 case "$CONFIG" in
-    qwen3_*) FAMILY_TOKENIZER=/fast/users/zhuangxinlin/tokenizers/qwen3 ;;
+    qwen3_*) FAMILY_TOKENIZER=/fast/public/tokenizers/qwen3 ;;
     *)       FAMILY_TOKENIZER=/fast/users/zhuangxinlin/tokenizers/llama-3 ;;
 esac
 

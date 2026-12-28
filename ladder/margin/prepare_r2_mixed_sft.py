@@ -1,5 +1,6 @@
 """Prepare the shared R2 mix from OMI2 500k and Countdown half50k/multi."""
 import argparse
+import hashlib
 import json
 import os
 import subprocess
@@ -20,6 +21,15 @@ def puzzle(row):
     return tuple(sorted(row["nums"])), row["target"]
 
 
+def same_qwen3_tokenizer(previous, current):
+    # These older stats only record a path. Pin the published tokenizer without reading the old home.
+    if (previous != Path("/fast/users/zhuangxinlin") / "tokenizers/qwen3"
+            or current != Path("/fast/public/tokenizers/qwen3")):
+        return False
+    digest = hashlib.sha256((current / "tokenizer.json").read_bytes()).hexdigest()
+    return digest == "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--allow-tokenizer-drops", action="store_true",
@@ -34,7 +44,9 @@ def main():
     if (output / "mix_manifest.json").is_file():
         for name in ("stats.json", "valid_stats.json"):
             stats = json.loads((output / name).read_text())
-            if Path(stats["tokenizer"]).resolve() != Path(os.environ["TOKENIZER"]).resolve():
+            previous = Path(stats["tokenizer"]).resolve()
+            current = Path(os.environ["TOKENIZER"]).resolve()
+            if previous != current and not same_qwen3_tokenizer(previous, current):
                 raise ValueError(f"{output} was prepared with {stats['tokenizer']}")
         print(f"Using completed mix at {output}")
         return

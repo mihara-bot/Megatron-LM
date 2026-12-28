@@ -21,7 +21,10 @@ def test_factorial_graph_and_shell_model_names():
         seen[key] = (parents, env, options)
     env = matrix.environment()
     assert env["CONFIG"] == "qwen3_r2" and env["HEAD"] == "sfn" and env["SFN_WEIGHT"] == "1e-3"
-    assert "/qwen3/" in env["TRAIN_DATA"] and env["TOKENIZER"].endswith("/qwen3")
+    root = "/fast/public/datasets/megatron_data/qwen3/climbmix_v1_m1"
+    assert env["TRAIN_DATA"] == root + "/train_merged"
+    assert env["VALID_DATA"] == root + "/val_all/val"
+    assert env["TOKENIZER"] == "/fast/public/tokenizers/qwen3"
     assert len(graph) == 121 and len(list(matrix.jobs(True))) == 14
     assert len(seen["plot"][0]) == 56
     names = set()

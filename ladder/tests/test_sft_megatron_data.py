@@ -25,7 +25,7 @@ import prepare_sft_data as prep  # noqa: E402
 
 TOKENIZERS = {
     "llama3": os.environ.get("SFT_TEST_TOKENIZER_LLAMA3", "/fast/users/zhuangxinlin/tokenizers/llama-3"),
-    "qwen3": os.environ.get("SFT_TEST_TOKENIZER_QWEN3", "/fast/users/zhuangxinlin/tokenizers/qwen3"),
+    "qwen3": os.environ.get("SFT_TEST_TOKENIZER_QWEN3", "/fast/public/tokenizers/qwen3"),
 }
 SEQ_LEN = 512
 

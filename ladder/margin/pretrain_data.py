@@ -7,6 +7,8 @@ STEPS = 27500
 BATCH = 256
 SAMPLES = STEPS * BATCH
 CACHE_ID = "dea83fecb09f11e14815a576f9c6c339"
+# Same frozen description with only dataset_path and tokenizer_path moved to /fast/public.
+PUBLIC_CACHE_ID = "8c3af26c3f1030f46d372c3ec073aa57"
 REPEATS = {"rep2": 2, "rep5": 5, "rep10": 10, "rep20": 20}
 NOISE = {"noise10": 10, "noise30": 30, "noise50": 50}
 WINDOW = 128
@@ -72,7 +74,7 @@ class NoisyDocuments:
 def install(train, condition):
     """Only replace arrays or readers on the train instance, never write the mmap."""
     if (
-        train.unique_description_hash != CACHE_ID
+        train.unique_description_hash not in (CACHE_ID, PUBLIC_CACHE_ID)
         or train.shuffle_index is None
         or not train.config.add_extra_token_to_sequence
         or len(train.shuffle_index) < SAMPLES
@@ -103,7 +105,7 @@ def datasets(sizes, vp_stage=None):
     condition = os.environ["MARGIN_DATA"]
     if train is not None:
         install(train, condition)
-    print_rank_0(f"ClimbMix {condition}: seed={SEED} samples={SAMPLES} cache={CACHE_ID}")
+        print_rank_0(f"ClimbMix {condition}: seed={SEED} samples={SAMPLES} cache={train.unique_description_hash}")
     return train, valid, test
 
 

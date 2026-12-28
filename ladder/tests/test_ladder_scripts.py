@@ -597,7 +597,9 @@ def test_job_env_defaults():
                              capture_output=True, text=True, check=True).stdout
         return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
     q = env_of(CONFIG="qwen3_r1")
-    assert q["TOKENIZER"].endswith("/tokenizers/qwen3") and "/megatron_data/qwen3/" in q["TRAIN_DATA"]
+    assert q["TOKENIZER"] == "/fast/public/tokenizers/qwen3"
+    assert q["DATA_ROOT"] == "/fast/public/datasets/megatron_data/qwen3/climbmix_v1_m1"
+    assert q["TRAIN_DATA"] == q["DATA_ROOT"] + "/train_merged"
     assert q["VALID_DATA"].endswith("/val_all/val") and "VALID_SETS" not in q
     assert (q["MASTER_ADDR"], q["NNODES"], q["ENTRY"]) == ("localhost", "1", "ladder/train.sh")
     l = env_of(CONFIG="llama3_r3", VAL_GROUPS="1", TOKENIZER="/tok", NNODES="4", SLURM_JOB_ID="20005")

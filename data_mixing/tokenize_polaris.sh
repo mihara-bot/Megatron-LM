@@ -16,7 +16,7 @@
 #
 # Environment (defaults in brackets):
 #   FAMILY  [llama3]   llama3 | qwen3 | any other name with TOK set (e.g. deepseek)
-#   TOK     [per family: /fast/users/zhuangxinlin/tokenizers/{llama-3,qwen3}]  the *base* model's tokenizer
+#   TOK     [per family, Qwen3 uses /fast/public/tokenizers/qwen3]
 #   TEXT    [/fast/users/zhuangxinlin/data/climbmix_mix/m1_200b]               the copied text dataset
 #   OUT     [/fast/users/zhuangxinlin/megatron_data/$FAMILY/climbmix_m1_200b]  tokenized output
 #   V1_ROOT [/fast/users/zhuangxinlin/megatron_data/$FAMILY/climbmix_v1_m1]          tokenized v1 (50B) data
@@ -32,7 +32,7 @@ cd "$ROOT"
 FAMILY=${FAMILY:-llama3}
 case $FAMILY in
     llama3) DEFAULT_TOK=/fast/users/zhuangxinlin/tokenizers/llama-3 ;;
-    qwen3)  DEFAULT_TOK=/fast/users/zhuangxinlin/tokenizers/qwen3 ;;
+    qwen3)  DEFAULT_TOK=/fast/public/tokenizers/qwen3 ;;
     *)      DEFAULT_TOK= ;;
 esac
 TOK=${TOK:-$DEFAULT_TOK}

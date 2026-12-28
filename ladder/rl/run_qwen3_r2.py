@@ -26,7 +26,7 @@ def environment():
     env.update(CONFIG="qwen3_r2", OPT="muon", LR="4e-3", PRETRAIN_TAG="tpp50", HEAD="plain",
                MARGIN_D="0", MARGIN_REVERSE="0", SFT_OPT="muon", SFT_TAG=tag,
                SFT_GBS="312", SFT_LR="0.000666667", SFT_EVAL="1", SFT_TOKENS_PER_RANK="16384",
-               TOKENIZER=str(ROOT / "tokenizers/qwen3"), VENV=str(ROOT / "envs/megatron"),
+               TOKENIZER="/fast/public/tokenizers/qwen3", VENV=str(ROOT / "envs/megatron"),
                VLLM_PYTHON=str(ROOT / "envs/vllm/bin/python"), OUT_ROOT=str(ROOT / "ckpts"),
                DATA_ROOT=str(data), SFT_DATA_DIR=str(data / "sft_megatron" / (tag + "_qwen3")),
                RL_DATA=str(data / "rlvr/countdown_half50k_k4_multi.json"),

@@ -39,14 +39,14 @@ def model_name(pre, sft=None, *, config="qwen3_r2", seed=None):
 
 def environment():
     env = matrix_environment()
-    corpus = ROOT / "megatron_data/qwen3/climbmix_v1_m1"
+    corpus = Path("/fast/public/datasets/megatron_data/qwen3/climbmix_v1_m1")
     data = ROOT / "data"
     for key in ("MODE", "TPP", "STOP_TPP", "WANDB_PROJECT", "SKIP_TOKENIZER_CHECK",
                 "HF_DATASETS_CACHE", "SFT_EVAL_INTERVAL", "NUM_SAMPLES", "ALLOW_UNFINISHED_PRETRAIN",
                 "SFT_SHUFFLE_SEED", "TPP50_ITER"):
         env.pop(key, None)
     env.update(CONFIG="qwen3_r2", LR="2e-3", SFT_LR="0.000666667", SFT_OPT="muon",
-               TOKENIZER=str(ROOT / "tokenizers/qwen3"), DATA_ROOT=str(data),
+               TOKENIZER="/fast/public/tokenizers/qwen3", DATA_ROOT=str(data),
                TRAIN_DATA=str(corpus / "train_merged"), VALID_DATA=str(corpus / "val_all/val"),
                GPUS_PER_NODE="8", ENTRY="ladder/train.sh", MBS="8", VAL_GROUPS="0",
                SFT_TAG=TAG, SFT_DATA_DIR=str(data / "sft_megatron" / (TAG + "_qwen3")),

@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 
 from ladder.margin.prepare_transfer_mixes import base_epoch
 from ladder.margin.prepare_transfer_sources import file_hash, read_jsonl, write_jsonl
+from ladder.polaris_archive import map_path
 from ladder.sft import prepare_sft_data as sft
 
 
@@ -96,7 +97,11 @@ def main():
         train_seed = int(train_seed)
         provenance["train_shuffle_seed"] = train_seed
     if output.exists():
-        if json.loads((output / "manifest.json").read_text()) != provenance:
+        recorded = json.loads((output / "manifest.json").read_text())
+        # Preserve every input digest when comparing pre-publication tokenizer paths.
+        if recorded != provenance:
+            recorded["tokenizer"] = map_path(recorded["tokenizer"])
+        if recorded != provenance:
             raise ValueError(f"Different inputs already materialized in {output}")
         return
     output.parent.mkdir(parents=True, exist_ok=True)

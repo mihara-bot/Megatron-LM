@@ -56,6 +56,19 @@ def test_noise_is_document_local_nested_and_lookahead_consistent():
             np.testing.assert_array_equal(lower[win], higher[win])
 
 
+@pytest.mark.parametrize("cache_id", [data.CACHE_ID, data.PUBLIC_CACHE_ID])
+def test_frozen_sampler_accepts_both_locations_only(cache_id):
+    train = SimpleNamespace(
+        unique_description_hash=cache_id, dataset=object(), shuffle_index=range(data.SAMPLES),
+        config=SimpleNamespace(add_extra_token_to_sequence=True),
+    )
+    data.install(train, "noise10")
+    assert isinstance(train.dataset, data.NoisyDocuments)
+    train.unique_description_hash = "other-sampler"
+    with pytest.raises(ValueError, match="original Qwen3"):
+        data.install(train, "noise10")
+
+
 def test_matrix_and_deps(monkeypatch):
     monkeypatch.setenv("MARGIN_DATA", "noise50")
     monkeypatch.setenv("INIT_SEED", "987")

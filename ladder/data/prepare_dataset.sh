@@ -3,11 +3,11 @@ set -euo pipefail
 # PILOT_RAW_ROOT 可指定本地 m1 目录或 s3:// 前缀，默认从公共 OSS 读取。
 
 # FAMILY 选择 tokenizer 和输出目录（llama3 | qwen3），与 ladder/launch/*.sh 按 config 前缀取的默认路径一致。
-# Qwen3 必须用 base 版 tokenizer：追加的 EOS 是 tokenizer.eos_token，base 为 <|endoftext|>，instruct 为 <|im_end|>。
+# Qwen3 使用与公开的 50B 数据一致的 tokenizer，EOS 为 <|im_end|>（151645）。
 FAMILY=${FAMILY:-llama3}
 case $FAMILY in
     llama3) TOK=/fast/users/zhuangxinlin/tokenizers/llama-3 ;;
-    qwen3)  TOK=/fast/users/zhuangxinlin/tokenizers/qwen3 ;;
+    qwen3)  TOK=/fast/public/tokenizers/qwen3 ;;
     *) echo "FAMILY 须为 llama3 或 qwen3，当前为 $FAMILY" >&2; exit 1 ;;
 esac
 OUT=/fast/users/zhuangxinlin/megatron_data/$FAMILY

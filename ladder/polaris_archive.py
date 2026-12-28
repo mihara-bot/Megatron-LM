@@ -31,7 +31,11 @@ CACHE = Path("archive_cache/20261213-CDE")
 RAW = Path("data/climbmix_v1/m1")
 PUBLIC_RAW = "s3://bucket1/public/datasets/climbmix_v1/m1"
 LLAMA_M1 = Path("megatron_data/llama3/climbmix_v1_m1")
-PUBLIC_M1 = Path("/fast/public/datasets") / LLAMA_M1
+QWEN_M1 = Path("megatron_data/qwen3/climbmix_v1_m1")
+PUBLIC_DATASETS = Path("/fast/public/datasets")
+PUBLIC_M1 = PUBLIC_DATASETS / LLAMA_M1
+QWEN_TOKENIZER = Path("tokenizers/qwen3")
+PUBLIC_QWEN_TOKENIZER = Path("/fast/public") / QWEN_TOKENIZER
 LEGACY_M1 = HOME / LLAMA_M1
 ROOTS = {Path("ckpts/runs") / name for name in RUNS} | {
     Path("megatron_data/llama3/climbmix_pool_r1_strat4b_s20261206/clusters"),
@@ -103,8 +107,10 @@ def map_path(path):
     rel = p.relative_to(HOME)
     if RAW == rel or RAW in rel.parents:
         return PUBLIC_RAW + str(rel)[len(str(RAW)):]
-    if rel == LLAMA_M1 or LLAMA_M1 in rel.parents:
-        return str(PUBLIC_M1 / rel.relative_to(LLAMA_M1))
+    if any(root == rel or root in rel.parents for root in (LLAMA_M1, QWEN_M1)):
+        return str(PUBLIC_DATASETS / rel)
+    if rel == QWEN_TOKENIZER or QWEN_TOKENIZER in rel.parents:
+        return str(PUBLIC_QWEN_TOKENIZER / rel.relative_to(QWEN_TOKENIZER))
     if ROOTS.intersection((rel, *rel.parents)):
         return str(HOME / CACHE / rel)
     return str(path)

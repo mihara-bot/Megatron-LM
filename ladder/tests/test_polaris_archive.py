@@ -132,6 +132,13 @@ def test_train_dry_run_uses_cache_for_run_and_legacy_blend():
         assert path not in command and archive.map_path(path) in command
 
 
+def test_public_qwen_tokenizer_alias():
+    old = archive.HOME / "tokenizers/qwen3"
+    for suffix in ("", "/tokenizer.json"):
+        assert archive.map_path(str(old) + suffix) == "/fast/public/tokenizers/qwen3" + suffix
+    assert archive.map_path(str(old) + "-custom") == str(old) + "-custom"
+
+
 def test_m1_public_paths_only_for_matching_corpus():
     public = "s3://bucket1/public/datasets/climbmix_v1/m1"
     old = f"s3://bucket1/{archive.ARCHIVE}/{archive.RAW}"
@@ -140,22 +147,27 @@ def test_m1_public_paths_only_for_matching_corpus():
         assert archive.map_path(src + "r") == src + "r"
     for prefix in ["train_merged", "val_all/val", "val_groups/valid_sets.tsv"]:
         assert archive.map_path(archive.LEGACY_M1 / prefix) == str(archive.PUBLIC_M1 / prefix)
-    for prefix in ["qwen3/climbmix_v1_m1", "llama3/climbmix_v1_m1r", "llama3/climbmix_pool_3e9"]:
+        assert archive.map_path(archive.HOME / archive.QWEN_M1 / prefix) == str(
+            archive.PUBLIC_DATASETS / archive.QWEN_M1 / prefix)
+    for prefix in ["qwen3/climbmix_v1_m1r", "llama3/climbmix_v1_m1r", "llama3/climbmix_pool_3e9"]:
         root = archive.HOME / "megatron_data" / prefix
         assert archive.map_path(root) == str(root)
 
 
-def test_training_and_frozen_validation_list_use_public_m1(tmp_path):
+@pytest.mark.parametrize("family", ["llama3", "qwen3"])
+def test_training_and_frozen_validation_list_use_public_m1(tmp_path, family):
+    legacy = archive.HOME / "megatron_data" / family / "climbmix_v1_m1"
+    public = Path("/fast/public/datasets/megatron_data") / family / "climbmix_v1_m1"
     sets = tmp_path / "valid_sets.tsv"
-    sets.write_text(f"all {archive.LEGACY_M1}/val_all/val\ncustom /custom/val\n")
-    env = dict(os.environ, DRY_RUN="1", OUT_ROOT=str(tmp_path), CONFIG="llama3_r1", LR="2.8e-3",
-               TOKENIZER="tok", TRAIN_DATA=str(archive.LEGACY_M1 / "train_merged"), VALID_SETS=str(sets))
+    sets.write_text(f"all {legacy}/val_all/val\ncustom /custom/val\n")
+    env = dict(os.environ, DRY_RUN="1", OUT_ROOT=str(tmp_path), CONFIG=f"{family}_r1", LR="2.8e-3",
+               TOKENIZER="tok", TRAIN_DATA=str(legacy / "train_merged"), VALID_SETS=str(sets))
     env.pop("VALID_DATA", None)
     env.pop("VALID_NAMES", None)
     cmd = subprocess.check_output(["bash", "ladder/train.sh"], env=env, text=True)
-    assert str(archive.LEGACY_M1) not in cmd and "/custom/val" in cmd
-    assert str(archive.PUBLIC_M1 / "train_merged") in cmd
-    assert str(archive.PUBLIC_M1 / "val_all/val") in cmd
+    assert str(legacy) not in cmd and "/custom/val" in cmd
+    assert str(public / "train_merged") in cmd
+    assert str(public / "val_all/val") in cmd
 
 
 def test_frozen_m1_cache_allows_only_path_change():

@@ -30,11 +30,12 @@ cd "$ROOT"
 STEP=${1:-}
 FAMILY=${FAMILY:-llama3}
 TOK_DIR=/fast/users/zhuangxinlin/tokenizers
+QWEN3_TOK=/fast/public/tokenizers/qwen3
 DATA=/fast/users/zhuangxinlin/data
 MDATA=/fast/users/zhuangxinlin/megatron_data/$FAMILY
 case $FAMILY in
     llama3) TOK=${TOK:-$TOK_DIR/llama-3} ;;
-    qwen3)  TOK=${TOK:-$TOK_DIR/qwen3} ;;
+    qwen3)  TOK=${TOK:-$QWEN3_TOK} ;;
 esac
 : "${TOK:?set TOK to the tokenizer of FAMILY=$FAMILY}"
 case "$STEP:${STORAGE:-}" in
@@ -54,7 +55,7 @@ REVISION=${REVISION:-15905979e830dc1a9dc91ce2587a9c2b8fa62424}
 export HF_ENDPOINT=${HF_ENDPOINT:-https://hf-mirror.com}
 HFD=${HFD:-/fast/users/zhuangxinlin/hfd.sh}
 DL_JOBS=${DL_JOBS:-16}
-TOKENIZERS=${TOKENIZERS-"llama3=$TOK_DIR/llama-3 qwen3=$TOK_DIR/qwen3"}
+TOKENIZERS=${TOKENIZERS-"llama3=$TOK_DIR/llama-3 qwen3=$QWEN3_TOK"}
 MIN_FREE_GB=${MIN_FREE_GB:-100}
 WORKERS=${WORKERS:-${SLURM_CPUS_PER_TASK:-$(nproc)}}
 PY=${PYTHON_BIN:-python}

@@ -7,6 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from ladder.margin.run_omi2_scaling import GBS, SIZES, tag
+from ladder.polaris_archive import map_path
 from ladder.sft import prepare_sft_data as sft
 
 SEQ = 4096
@@ -69,7 +70,15 @@ def main():
     manifest = dict(seed=seed, sizes=list(SIZES), batch=GBS, seq_len=SEQ,
                     sha256={str(p): digest(p) for p in [*inputs, tok / "tokenizer.json"]})
     if output.exists():
-        if json.loads((output / "manifest.json").read_text()) != manifest:
+        recorded = json.loads((output / "manifest.json").read_text())
+        hashes = recorded["sha256"]
+        current = str(tok / "tokenizer.json")
+        if current not in hashes:
+            for path in list(hashes):
+                if map_path(path) == current:
+                    hashes[current] = hashes.pop(path)
+                    break
+        if recorded != manifest:
             raise ValueError(f"Input mismatch at {output}")
         return
     tokenizer = AutoTokenizer.from_pretrained(str(tok), local_files_only=True)
