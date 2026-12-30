@@ -1,5 +1,45 @@
 # Qwen3 R2 · pretraining repetition and Noise A
 
+## Base checkpoint evaluation on the shared ladder
+
+Use the base evaluator from a checkout that contains this launcher. It runs
+the [18-task main suite](../EVAL.md) on the pretrained weights before SFT.
+The default batch is fixed at 19 checkpoints, independent of training progress.
+
+| Data | Main at 22,000 | TPP50 at 27,500 |
+| --- | --- | --- |
+| clean | 0, F, R | 0, F, R |
+| rep10 | 0, F, R | 0, F, R |
+| noise30 | 0, F, R | 0, F, R |
+| noise10 | F | — |
+
+Main is the stable endpoint before decay. TPP50 follows another 5,500
+updates. Each job selects one exact tag and iteration, checks the HF export
+against Megatron, and evaluates on one GPU under
+`polaris_std_shared_scaling_ladder`. For clean Main, three CPU jobs restore
+only the archived Main subtrees into the data experiment directory. Each
+GPU job waits for its own restore to succeed. Clean TPP50 reuses the three
+validated HF exports under `~/ckpts/runs/`.
+
+```bash
+source ~/envs/megatron/bin/activate
+python -m ladder.margin.run_pretrain_data_eval          # preview
+python -m ladder.margin.run_pretrain_data_eval --check  # read-only input checks on Polaris
+python -m ladder.margin.run_pretrain_data_eval --submit
+```
+
+Add `--all-ready` to scan all eight conditions, including later completions.
+The scan skips intermediate steps. Both modes reuse verified results and
+share the same Slurm journal. Repeat the submission command after a failed
+job to retry it. An existing result with a different model, partial data
+or missing metrics stops the check so that it can be inspected first.
+
+All checkouts use `~/Megatron-LM-mdv1/logs/pretrain_evals/` on Polaris so
+the first ten base evaluations stay visible. Look under
+`<run>/<tag>_iter<step>_main/results.json` for scores, `summary.jsonl` for
+the combined results, and `mdv1-jobs/` for logs and `jobs.tsv`. The earlier
+SFT evaluations under `logs/qwen3_r2_margin_data_v1/evals/` are separate.
+
 ## Follow-up with zero SFT margin
 
 From the updated Megatron-LM checkout on Polaris, preview the jobs, check
