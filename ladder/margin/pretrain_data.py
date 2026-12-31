@@ -1,6 +1,7 @@
 """Training-only views of the original Qwen3 R2 ClimbMix sample stream."""
 
 import os
+from copy import copy
 
 SEED = 1234
 STEPS = 27500
@@ -11,6 +12,7 @@ CACHE_ID = "dea83fecb09f11e14815a576f9c6c339"
 PUBLIC_CACHE_ID = "8c3af26c3f1030f46d372c3ec073aa57"
 REPEATS = {"rep2": 2, "rep5": 5, "rep10": 10, "rep20": 20}
 NOISE = {"noise10": 10, "noise30": 30, "noise50": 50}
+COMBINED = ("rep10-fixed30", "rep10-refresh30")
 WINDOW = 128
 BLOCK = 4
 FIRST_SPECIAL = 151643  # Qwen3 tokenizer's added tokens, including EOD.
@@ -34,10 +36,11 @@ def repeat_order(original, samples, epochs, seed):
 class NoisyDocuments:
     """Transform document-local windows before GPTDataset creates shifted labels."""
 
-    def __init__(self, source, percent, seed):
+    def __init__(self, source, percent, seed, *, epoch=0):
         self.source = source
         self.percent = percent
         self.seed = seed
+        self.epoch = epoch
 
     def get(self, idx, offset=0, length=None):
         import numpy as np
@@ -45,6 +48,7 @@ class NoisyDocuments:
         # Adjacent packed samples share a lookahead token. Regenerate complete
         # windows even for partial reads, then return just the requested slice.
         size = int(self.source.sequence_lengths[idx])
+        offset = int(offset)
         stop = size if length is None else offset + int(length)
         first = offset // WINDOW
         start = first * WINDOW
@@ -65,10 +69,36 @@ class NoisyDocuments:
                     window = data[i * WINDOW : (i + 1) * WINDOW]
                     if window.max() >= FIRST_SPECIAL:
                         continue
-                    rng = np.random.default_rng([self.seed, int(idx), first + int(i), 1])
+                    # Keep selection fixed. Pass zero exactly matches the original Noise A.
+                    key = [self.seed, int(idx), first + int(i), 1]
+                    if self.epoch:
+                        key.append(self.epoch)
+                    rng = np.random.default_rng(key)
                     blocks = window.reshape(-1, BLOCK)
                     blocks[:] = blocks[rng.permutation(len(blocks))]
         return data[offset - start : stop - start]
+
+
+class RefreshedPasses:
+    """Choose the document view by absolute sampler index, before GPTDataset shuffles it."""
+
+    def __init__(self, train, epochs, percent):
+        self.size = SAMPLES // epochs
+        self.views = []
+        for epoch in range(epochs):
+            # Share immutable indices and corpus. No counters or worker-local RNG state.
+            view = copy(train)
+            view.dataset = NoisyDocuments(train.dataset, percent, SEED, epoch=epoch)
+            self.views.append(view)
+
+    def __len__(self):
+        return len(self.views[0])
+
+    def __getitem__(self, idx):
+        # Megatron can prefetch beyond the stop step. Only the first SAMPLES
+        # are consumed, but preserve the native dataset length and padding.
+        epoch = idx // self.size if idx is not None and 0 <= idx < SAMPLES else 0
+        return self.views[epoch][idx]
 
 
 def install(train, condition):
@@ -82,10 +112,17 @@ def install(train, condition):
         raise ValueError("Expected the original Qwen3 R2 seed 1234 GPTDataset index")
     if condition in REPEATS:
         train.shuffle_index = repeat_order(train.shuffle_index, SAMPLES, REPEATS[condition], SEED)
+    elif condition in COMBINED:
+        epochs = REPEATS["rep10"]
+        train.shuffle_index = repeat_order(train.shuffle_index, SAMPLES, epochs, SEED)
+        if condition == "rep10-refresh30":
+            return RefreshedPasses(train, epochs, NOISE["noise30"])
+        train.dataset = NoisyDocuments(train.dataset, NOISE["noise30"], SEED)
     elif condition in NOISE:
         train.dataset = NoisyDocuments(train.dataset, NOISE[condition], SEED)
     else:
         raise ValueError(f"Unknown pretraining data condition: {condition}")
+    return train
 
 
 def datasets(sizes, vp_stage=None):
@@ -104,8 +141,9 @@ def datasets(sizes, vp_stage=None):
     train, valid, test = train_valid_test_datasets_provider(sizes, vp_stage)
     condition = os.environ["MARGIN_DATA"]
     if train is not None:
-        install(train, condition)
-        print_rank_0(f"ClimbMix {condition}: seed={SEED} samples={SAMPLES} cache={train.unique_description_hash}")
+        cache = train.unique_description_hash
+        train = install(train, condition)
+        print_rank_0(f"ClimbMix {condition}: seed={SEED} samples={SAMPLES} cache={cache}")
     return train, valid, test
 
 

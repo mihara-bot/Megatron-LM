@@ -26,6 +26,7 @@
 # Optional:
 #   OPT           ladder/configs/opt/<OPT>.sh: adamw (default) | muon | muon_ph | muon_gu | muon_ph_gu
 #   MODE          stable (default) | branch | pilot (data_mixing/pilot_submit.py sets its fork and plan)
+#   BRANCH_PARENT optional ckpt/main input for a new branch. Resume always uses the child's own saves.
 #   TPP           branch target (MODE=branch), one of the config's BRANCH_TPPS
 #   STOP_TPP      stable run only: stop at S(STOP_TPP) instead of finishing (LR sweeps stop at 100;
 #                 rerunning later without STOP_TPP continues the same run to TPP_MAX)
@@ -118,6 +119,9 @@ if [ -n "${INIT_SEED:-}" ]; then
     SEED_TAG="_is${INIT_SEED}"
     SEED_ARGS=(--init-seed "$INIT_SEED")
 fi
+if [[ -n ${BRANCH_PARENT:-} && -z ${RUN:-} ]]; then
+    echo "BRANCH_PARENT requires an explicit child RUN" >&2; exit 1
+fi
 RUN=${RUN:-${CONFIG}_${OPT}_lr${LR}${HEAD_TAG}${HC_TAG}${SEED_TAG}}
 RUN_DIR=$(python3 -m ladder.polaris_archive --map "$OUT_ROOT/runs/$RUN")
 if [ -n "${FORK_CKPT:-}" ]; then FORK_CKPT=$(python3 -m ladder.polaris_archive --map "$FORK_CKPT"); fi
@@ -158,8 +162,17 @@ RETAIN=0
 for t in $BRANCH_TPPS; do RETAIN=$(gcd "$(decay_start "$t")" "$RETAIN"); done
 if [ "$RETAIN" -eq 0 ]; then RETAIN=$SAVE_INTERVAL; fi
 MAIN_CKPT=$RUN_DIR/ckpt/main
+if [ -n "${BRANCH_PARENT:-}" ]; then
+    if [[ $MODE != branch || ${EVAL_ONLY:-0} == 1 ]]; then
+        echo "BRANCH_PARENT requires MODE=branch and a separate RUN" >&2; exit 1
+    fi
+    BRANCH_PARENT=$(python3 -m ladder.polaris_archive --map "$BRANCH_PARENT")
+    if [[ $BRANCH_PARENT != /*/ckpt/main || $BRANCH_PARENT == "$MAIN_CKPT" ]]; then
+        echo "Expected another run's absolute ckpt/main path: $BRANCH_PARENT" >&2; exit 1
+    fi
+fi
 if [ "${DRY_RUN:-0}" != 1 ]; then
-    python3 -m ladder.polaris_archive "$RUN_DIR" "${TRAIN_PREFIXES[@]}" "${FORK_CKPT:-}" "${PILOT_PARENT:-}"
+    python3 -m ladder.polaris_archive "$RUN_DIR" "${TRAIN_PREFIXES[@]}" "${FORK_CKPT:-}" "${PILOT_PARENT:-}" "${BRANCH_PARENT:-}"
 fi
 
 print_plan() {
@@ -242,6 +255,7 @@ branch)
     case " $BRANCH_TPPS " in *" $TPP "*) ;; *) echo "TPP=$TPP is not in BRANCH_TPPS ($BRANCH_TPPS)" >&2; exit 1 ;; esac
     TAG=tpp$TPP
     CKPT=$RUN_DIR/ckpt/$TAG
+    MAIN_CKPT=${BRANCH_PARENT:-$MAIN_CKPT}
     TARGET=$(end_iter "$TPP")
     S=$(decay_start "$TPP")
     SCHED_ARGS+=(--lr-decay-iters "$TARGET" --lr-wsd-decay-iters $((TARGET - S))
@@ -255,6 +269,7 @@ branch)
             exit 1
         fi
         LOAD_ARGS=(--load "$MAIN_CKPT" --ckpt-step "$S")   # fork from the stable run
+        if [ -n "${BRANCH_PARENT:-}" ]; then LOAD_ARGS+=(--exit-on-missing-checkpoint); fi
     fi
     # Megatron needs retain % save == 0, and E(T) is generally not a multiple of SAVE_INTERVAL. Save
     # every (E-S)/k instead, the smallest k that keeps it within SAVE_INTERVAL: S = 4(E-S), so the saves

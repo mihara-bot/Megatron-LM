@@ -105,3 +105,65 @@ direction, the contrasts report R−F, R−0, F−0 in percentage points. The
 interaction is the new contrast minus the historical clean contrast. For
 example, a positive R0−F0 interaction means R gained relative to F. Check
 the sign of the new contrast separately for an actual reversal.
+
+## 48-hour follow-up on Polaris
+
+Use the same shared checkout as the first sweep (`~/Megatron-LM-mdv1`) and
+keep its logs. From the repository root, preview first. The preview columns
+are job, successful parents, previous Idle job, environment and command.
+
+```bash
+python3 -m ladder.margin.run_margin_48h
+python3 -m ladder.margin.run_margin_48h --check
+```
+
+The preview is offline. The read-only cluster check verifies the original
+corpus, frozen sample indices, OMI2 split and historical scores, checks the
+parent trackers and checkpoint files and prints storage availability.
+Allow about 0.6 TiB plus export and temporary space. Check free inodes.
+After the reviewed revision is on Polaris, submit explicitly.
+
+```bash
+python3 -m ladder.margin.run_margin_48h --submit
+```
+
+Keep `logs/qwen3_r2_margin_48h/jobs.tsv`. Rerun the same command after
+failed dependencies finish cancelling to resume submission. It skips jobs
+recorded as active or completed. The prefix is `m48-`. Keep the checkout
+and scripts unchanged while the graph is active.
+
+| Phase | Inputs | New pretraining endpoints | Positive SFTs in the wave |
+|---|---|---:|---|
+| A | rep20, clean, noise50 at 22k with 0, decay with F and R | 6 | Historical rep20 and noise50, 0F |
+| B | Same conditions at 22k with F, decay with 0 and R | 6 | Historical rep20 and noise50, FF |
+| C | Same three conditions, F and R throughout, INIT_SEED 2345 | 6 | Historical rep20 and noise50, RF |
+| D | rep10-fixed30 and rep10-refresh30, F and R throughout | 4 | Both A endpoints for rep20 and clean |
+
+Each new endpoint also gets a zero-margin SFT. A/B retain the parent's
+optimizer and data position. The first branch load uses BRANCH_PARENT
+at 22,000 steps and subsequent resumes use the child tpp50 directory.
+C changes only weight initialization. All four phases keep SEED=1234,
+the historical sample indices and OMI2 500k × 1 protocol B.
+D replays the rep10 prefix and applies noise30 to the same windows in
+every pass. Both variants match on pass one. Refresh changes only the
+block permutation on later passes, keyed by absolute sample position,
+document and window. Validation stays clean.
+
+The Standard QoS runs two 16-GPU jobs per pair or eight 4-GPU SFTs.
+The 64 training jobs include 10 stable stages, 22 decay stages and
+32 SFTs. A failed training wave blocks the next wave. The 48 hours
+are a planning estimate, not an automatic cancellation time.
+
+Idle runs up to eight single-GPU evaluations. Each waits for its model
+with afterok and for the previous evaluation in its lane with afterany.
+Training never waits for Idle. The 46 base jobs cover 14 historical gaps
+(skipped if already complete), 10 stable checkpoints and 22 endpoints.
+The 32 SFT evaluations use GSM8K, full MATH and HARP. Checkpoints live
+under the existing qwen3_r2_margin_data_v1 output root, with new pretraining
+names containing _m48_. Keep the original pretrain_evals and
+qwen3_r2_margin_data_v1/evals directories.
+
+After the evaluations finish, run
+`python3 -m ladder.margin.run_margin_48h --report` to validate and collect
+`base.csv` (native scores, including BPB) and `sft_pct.csv` (percent)
+in the journal directory. This command does not schedule work.

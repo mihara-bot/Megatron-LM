@@ -76,7 +76,7 @@ def matrix_environment():
     return env
 
 
-def submit_jobs(graph, env, run_dir, prefix, retry_failed=False):
+def submit_jobs(graph, env, run_dir, prefix, retry_failed=False, *, afterany=None):
     run_dir.mkdir(parents=True, exist_ok=True)
     with (run_dir / "jobs.tsv").open("a+") as journal:
         fcntl.flock(journal, fcntl.LOCK_EX)
@@ -103,10 +103,16 @@ def submit_jobs(graph, env, run_dir, prefix, retry_failed=False):
             if not jobid:
                 cmd = ["sbatch", "--parsable", "-A", "polaris", "-p", "polaris", "-J", jobname,
                        "--open-mode=append", "-o", str(run_dir / "%x-%j.out")]
-                if deps:
-                    parents = [ids[k] for k in deps if ids[k] not in completed]
-                    if parents:
-                        cmd += ["--dependency=afterok:" + ":".join(parents)]
+                conditions = []
+                parents = [ids[k] for k in deps if ids[k] not in completed]
+                if parents:
+                    conditions.append("afterok:" + ":".join(parents))
+                # Optional resource ordering, independent of the success of the previous job.
+                prior = (afterany or {}).get(name)
+                if prior and ids[prior] not in completed | failed:
+                    conditions.append("afterany:" + ids[prior])
+                if conditions:
+                    cmd += ["--dependency=" + ",".join(conditions)]
                 jobid = subprocess.check_output(cmd + args, env={**env, **overrides}, text=True).strip().split(";")[0]
             if not jobid.isdecimal():
                 raise RuntimeError(f"Invalid job ID for {name}: {jobid!r}")
