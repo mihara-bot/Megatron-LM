@@ -148,12 +148,16 @@ def test_clean_tpp50_reuses_export_and_rejects_wrong_result(monkeypatch):
         base.evaluate(t, tasks)
 
 
-def test_all_ready_never_uses_intermediate_steps():
-    t = base.Target("rep2", "R", "main")
+@pytest.mark.parametrize("condition", ["rep2", "randdoc5", "randdoc10", "randdoc20", "randdoc30"])
+def test_all_ready_never_uses_intermediate_steps(condition):
+    t = base.Target(condition, "R", "main")
     t.checkpoint.mkdir(parents=True)
     marker = t.checkpoint / "latest_checkpointed_iteration.txt"
     marker.write_text("19800")
     assert t.key not in {k for k, *_ in base.jobs(all_ready=True)}
+    assert not list(base.jobs(random_docs=True))
     marker.write_text("22000")
     assert t.key in {k for k, *_ in base.jobs(all_ready=True)}
     assert t.key not in {k for k, *_ in base.jobs()}
+    expected = [] if condition == "rep2" else [t.key]
+    assert [k for k, *_ in base.jobs(random_docs=True)] == expected

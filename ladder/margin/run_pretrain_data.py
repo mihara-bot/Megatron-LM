@@ -11,13 +11,14 @@ from tempfile import TemporaryDirectory
 
 from ladder.margin import run_omi2_scaling as omi
 from ladder.margin import run_qwen3_r2_margin_matrix as qwen
-from ladder.margin.pretrain_data import CACHE_ID, NOISE, PUBLIC_CACHE_ID, REPEATS, SEED
+from ladder.margin.pretrain_data import CACHE_ID, NOISE, PUBLIC_CACHE_ID, RANDOM_DOCS, REPEATS, SEED
 from ladder.margin.run_r2_margin_matrix import REPO, ROOT, TRAIN_SCRIPT, submit_jobs
 
 NAME = "qwen3_r2_margin_data_v1"
 LOG = Path("logs") / NAME
 DEFAULT = ("rep10", "noise30")
 FOLLOWUP = ("rep2", "rep5", "rep20", "noise10", "noise50")
+CONDITIONS = (*REPEATS, *NOISE, *RANDOM_DOCS)
 CACHE_IDS = {
     "train": (CACHE_ID, PUBLIC_CACHE_ID),
     "valid": ("f0a9db03882c489db7448b34e41f283f", "3c679f50c989428ee991a3077e51debd"),
@@ -215,10 +216,18 @@ def main():
         action="store_true",
         help="run 00, F0, R0 only (default conditions: %s)" % " ".join(FOLLOWUP),
     )
-    parser.add_argument(
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument(
+        "--random-docs",
+        dest="conditions",
+        action="store_const",
+        const=tuple(RANDOM_DOCS),
+        help="run all four random-document rates (5, 10, 20 and 30 percent)",
+    )
+    selection.add_argument(
         "--conditions",
         nargs="+",
-        choices=(*REPEATS, *NOISE),
+        choices=CONDITIONS,
         help="override the selected conditions (full matrix defaults to rep10 noise30)",
     )
     mode = parser.add_mutually_exclusive_group()

@@ -89,7 +89,7 @@ def report(root, condition, *, sft_zero_only=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("condition", choices=(*sweep.REPEATS, *sweep.NOISE))
+    parser.add_argument("condition", choices=sweep.CONDITIONS)
     parser.add_argument("--sft-zero-only", action="store_true", help="report only 00, F0 and R0")
     args = parser.parse_args()
     report(Path(os.environ["EVAL_ROOT"]), args.condition, sft_zero_only=args.sft_zero_only)

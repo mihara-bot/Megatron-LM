@@ -61,6 +61,60 @@ def test_noise_is_document_local_nested_and_lookahead_consistent(low, high):
             np.testing.assert_array_equal(lower[win], higher[win])
 
 
+def test_random_documents_nested_rates_and_shared_content(monkeypatch):
+    monkeypatch.setattr(data, "SAMPLES", 1)
+    original = np.arange(32, dtype=np.int32)
+    original[-1] = 151645
+    original.flags.writeable = False
+    source = SimpleNamespace(get=lambda idx, offset, length: original)
+    train = SimpleNamespace(
+        unique_description_hash=data.PUBLIC_CACHE_ID,
+        config=SimpleNamespace(add_extra_token_to_sequence=True),
+        shuffle_index=np.array([0]),
+    )
+    previous = {}
+    for rate in (5, 10, 20, 30):
+        train.dataset = source
+        reader = data.install(train, f"randdoc{rate}").dataset
+        changed = {}
+        for idx in range(4096):
+            doc = reader.get(idx)
+            if np.array_equal(doc, original):
+                continue
+            assert doc[-1] == original[-1]
+            assert np.all((doc[:-1] >= 0) & (doc[:-1] < data.FIRST_SPECIAL))
+            changed[idx] = doc
+        assert len(changed) / 4096 == pytest.approx(rate / 100, abs=0.025)
+        assert previous.keys() < changed.keys()
+        for idx, doc in previous.items():
+            np.testing.assert_array_equal(changed[idx], doc)
+        previous = changed
+
+
+def test_random_document_slices_resume_and_preserve_specials():
+    tokens = np.arange(10003, dtype=np.int32)
+    tokens[[11, 4132, -1]] = [151643, 151644, 151645]
+    tokens.flags.writeable = False
+
+    def get(idx, offset, length):
+        return tokens[offset : None if length is None else offset + length]
+
+    source = SimpleNamespace(get=get)
+    reader = data.RandomDocuments(source, 100, 1234)
+    doc = reader.get(42)
+    assert doc.dtype == tokens.dtype and doc.shape == tokens.shape
+    special = tokens >= data.FIRST_SPECIAL
+    np.testing.assert_array_equal(doc[special], tokens[special])
+    assert np.all((doc[~special] >= 0) & (doc[~special] < data.FIRST_SPECIAL))
+    assert np.mean(doc[~special] != tokens[~special]) > 0.99
+    assert not np.array_equal(doc, reader.get(43))
+    assert not np.array_equal(doc, data.RandomDocuments(source, 100, 2345).get(42))
+    restart = data.RandomDocuments(source, 100, 1234)
+    for start, stop in ((8192, None), (4096, 8193), (0, 4097), (17, 711), (128, 128)):
+        length = None if stop is None else stop - start
+        np.testing.assert_array_equal(restart.get(42, start, length), doc[start:stop])
+
+
 @pytest.mark.parametrize("cache_id", [data.CACHE_ID, data.PUBLIC_CACHE_ID])
 def test_frozen_sampler_accepts_both_locations_only(cache_id):
     train = SimpleNamespace(
@@ -120,7 +174,7 @@ def test_matrix_and_deps(monkeypatch):
     env = sweep.environment()
     assert "MARGIN_DATA" not in env and "INIT_SEED" not in env
     graph, paths = {}, set()
-    for name, deps, overrides, options in sweep.jobs((*data.REPEATS, *data.NOISE)):
+    for name, deps, overrides, options in sweep.jobs(sweep.CONDITIONS):
         assert name not in graph and set(deps) <= graph.keys()
         assert "--kill-on-invalid-dep=yes" in options
         graph[name] = overrides
@@ -138,7 +192,7 @@ def test_matrix_and_deps(monkeypatch):
             assert graph[deps[0]] == overrides
         if name.startswith("report-"):
             assert set(deps) == {f"eval-{name[7:]}-{pair}" for pair in sweep.omi.PAIRS}
-    assert len(paths) == 63
+    assert len(paths) == 99
 
 
 def test_followup_graph_and_cli():
@@ -153,6 +207,11 @@ def test_followup_graph_and_cli():
     assert preview("--sft-zero-only") == [job[0] for job in jobs]
     assert len(preview("--sft-zero-only", "--conditions", "rep5", "rep5")) == 13
     assert len(preview()) == 50
+    random_docs = ("randdoc5", "randdoc10", "randdoc20", "randdoc30")
+    random_jobs = preview("--random-docs")
+    assert random_jobs == preview("--conditions", *random_docs)
+    assert len(random_jobs) == len(set(random_jobs)) == 100
+    assert len(preview("--random-docs", "--sft-zero-only")) == 52
     full = {job[0]: job for job in sweep.jobs(conditions)}
     for name, deps, env, opts in jobs:
         if name.startswith("report-"):
@@ -169,7 +228,14 @@ def test_followup_graph_and_cli():
 
 @pytest.mark.parametrize(
     "condition,pair",
-    [("noise30", "FR"), ("rep10", "R0"), ("rep5", "0F"), ("rep20", "F0"), ("noise50", "R0")],
+    [
+        ("noise30", "FR"),
+        ("rep10", "R0"),
+        ("rep5", "0F"),
+        ("rep20", "F0"),
+        ("noise50", "R0"),
+        ("randdoc20", "RF"),
+    ],
 )
 def test_train_commands_and_checkpoint_handoff(tmp_path, condition, pair):
     env = sweep.environment()

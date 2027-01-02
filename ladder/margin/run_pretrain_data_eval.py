@@ -21,6 +21,7 @@ from ladder.margin.run_r2_margin_matrix import REPO, ROOT, submit_jobs
 QOS = "polaris_std_shared_scaling_ladder"
 MODULE = "python -m ladder.margin.run_pretrain_data_eval"
 STEPS = {"main": 22000, "tpp50": 27500}
+ADDITIONAL = (*sweep.FOLLOWUP, *sweep.RANDOM_DOCS)
 # Keep the original ten results visible even when submitting from a new worktree.
 RESULTS = ROOT / "Megatron-LM-mdv1/logs/pretrain_evals"
 ARCHIVE = "users/zhuangxinlin/archive/20261219-B"
@@ -99,7 +100,7 @@ def targets(all_ready=False):
     if not all_ready:
         yield Target("noise10", "F", "main")
         return
-    for condition in sweep.FOLLOWUP:
+    for condition in ADDITIONAL:
         for arm in omi.STAGES:
             for tag in STEPS:
                 yield Target(condition, arm, tag)
@@ -261,9 +262,11 @@ def check_runtime(env):
             raise FileNotFoundError(path)
 
 
-def jobs(all_ready=False, *, check=False):
+def jobs(all_ready=False, *, random_docs=False, check=False):
     tasks = task_names() if check else None
-    for t in targets(all_ready):
+    for t in targets(all_ready or random_docs):
+        if random_docs and t.condition not in sweep.RANDOM_DOCS:
+            continue
         if t.result.exists():
             if check:
                 check_result(t, tasks)
@@ -287,7 +290,7 @@ def jobs(all_ready=False, *, check=False):
                 qwen.wrapped(f"{MODULE} --restore {t.arm}"),
             ]
         else:
-            if all_ready and t.condition in sweep.FOLLOWUP:
+            if (all_ready or random_docs) and t.condition in ADDITIONAL:
                 marker = t.checkpoint / "latest_checkpointed_iteration.txt"
                 if not marker.exists() or int(marker.read_text()) < STEPS[t.tag]:
                     print("Not ready", t.key)
@@ -308,7 +311,11 @@ def jobs(all_ready=False, *, check=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--all-ready", action="store_true", help="include future completed arms")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--all-ready", action="store_true", help="include future completed arms")
+    selection.add_argument(
+        "--random-docs", action="store_true", help="only ready random-document checkpoints"
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="verify local inputs without submitting")
     mode.add_argument("--submit", action="store_true")
@@ -324,7 +331,9 @@ def main():
         return evaluate(next(t for t in targets(True) if t.key == args.evaluate), task_names())
 
     # Materialize before submitting so one missing input cannot leave a partial batch.
-    graph = list(jobs(args.all_ready, check=args.check or args.submit))
+    graph = list(
+        jobs(args.all_ready, random_docs=args.random_docs, check=args.check or args.submit)
+    )
     env = environment()
     if graph and (args.check or args.submit):
         check_runtime(env)

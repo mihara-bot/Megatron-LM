@@ -12,6 +12,7 @@ CACHE_ID = "dea83fecb09f11e14815a576f9c6c339"
 PUBLIC_CACHE_ID = "8c3af26c3f1030f46d372c3ec073aa57"
 REPEATS = {"rep2": 2, "rep5": 5, "rep10": 10, "rep20": 20}
 NOISE = {"noise10": 10, "noise30": 30, "noise50": 50}
+RANDOM_DOCS = {f"randdoc{rate}": rate for rate in (5, 10, 20, 30)}
 COMBINED = ("rep10-fixed30", "rep10-refresh30")
 WINDOW = 128
 BLOCK = 4
@@ -79,6 +80,34 @@ class NoisyDocuments:
         return data[offset - start : stop - start]
 
 
+class RandomDocuments:
+    """Replace whole training documents before GPTDataset shifts next-token targets."""
+
+    def __init__(self, source, percent, seed) -> None:
+        self.source = source
+        self.percent = percent
+        self.seed = seed
+
+    def get(self, idx, offset=0, length=None):
+        import numpy as np
+
+        data = self.source.get(idx, offset=offset, length=length)
+        # One decision per source document. Using the same draw across rates
+        # nests the masks and keeps shared documents identical across all arms.
+        rng = np.random.Generator(np.random.PCG64([self.seed, int(idx), 2]))
+        if rng.random() >= self.percent / 100:
+            return data
+
+        # One PCG64 word per float64, including special-token positions. Seeking
+        # from the decision draw reproduces overlapping slices and lookahead
+        # without materializing long documents or relying on worker-local state.
+        rng.bit_generator.advance(int(offset))
+        tokens = (rng.random(len(data)) * FIRST_SPECIAL).astype(data.dtype)
+        special = data >= FIRST_SPECIAL
+        tokens[special] = data[special]
+        return tokens
+
+
 class RefreshedPasses:
     """Choose the document view by absolute sampler index, before GPTDataset shuffles it."""
 
@@ -120,6 +149,8 @@ def install(train, condition):
         train.dataset = NoisyDocuments(train.dataset, NOISE["noise30"], SEED)
     elif condition in NOISE:
         train.dataset = NoisyDocuments(train.dataset, NOISE[condition], SEED)
+    elif condition in RANDOM_DOCS:
+        train.dataset = RandomDocuments(train.dataset, RANDOM_DOCS[condition], SEED)
     else:
         raise ValueError(f"Unknown pretraining data condition: {condition}")
     return train

@@ -1,4 +1,38 @@
-# Qwen3 R2 · pretraining repetition and Noise A
+# Qwen3 R2 pretraining repetition, block shuffle and random documents
+
+## Random documents at 5%, 10%, 20% and 30%
+
+Use `--random-docs` for all four conditions or `--conditions randdoc5 randdoc20`
+for a subset. The existing defaults and historical clean reference stay unchanged.
+
+```bash
+# From the repository root. Preview without submitting.
+python3 -m ladder.margin.run_pretrain_data --random-docs
+# On Polaris, check the frozen inputs before submitting the full 3 × 3 matrices.
+python3 -m ladder.margin.run_pretrain_data --random-docs --check
+python3 -m ladder.margin.run_pretrain_data --random-docs --submit
+# Separately evaluate only ready random-document Base checkpoints.
+python3 -m ladder.margin.run_pretrain_data_eval --random-docs --submit
+```
+
+Each rate is the probability of selecting a **source document**. For each
+selected document, replace every ordinary token with an independent uniform
+draw from Qwen3 IDs 0 through 151642. Keep all special tokens (including EOD)
+in place. Document lengths, packing, sample order and the TPP50 budget stay
+fixed. The realized fraction of changed tokens depends on document lengths,
+special tokens and chance matches. The transformation precedes the next-token
+shift and applies to both main and decay. Validation and SFT stay clean.
+
+Seed 1234 and the source document ID determine selection and content.
+The 5% set is a subset of 10%, then 20%, then 30%. Shared documents have
+identical replacements across rates and margin directions. Reads seek to the
+document offset so adjacent packed samples agree on their shared token.
+
+The full sweep has 100 Idle jobs across four conditions. It trains 12 main
+and 12 decay jobs, then 36 SFT runs, 36 generation evaluations and 4 reports.
+Use `--sft-zero-only` with `--random-docs` to restrict SFT to 00, F0 and R0.
+The separate Base launcher scans up to 24 checkpoints on the shared ladder.
+Rerun it as more checkpoints finish.
 
 ## Base checkpoint evaluation on the shared ladder
 
@@ -28,8 +62,8 @@ python -m ladder.margin.run_pretrain_data_eval --check  # read-only input checks
 python -m ladder.margin.run_pretrain_data_eval --submit
 ```
 
-Add `--all-ready` to scan all eight conditions, including later completions.
-The scan skips intermediate steps. Both modes reuse verified results and
+Add `--all-ready` to scan all twelve conditions, including later completions.
+The scan skips intermediate steps. All modes reuse verified results and
 share the same Slurm journal. Repeat the submission command after a failed
 job to retry it. An existing result with a different model, partial data
 or missing metrics stops the check so that it can be inspected first.
@@ -105,7 +139,7 @@ Both jobs use two nodes with eight GPUs each. Validation stays clean.
 
 | Condition | Samples per pass | Passes | Positions per pass |
 | --- | ---: | ---: | ---: |
-| historical, noise10/30/50 | 7,040,000 | 1 | 28,835,840,000 |
+| historical, noise10/30/50, randdoc5/10/20/30 | 7,040,000 | 1 | 28,835,840,000 |
 | rep2 | 3,520,000 | 2 | 14,417,920,000 |
 | rep5 | 1,408,000 | 5 | 5,767,168,000 |
 | rep10 | 704,000 | 10 | 2,883,584,000 |
