@@ -57,6 +57,8 @@
 #                 merges them). Uses the native mHC path (MHC_FUSED=0) and writes its command file there
 #   SKIP_TOKENIZER_CHECK=1   skip ladder/data/check_tokenizer.py (tokenizer vs config vs data)
 #   TORCH_ELASTIC_SHUTDOWN_TIMEOUT   seconds the ranks get to save after a SIGTERM (default 100)
+#   LOOPLM_WINDOW 0 (BaseLoop), 1, 2 or 4: Qwen R 4x7 history experiment (ladder/looplm)
+#   LOOPLM_SWEEP=1 with EVAL_ONLY=1: read out every loop on a fixed validation subset
 #   EXTRA_ARGS    appended to the Megatron arguments
 set -euo pipefail
 
@@ -123,6 +125,9 @@ if [[ -n ${BRANCH_PARENT:-} && -z ${RUN:-} ]]; then
     echo "BRANCH_PARENT requires an explicit child RUN" >&2; exit 1
 fi
 RUN=${RUN:-${CONFIG}_${OPT}_lr${LR}${HEAD_TAG}${HC_TAG}${SEED_TAG}}
+if [[ -n ${LOOPLM_WINDOW:-} || ${LOOPLM_SWEEP:-0} == 1 ]]; then
+    source ladder/looplm/config.sh
+fi
 RUN_DIR=$(python3 -m ladder.polaris_archive --map "$OUT_ROOT/runs/$RUN")
 if [ -n "${FORK_CKPT:-}" ]; then FORK_CKPT=$(python3 -m ladder.polaris_archive --map "$FORK_CKPT"); fi
 if [ -n "${PILOT_PARENT:-}" ]; then PILOT_PARENT=$(python3 -m ladder.polaris_archive --map "$PILOT_PARENT"); fi
@@ -321,6 +326,10 @@ if [ "${EVAL_ONLY:-0}" = 1 ]; then   # the last checkpoint of this run (or branc
         echo "EVAL_ONLY=1: no checkpoint in $CKPT" >&2; exit 1
     fi
     LOAD_ARGS=(--load "$CKPT")
+    if [[ ${LOOPLM_SWEEP:-0} == 1 ]]; then
+        # Never silently compare a preempted run's partial checkpoint to a finished arm.
+        EVAL_STEP=${EVAL_STEP:-$TARGET}
+    fi
     if [ -n "${EVAL_STEP:-}" ]; then
         if [ ! -d "$CKPT/iter_$(printf %07d "$EVAL_STEP")" ] && [ "${DRY_RUN:-0}" != 1 ]; then
             echo "EVAL_STEP=$EVAL_STEP: no checkpoint $CKPT/iter_$(printf %07d "$EVAL_STEP")" >&2; exit 1
@@ -360,6 +369,12 @@ if [ "${#VALID_LIST[@]}" -gt 1 ]; then
         read -r -a NAMES <<< "$VALID_NAMES"
         EVAL_ARGS+=(--validation-set-names "${NAMES[@]}")
     fi
+fi
+
+if [[ ${LOOPLM_SWEEP:-0} == 1 ]]; then
+    PRETRAIN=(-m ladder.looplm.evaluate)
+    EVAL_ARGS=(--eval-interval "$EVAL_INTERVAL" --eval-iters "${LOOPLM_EVAL_ITERS:-10}"
+               --looplm-eval-loops 28 --exit-on-missing-checkpoint)
 fi
 
 TB_DIR=$RUN_DIR/tb/$TAG

@@ -1149,6 +1149,8 @@ def num_floating_point_operations(
             forward += num_moe_layers * estimate(MoELayer)
         if num_standard_attention_layers:
             forward += num_standard_attention_layers * estimate(attention_type)
+        # LoopLM shares all decoder layers. The vocabulary projection runs only once.
+        forward *= getattr(transformer_cfg, 'looplm_num_loops', 1)
         # MTP norms/projections and output heads belong to the model, not individual layers.
         hidden_size = transformer_cfg.hidden_size
         forward += (

@@ -31,6 +31,7 @@ from megatron.core.transformer.hyper_connection import (
     build_hc_head_params,
     hc_head_contract,
 )
+from megatron.core.transformer.looplm import ScalarHistory
 from megatron.core.transformer.mhc_depth import mhc_stream_width, specialize_compiled_widths
 from megatron.core.transformer.module import GraphableMegatronModule, MegatronModule
 from megatron.core.transformer.residual_recompute import build_residual_stream_recompute_plan
@@ -346,6 +347,10 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
             and 'mhc' in config.recompute_modules
         )
         self._build_layers()
+        # A child module participates in the block's distributed sharded_state_dict.
+        self.looplm_history = (
+            ScalarHistory(config.looplm_history_window) if config.looplm_history_window else None
+        )
         if config.mhc_ticket_path is not None:
             from megatron.core.transformer.mhc_ticket import apply_ticket
 
@@ -699,6 +704,12 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
             use_inner_quantization_context = False
             outer_quantization_context = nullcontext()
 
+        loops = self.config.looplm_num_loops
+        if not self.training and self.config.looplm_eval_loops:
+            loops = self.config.looplm_eval_loops
+        if loops > 1 and (inference_context is not None or extract_layer_indices):
+            raise ValueError("LoopLM supports full-sequence execution without KV cache or extraction")
+
         # Managers retain per-forward checkpoint state, so allocate them for each training pass.
         use_mhc_recompute = self.training and self.mhc_recompute_enabled
         if use_mhc_recompute and len(extract_layer_indices) > 0:
@@ -745,7 +756,16 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                     # No intermediate_hidden_states requested: just hidden_states
                     hidden_states = checkpointed_result
             else:
-                for l_no, layer in enumerate(self.layers):
+                # Repeat layer references only. Final normalization stays outside the loop.
+                history = []
+                steps = (
+                    (t, idx, block)
+                    for t in range(loops)
+                    for idx, block in enumerate(self.layers)
+                )
+                for loop_idx, l_no, layer in steps:
+                    if loop_idx > 0 and l_no == 0 and self.looplm_history is not None:
+                        hidden_states = self.looplm_history(hidden_states, history)
                     residual_accumulator = hidden_states
                     # Get appropriate inner quantization context
                     if use_inner_quantization_context:

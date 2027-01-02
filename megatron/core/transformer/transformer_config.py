@@ -584,7 +584,7 @@ class TransformerConfig(ModelParallelConfig):
     output_layer_init_method: Optional[Callable] = None
     """Method to initialize weights of the output layer of both attention and MLP blocks. If None,
     will be set to megatron.core.utils.scaled_init_method_normal(init_method_std) which is torch nn
-    init normal with mean=0.0 and std=init_method_std / math.sqrt(2.0 * num_layers).
+    init normal with std=init_method_std / math.sqrt(2.0 * num_layers * looplm_num_loops).
     Note: this does not control vocab readout/unembedding initialization."""
 
     init_method_std: float = 0.02
@@ -1913,6 +1913,15 @@ class TransformerConfig(ModelParallelConfig):
     an iteration, across all microbatches and model chunks. This bounds the shared
     offload buffer, not other host allocations or allocator caches."""
 
+    looplm_num_loops: int = 1
+    """Number of training passes over the same physical Transformer layers."""
+
+    looplm_history_window: int = 0
+    """Number of prior completed states for scalar difference injection (zero disables it)."""
+
+    looplm_eval_loops: int = 0
+    """Override the loop count in eval mode only. Zero uses the training count."""
+
     @classmethod
     def from_config(cls, config: "TransformerConfig") -> Self:
         """Create this config type from an existing normalized transformer config.
@@ -2026,6 +2035,27 @@ class TransformerConfig(ModelParallelConfig):
         super().__post_init__()
         self._validate_cp_layouts()
         self._validate_lm_head_feature_norm()
+        if self.looplm_num_loops < 1 or self.looplm_eval_loops < 0:
+            raise ValueError("LoopLM requires positive train loops and nonnegative eval loops")
+        if not 0 <= self.looplm_history_window <= max(0, self.looplm_num_loops - 2):
+            raise ValueError("Each history lag must be active during training (window <= K - 2)")
+        if self.looplm_num_loops > 1 or self.looplm_eval_loops > 1:
+            if (
+                self.pipeline_model_parallel_size != 1
+                or self.tensor_model_parallel_size != 1
+                or self.context_parallel_size != 1
+                or self.enable_mhc_connections
+                or self.num_moe_experts is not None
+                or self.mtp_num_layers
+                or self.recompute_granularity == 'full'
+                or self.cpu_offloading
+                or self.fp8
+                or self.fp4
+            ):
+                raise ValueError(
+                    "LoopLM requires dense local layers, TP=PP=CP=1, no mHC/MTP, "
+                    "full recomputation, CPU offload or low-bit quantization"
+                )
 
         for name in ("mtp_ce_loss_weight", "mtp_kl_loss_weight"):
             value = getattr(self, name)
@@ -4226,7 +4256,7 @@ class TransformerConfig(ModelParallelConfig):
             else:
                 self.output_layer_init_method = scaled_init_method_normal(
                     self.init_method_std,
-                    self.num_layers,
+                    self.num_layers * self.looplm_num_loops,
                     multiplier=2.0 if not self.is_hybrid_model else 1.0,
                 )
 

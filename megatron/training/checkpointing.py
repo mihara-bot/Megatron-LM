@@ -350,6 +350,11 @@ def check_checkpoint_args(
         assert checkpoint_value == current_value, error_message
 
     _compare('num_layers', config_section='model.transformer')
+    # A different readout depth is intentional during validation. The training
+    # horizon and the learned history branch, however, must match the checkpoint.
+    if hasattr(cfg.model.transformer, 'looplm_num_loops'):
+        _compare('looplm_num_loops', default=1, config_section='model.transformer')
+        _compare('looplm_history_window', default=0, config_section='model.transformer')
     _compare('hidden_size', config_section='model.transformer')
     _compare('num_attention_heads', config_section='model.transformer')
     _compare('gdp_num_householder', default=3, config_section='model.transformer')
